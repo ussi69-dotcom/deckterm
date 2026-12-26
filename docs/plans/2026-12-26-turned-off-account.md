@@ -93,7 +93,8 @@ An upgrade of `/ws/terminals/:id` and the page's question (a POST to the same ad
 8. Under per-user isolation, for a terminal in memory: the Unix account (section 6).
 9. Without a terminal in memory, the session is brought back. An upgrade waits at most 8 seconds for it, the question 2.5.
    When the attempt ended the row, the answer is 404.
-10. After that wait, step 7 again: somebody who lost the right meanwhile is refused.
+10. After that wait, step 7 again: somebody who lost the right meanwhile is refused. Then, under per-user isolation, a
+    sign-in that DeckTerm did not check itself: 403 `actor_source_untrusted`.
 11. Still no terminal: 503 `session_unavailable`. The attempt goes on, and the next try joins it or finds the terminal.
 
 The question ends here with `{"ok": true}`. An upgrade writes its allow row, cancels a scheduled close, looks once more
@@ -116,9 +117,9 @@ whether the account is turned off, and opens the socket. The development bypass 
 For a changed account on a terminal in memory the audit trail gets one `terminal.attach` deny row with the reason, and
 the rows of taking the access away have the reason `os_mapping:<reason>`. The answer does not wait for the stop. A lookup
 that failed leaves a log line, at most once a minute per person and reason, and no audit row. A sign-in that DeckTerm did
-not check itself is not attached to a terminal in memory that runs as a person's Unix account: 403
-`actor_source_untrusted`. A session that has just been brought back is judged by the same lookup and not looked up a
-second time.
+not check itself is not attached to a terminal that runs as a person's Unix account, also when the session was brought
+back for this very connection: 403 `actor_source_untrusted`. A session that has just been brought back is judged by the
+same lookup, so only the sign-in is asked then and the account is not looked up a second time.
 
 ## 7. The page
 

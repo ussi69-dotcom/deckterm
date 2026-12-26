@@ -2709,6 +2709,54 @@ describe("with the web server started", () => {
     (await openSocket(arvid.id, "arvid-sub")).ws.close();
   }, 15_000);
 
+  test("a sign-in that DeckTerm did not check itself is refused at the very connection that brings a session back, and that costs no second account lookup", async () => {
+    const aida = await openSession("aida", 63111);
+    const forSocket = lostSession(aida, "aida", 1);
+    const forQuestion = lostSession(aida, "aida", 2);
+    db.query(
+      `INSERT INTO auth_identities
+         (id, provider, issuer, provider_subject, user_id, email, created_at, updated_at)
+       VALUES ('identity-aida', 'cloudflare_tunnel', '', 'aida@example.test', ?, NULL, '2026-01-01', '2026-01-01')`,
+    ).run(aida.userId);
+    const looks = () => lookedUp.filter((name) => name === "dk-ae-aida").length;
+    const looked = looks();
+    const answers: unknown[] = [];
+    process.env.DECKTERM_PUBLISH_MODE = "cloudflare-tunnel";
+    try {
+      const headers = {
+        origin: "https://deckterm.example.test",
+        "cf-access-jwt-assertion": await signJwt("aida-sub", { email: undefined }),
+        "cf-access-authenticated-user-email": "aida@example.test",
+      };
+      // A real WebSocket, so that one that is let in does open.
+      const ws = new WebSocket(`ws://127.0.0.1:${server.port}/ws/terminals/${forSocket}`, {
+        headers,
+      } as never);
+      answers.push(
+        await new Promise((resolve) => {
+          ws.addEventListener("open", () => resolve("opened"));
+          ws.addEventListener("error", () => resolve("refused"));
+        }),
+      );
+      ws.close();
+      answers.push(await knock("POST", forQuestion, "aida-sub", headers));
+    } finally {
+      delete process.env.DECKTERM_PUBLISH_MODE;
+    }
+    expect(answers).toEqual(["refused", [403, "actor_source_untrusted"]]);
+    for (const [id, data] of [[forSocket, {}], [forQuestion, { check: true }]] as const) {
+      // It was brought back for this request, and nothing else happened to it.
+      expect(attachSpawnsOf(id)).toHaveLength(1);
+      expect(auditRows(id)).toEqual([ADOPTED, ["terminal.attach", "deny", "actor_source_untrusted"]]);
+      expect(auditData(id, "actor_source_untrusted")).toEqual([data]);
+      expect(status(id)).toBe("active");
+    }
+    // One lookup for each session that was judged, none for the connection.
+    expect(looks() - looked).toBe(2);
+    expect(linkOf(aida.userId).status).toBe("active");
+    (await openSocket(forSocket, "aida-sub")).ws.close();
+  }, 15_000);
+
   test("a page that reconnects gets the screen of the person's own tmux server, at that window's size, also when the resize is refused", async () => {
     const wanda = await openSession("wanda", 63021);
     const name = sessionName(wanda.id);

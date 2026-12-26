@@ -13754,9 +13754,12 @@ async function resolvePtyExecutionContext(
 }
 
 /**
- * Under per-user isolation, whoever connects to a terminal in memory has
- * their Unix account looked up first, as for a file request and a new
- * terminal. Null when they may be attached. "unavailable" is "not now":
+ * Under per-user isolation, whoever connects to a terminal that runs as a
+ * person's Unix account has their own account looked up first, as for a file
+ * request and a new terminal. A session that was brought back for this very
+ * request (`justBroughtBack`) has just been judged by the same lookup: then
+ * only the sign-in is asked, and the account is not looked up a second time.
+ * Null when they may be attached. "unavailable" is "not now":
  *
  * - the account could not be checked: nothing is ended or written, and the
  *   next try looks again;
@@ -13776,15 +13779,19 @@ function refuseAttachForAccount(
     ownerId,
     terminalId,
     exec,
+    justBroughtBack,
     auditData,
   }: {
     actor: DeckTermActor;
     ownerId: string;
     terminalId: string;
     exec: BrokeredExecContext;
+    justBroughtBack: boolean;
     auditData: { data?: Record<string, unknown> };
   },
 ): "unavailable" | "actor_source_untrusted" | null {
+  // The resolver refuses any other sign-in before it looks an account up.
+  if (justBroughtBack && isTrustedActorSourceForIsolation(actor.source)) return null;
   const ctx = resolveExecutionContext(state.db, { actor, env: process.env });
   if (ctx.kind === "legacy") return null;
   if (ctx.kind === "brokered") {
@@ -24188,19 +24195,24 @@ async function startOwnedWebServer(
         if (attach.refused) return attach.refused;
 
         // A terminal that runs as the person's Unix account: is it still
-        // theirs? A session that is brought back below has just been judged by
-        // the same lookup and is not looked up a second time.
-        if (term?.exec) {
+        // theirs, and may this sign-in use it?
+        const checkAccount = (justBroughtBack: boolean): Response | null => {
+          if (!term?.exec) return null;
           const refusal = refuseAttachForAccount(state, {
             actor: auth.actor!,
             ownerId,
             terminalId: id,
             exec: term.exec,
+            justBroughtBack,
             auditData: checkAudit,
           });
-          if (refusal === "unavailable") return refuseForNow();
-          if (refusal) return refuse(403, "Forbidden", isolationRefusal(refusal).body);
-        }
+          if (refusal === null) return null;
+          return refusal === "unavailable"
+            ? refuseForNow()
+            : refuse(403, "Forbidden", isolationRefusal(refusal).body);
+        };
+        const accountRefusal = checkAccount(false);
+        if (accountRefusal) return accountRefusal;
 
         if (!term && recordedSession) {
           const restored = await restoreRecordedTerminalAfterE2ERunBoundary({
@@ -24224,6 +24236,8 @@ async function startOwnedWebServer(
           }
           attach = decideAttach();
           if (attach.refused) return attach.refused;
+          const signInRefusal = checkAccount(true);
+          if (signInRefusal) return signInRefusal;
         }
         // Allowed, but the session could not be brought back, or not within the
         // wait (the restore then goes on): try again later. Nothing is written,
