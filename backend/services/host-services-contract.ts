@@ -8,6 +8,7 @@
 // Nothing here says a piece of an answer that was not understood: it could name a path.
 
 import type {
+  HelperActionAnswer,
   HelperAnswer,
   HelperDecision,
   HelperGround,
@@ -357,6 +358,21 @@ function askedServiceOf(value: unknown, name: string): HelperService {
   return service;
 }
 
+/**
+ * Can this result come from the decision that stands beside it? Only of an action that is decided
+ * now: a repeated answer tells an earlier one. A preview that is unknown, too old or another by
+ * now is refused whatever the decision of now is.
+ */
+function fitsDecision(
+  result: HelperActionAnswer["result"],
+  refusal: HelperRefusal | null,
+  { would }: HelperDecision,
+): boolean {
+  if (result === "begun") return would === "begin";
+  if (result === "nothing") return would === "nothing";
+  return refusal !== "grounds" || would === "refuse";
+}
+
 function answerOf(fields: Fields, asked: HelperRequest): HelperAnswer {
   if (stringOf(fields.verb) !== asked.verb) throw new Misfit("other-verb");
   const atMs = countOf(fields.atMs);
@@ -392,6 +408,8 @@ function answerOf(fields: Fields, asked: HelperRequest): HelperAnswer {
       const refusal = orNull(fields.refusal, (word) => oneOf(word, REFUSALS));
       const repeated = truthOf(fields.repeated);
       if ((result === "refused") !== (refusal !== null)) throw new Misfit("contradiction");
+      const decision = decisionOf(fields.decision);
+      if (!repeated && !fitsDecision(result, refusal, decision)) throw new Misfit("contradiction");
       return {
         v: HELPER_VERSION,
         ok: true,
@@ -400,7 +418,7 @@ function answerOf(fields: Fields, asked: HelperRequest): HelperAnswer {
         result,
         repeated,
         refusal,
-        decision: decisionOf(fields.decision),
+        decision,
         service: askedServiceOf(fields.service, asked.name),
       };
     }

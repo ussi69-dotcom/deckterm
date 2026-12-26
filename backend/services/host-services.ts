@@ -427,7 +427,14 @@ function looksOf({ states, operations }: HelperService): HostService["look"] {
 type Asked = { turn: number; stretch: number; atMs: number };
 
 /** What was told of a service last, and by the answer to which question. */
-type KnownService = { turn: number; service: HelperService };
+type KnownService = {
+  turn: number;
+  /** The newest question when it came: whatever was asked later is newer. */
+  cameInTurn: number;
+  /** The helper's own time of the answer: it parts two that were under way side by side. */
+  atMs: number;
+  service: HelperService;
+};
 
 /** A preview that was given out. usedFor: the verb it was sent with; it begins at most one operation. */
 type Look = {
@@ -440,6 +447,8 @@ type Look = {
   isIdle: boolean;
   decisions: Record<HostServiceVerb, HelperDecision>;
   usedFor: HostServiceVerb | null;
+  /** A press with it is over and its end is told: that end stays the last word about it. */
+  hasEnd: boolean;
 };
 
 /** An action without its second row. */
@@ -453,6 +462,10 @@ type Outcome = {
   waitsFromMs: number;
   /** sent: its answer can still come. not-known: it did not come. begun: it is followed to its end. */
   phase: "sent" | "not-known" | "begun";
+  /** What a list or a status told of its operation while the answer was still awaited. */
+  seen: HelperOperation | null;
+  /** An earlier press with the same look has its second row already, so this one writes none. */
+  hasEnd: boolean;
 };
 
 /** Which grounds were met, without the host's text. */
@@ -597,18 +610,35 @@ export function createHostServices({
     return wasKnown;
   }
 
+  const knownBy = (service: HelperService, asked: Asked, atMs: number): KnownService => ({
+    turn: asked.turn,
+    cameInTurn: turns,
+    atMs,
+    service,
+  });
+
   /**
-   * Takes what an answer about one service told of it, when nothing newer is known. begun: the
-   * operation that this answer says to have begun. What is known without it was seen before it
-   * began, also when it was asked for later.
+   * Is what is known newer than this answer? Two questions can be under way side by side, and the
+   * later one may be answered first. Then the helper's own time decides, else the order of the
+   * questions, so that a clock that is set back holds nothing up.
    */
-  function learn(service: HelperService, asked: Asked, begun: string | null = null): void {
+  function isNewer(known: KnownService, asked: Asked, atMs: number): boolean {
+    if (asked.turn > known.cameInTurn) return false;
+    return known.atMs === atMs ? known.turn > asked.turn : known.atMs > atMs;
+  }
+
+  /**
+   * Takes what an answer about one service told of it, when nothing newer is known. atMs: the
+   * helper's time of the answer. begun: the operation that this answer says to have begun. What is
+   * known without it was seen before it began, also when it was asked for later.
+   */
+  function learn(service: HelperService, atMs: number, asked: Asked, begun: string | null = null): void {
     if (told === null || asked.stretch !== stretch) return;
     const known = told.services.get(service.name);
     if (known === undefined) return;
     const isBefore = begun !== null && !known.service.operations.some(({ id }) => id === begun);
-    if (known.turn > asked.turn && !isBefore) return;
-    told.services.set(service.name, { turn: asked.turn, service });
+    if (isNewer(known, asked, atMs) && !isBefore) return;
+    told.services.set(service.name, knownBy(service, asked, atMs));
   }
 
   // --------------------------------------------------------------- one question
@@ -668,8 +698,8 @@ export function createHostServices({
       const services = new Map<string, KnownService>();
       for (const service of answer.services) {
         const known = told?.services.get(service.name);
-        const isNewer = known !== undefined && known.turn > asked.turn;
-        services.set(service.name, isNewer ? known : { turn: asked.turn, service });
+        const isKept = known !== undefined && isNewer(known, asked, answer.atMs);
+        services.set(service.name, isKept ? known : knownBy(service, asked, answer.atMs));
       }
       told = { cameAtMs: now(), toldAtMs: answer.atMs, services };
       newestAtMs = answer.atMs;
@@ -689,7 +719,7 @@ export function createHostServices({
       const { answer } = exchange;
       if (answer.verb !== "status") return;
       settle(answer.service, asked);
-      learn(answer.service, asked);
+      learn(answer.service, answer.atMs, asked);
       // The helper answers again. Without a list that is still true nothing would be known all the same.
       if (asked.stretch === stretch && currentList(now()) !== null) failure = null;
     });
@@ -779,13 +809,23 @@ export function createHostServices({
     data: Record<string, unknown>,
   ): HostServiceAuditRow => ({ actorUserId, action: HOST_SERVICE_ACTIONS[verb], name, decision: "allow", reason, data });
 
-  /** The end of an open outcome: its second row. */
+  /** The end of an open outcome: its second row, of which each look has one, however often it was sent. */
   function close(outcome: Outcome, reason: SecondWord, more: { reason?: FailedWord; ground?: string } = {}): void {
     outcomes.delete(outcome.preview);
+    const look = looks.get(outcome.preview);
+    if (look !== undefined) look.hasEnd = true;
+    if (outcome.hasEnd) return;
     writeSecond(rowOf(outcome, reason, { preview: outcome.preview, ...more }));
   }
 
   // ---------------------------------------------------------- the open outcomes
+
+  /** Its operation is there, so it began: from here on that says how it goes and how it ended. */
+  function takeOperation(outcome: Outcome, { state, reason }: HelperOperation): void {
+    if (state === "going") outcome.phase = "begun";
+    else if (state === "done") close(outcome, CHANGE_DONE);
+    else close(outcome, CHANGE_FAILED, failedBy(reason ?? "not-known"));
+  }
 
   /**
    * What the helper told of a service, held against the actions that are open for it. An answer
@@ -794,12 +834,15 @@ export function createHostServices({
   function settle(service: HelperService, asked: Asked): void {
     const { name, operations, deciding } = service;
     for (const outcome of [...outcomes.values()]) {
-      if (outcome.name !== name || outcome.phase === "sent") continue;
+      if (outcome.name !== name) continue;
       const operation = operations.find(({ id, verb }) => id === outcome.preview && verb === outcome.verb);
+      if (outcome.phase === "sent") {
+        // Its answer can still come and is waited for. What was seen meanwhile may not be told again.
+        if (operation !== undefined) outcome.seen = operation;
+        continue;
+      }
       if (operation !== undefined) {
-        if (operation.state === "going") outcome.phase = "begun";
-        else if (operation.state === "done") close(outcome, CHANGE_DONE);
-        else close(outcome, CHANGE_FAILED, failedBy(operation.reason ?? "not-known"));
+        takeOperation(outcome, operation);
         continue;
       }
       // The helper tells the newest two alone: behind two newer ones it cannot be seen any more.
@@ -850,6 +893,8 @@ export function createHostServices({
           sentAtMs: row.atMs,
           waitsFromMs: Math.max(row.atMs, startedAtMs),
           phase: "not-known",
+          seen: null,
+          hasEnd: false,
         });
       }
       hasTakenUp = true;
@@ -910,8 +955,11 @@ export function createHostServices({
       const { ground } = second.data;
       return { outcome: "refused", reason: typeof ground === "string" ? ground : word };
     }
+    // The row of its end holds, also against an answer that saw the operation still going on.
+    if (second?.reason === CHANGE_DONE) {
+      return { outcome: "done", reason: operation?.state === "done" ? operation.reason : null };
+    }
     if (operation !== undefined) return { outcome: operation.state, reason: operation.reason };
-    if (second?.reason === CHANGE_DONE) return { outcome: "done", reason: null };
     return { outcome: outcomes.get(preview)?.phase === "begun" ? "going" : "not-known", reason: null };
   }
 
@@ -937,7 +985,7 @@ export function createHostServices({
       // is that of the last press.
       if (preview === null || own.has(preview)) continue;
       own.add(preview);
-      const operation = operations.find(({ id }) => id === preview);
+      const operation = operations.find((each) => each.id === preview && each.verb === verb);
       const second = seconds.get(preview);
       trail.push({
         id: preview,
@@ -982,6 +1030,21 @@ export function createHostServices({
           },
         }
       : null;
+
+  /**
+   * While the rows from before the start cannot be read, nobody knows whether an action of then is
+   * still open. A stop is sent all the same, as it is while one is known to be open.
+   */
+  const whyNotTakenUp = (verb: HostServiceVerb): Refused | null =>
+    hasTakenUp || verb === "stop"
+      ? null
+      : {
+          status: 503,
+          body: {
+            error: "Nothing was sent, because what was sent before could not be read. Try again in a few seconds.",
+            reason: "audit_unavailable",
+          },
+        };
 
   /**
    * One action at a time, but for a stop: a start that hangs could not be ended otherwise. The
@@ -1034,8 +1097,8 @@ export function createHostServices({
     }
     // An id that is given out twice stands for two looks: neither can be acted on.
     if (looks.delete(id) || outcomes.has(id)) return notAnswered("not-understood", null, null);
-    learn(service, asked);
-    looks.set(id, { personId, name, cameAtMs, revision, cards, isIdle, decisions, usedFor: null });
+    learn(service, answer.atMs, asked);
+    looks.set(id, { personId, name, cameAtMs, revision, cards, isIdle, decisions, usedFor: null, hasEnd: false });
     return {
       status: 200,
       body: {
@@ -1086,20 +1149,28 @@ export function createHostServices({
   // ------------------------------------------------------------------ an action
 
   /**
-   * It is certain that this request began nothing, and a look that began nothing is used up: its
-   * row says how that press ended, and another press has a look of its own. earlier: the same preview had begun an
-   * operation before, which is followed as if this press had not been. hadBegun without it: that
-   * operation is over and has its second row, which stays the last word about this preview.
+   * The same look had begun an operation with an earlier press, which is followed on as if this
+   * press had not been: one look begins at most one operation.
+   */
+  function followEarlier(earlier: Outcome, { seen }: Outcome): void {
+    outcomes.set(earlier.preview, earlier);
+    if (seen !== null) takeOperation(earlier, seen);
+  }
+
+  /**
+   * The answer says that this request began nothing, and a look that began nothing is used up: its
+   * row says how that press ended, and another press has a look of its own. Where the look had
+   * begun something, with an earlier press or by what a list told meanwhile, that is what holds.
    */
   function closeNotBegun(
     outcome: Outcome,
     earlier: Outcome | null,
-    hadBegun: boolean,
     word: FailedWord,
     ground: string | null = null,
   ): void {
-    if (earlier !== null) outcomes.set(earlier.preview, earlier);
-    else if (hadBegun) outcomes.delete(outcome.preview);
+    if (earlier !== null) followEarlier(earlier, outcome);
+    else if (outcome.seen !== null) takeOperation(outcome, outcome.seen);
+    else if (outcome.hasEnd) outcomes.delete(outcome.preview);
     else {
       looks.delete(outcome.preview);
       close(outcome, CHANGE_FAILED, failedBy(word, ground));
@@ -1110,36 +1181,43 @@ export function createHostServices({
     exchange: HelperExchange,
     outcome: Outcome,
     earlier: Outcome | null,
-    hadBegun: boolean,
     asked: Asked,
   ): HostServicesReply<HostServiceResult> {
     const { name, verb } = outcome;
     const answer = exchange.ok && "result" in exchange.answer ? exchange.answer : null;
     if (answer === null) {
       if (!exchange.ok && exchange.begun === "no") {
-        closeNotBegun(outcome, earlier, hadBegun, exchange.code === "busy" ? "busy" : exchange.state);
         // This press began nothing, but one before it did: that nothing was started would be false then.
+        const hadBegun = earlier !== null || outcome.hasEnd || outcome.seen !== null;
+        closeNotBegun(outcome, earlier, exchange.code === "busy" ? "busy" : exchange.state);
         return notAnswered(exchange.state, exchange.code, hadBegun ? null : verb);
       }
       // An answer of its own: neither refused nor begun, and never asked for a second time.
-      outcome.phase = "not-known";
+      if (earlier !== null) followEarlier(earlier, outcome);
+      else {
+        outcome.phase = "not-known";
+        if (outcome.seen !== null) takeOperation(outcome, outcome.seen);
+      }
       return { status: 202, body: { result: "not-known", service: serviceNow(name, now()) } };
     }
     const { result, repeated, refusal, decision, service } = answer;
-    learn(service, asked, result === "begun" ? outcome.preview : null);
+    learn(service, answer.atMs, asked, result === "begun" ? outcome.preview : null);
     if (result === "refused" || refusal !== null) {
       const word: HelperRefusal = refusal ?? "grounds";
       const unmet = word === "grounds" ? decision.grounds.find(({ met }) => met !== true) : undefined;
-      closeNotBegun(outcome, earlier, hadBegun, word, unmet?.id ?? null);
+      closeNotBegun(outcome, earlier, word, unmet?.id ?? null);
       const error = REFUSED_BY_HELPER[word](verb);
       return { status: 409, body: { result: "refused", reason: word, error, decision } };
     }
     if (result === "nothing") {
-      close(outcome, CHANGE_DONE);
+      if (earlier !== null) followEarlier(earlier, outcome);
+      else close(outcome, CHANGE_DONE);
     } else {
       outcome.phase = "begun";
       // The answer may tell its end already, when the same preview is sent once more.
       settle(service, asked);
+      // Or a list told its end before this answer came.
+      if (outcomes.get(outcome.preview) === outcome && outcome.seen !== null) takeOperation(outcome, outcome.seen);
     }
     return { status: 200, body: { result, repeated, service: withOwn(service) } };
   }
@@ -1161,6 +1239,7 @@ export function createHostServices({
       whyNoService(name, atMs) ??
       whyNotOn() ??
       (look === null ? previewUnknown() : null) ??
+      whyNotTakenUp(verb) ??
       whyUnderWay(name, verb, preview) ??
       pausedBy(pauseCause());
     if (refused !== null || look === null) {
@@ -1168,10 +1247,8 @@ export function createHostServices({
       recordRefusal(HOST_SERVICE_ACTIONS[verb], name, person.auditActorId, reply.body.reason, { verb });
       return reply;
     }
+    /** What this same look began with an earlier press and is not over yet. */
     const earlier = outcomes.get(preview) ?? null;
-    // Had this same look begun something already? When that is over by now, only the helper's operations tell it.
-    const isOnRecord = told?.services.get(name)?.service.operations.some(({ id }) => id === preview) ?? false;
-    const hadBegun = earlier !== null || isOnRecord;
     const outcome: Outcome = {
       name,
       verb,
@@ -1180,6 +1257,8 @@ export function createHostServices({
       sentAtMs: atMs,
       waitsFromMs: atMs,
       phase: "sent",
+      seen: null,
+      hasEnd: look.hasEnd,
     };
     const { revision, cards } = look;
     const grounds = groundsMet(look.decisions[verb].grounds);
@@ -1201,7 +1280,7 @@ export function createHostServices({
     outcomes.set(preview, outcome);
     const asked = askedNow(atMs);
     return put("service-actions", { v: HELPER_VERSION, verb, name, preview }, HELPER_ACTION_LIMIT_MS, (exchange) =>
-      takeResult(exchange, outcome, earlier, hadBegun, asked),
+      takeResult(exchange, outcome, earlier, asked),
     );
   }
 
