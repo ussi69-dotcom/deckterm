@@ -139,8 +139,11 @@ the account is not looked up a second time.
   decides.
 - From then on the page stops asking the server and reconnecting. Every poll asks one flag first, `callerAccountOff()` in
   `web/access-denied.js`. Only the check for a new release, which reads the health answer, goes on.
-- The page writes no setting either: a change made meanwhile is shown, but neither sent nor kept for later.
-- The New buttons are disabled, and every other way to start a new terminal on the page sends nothing.
+- Once it knows, the page writes no setting either: a change made meanwhile is shown, but neither sent nor kept for
+  later. A write that the page start makes before it knows (a browser without a copy of the settings moves its old
+  values) still goes out and is refused.
+- The New buttons are disabled, and a new terminal asked for in another way (the palette, the keyboard shortcut) sends
+  nothing. A linked view, or a session opened from the Sessions list, is still asked for and refused by the server.
 - The flag stays until the page is loaded again and is stored nowhere. A reload brings everything back once the account
   is on again.
 - With company sign-in the server signs such a person out, and the page says that their sign-in has ended.
