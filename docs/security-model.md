@@ -203,10 +203,12 @@ installed production service or of its reverse proxy configuration.
   verified as a Cloudflare Access JWT using the configured team and audience; required
   Access mode rejects a missing or invalid token.
 - A browser cannot read why an upgrade was refused, so the page may send one `POST` to the
-  terminal socket's own URL after repeated failed connects. It passes the same origin rule and
-  the same checks as the upgrade and answers the refusal's status and reason as JSON (`{ ok:
+  terminal socket's own URL after repeated failed connects. A refused upgrade itself answers with
+  its status and a short plain text; the reason is in the answer to that `POST`. It passes the
+  same origin rule and the same checks as the upgrade and answers the refusal's status and reason as JSON (`{ ok:
   true }` when the upgrade would pass). Like an upgrade it may record a missing session row and,
-  once the caller has passed the attach decision, bring a recorded session back into memory; it
+  once the caller has passed the attach decision (and, under per-user isolation, came with a
+  sign-in that DeckTerm checked itself), bring a recorded session back into memory; it
   waits at most 2.5 seconds for that, an upgrade at most 8. Permission is asked again after that
   wait. After the last check it stops: it never opens a socket, writes no allow row and does not
   cancel a scheduled close. Its deny rows carry `{ "check": true }`. It tells the caller
@@ -351,9 +353,9 @@ refusals written by earlier releases can hold the login's id of an invited perso
 
 A request of a person whose account is turned off is refused in front of every route and leaves an
 `account.refused` row (resource type `route`). Its resource id is the route's pattern, such as
-`POST /api/terminals/:id/resize`, never the address that was asked for; an id in the address stands
-in the details, at most 128 characters of it, and an address without a route is recorded as
-`/api/ (no such route)`. A refused change has one row per person and route in 10 minutes; all refused
+`POST /api/terminals/:id/resize`, never the address that was asked for; the value of the first
+parameter in the address (an id or a name) stands in the details, at most 128 characters of it, and an
+address without a route is recorded as `/api/ (no such route)`. A refused change has one row per person and route in 10 minutes; all refused
 reads of a person share one row an hour. `suppressed` in the details counts the refusals since the
 row before. Refused tries of such a person to open a terminal share one `terminal.attach` row in 10
 minutes, with the same `suppressed`. The pace is kept in memory and forgotten at a restart. The
@@ -436,8 +438,9 @@ in it.
     person is turned off is stopped only by the checks right before its side effect.
   - Refusals are recorded at a limited pace, which is forgotten at a restart (§7.2). The last ones of
     a burst are counted only when another one follows.
-  - To find the person, the early answer opens the database on every `/api` request but the open
-    ones, so with a broken database light routes such as `GET /api/stats` answer 500 as well.
+  - To find the person, the early answer opens the database for every `/api` request that carries an
+    identity, except on the open addresses, so with a broken database light routes such as
+    `GET /api/stats` answer 500 as well.
 - `GET /api/stats` (the processor, memory and disk figures of the toolbar) does not look at an
   identity conflict; the sign-in in front of it is its protection.
 - A signed-in person who knows the id of somebody else's session can tell an active session (403)
