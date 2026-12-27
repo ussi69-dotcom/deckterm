@@ -92,9 +92,10 @@ re-attaches (test: `backend/attach-exit-liveness.test.ts`).
 
 ## API
 
-The routes are registered in `createWebApp()` in `backend/server.ts`: health and stats, terminals
-(`/api/terminals`, `/ws/terminals/:id`), files with a same-root Trash (`/api/browse`, `/api/files/*`),
-git, tasks, settings and the operator sessions that run outside DeckTerm (`/api/operators`).
+The HTTP routes are registered in `createWebApp()` in `backend/server.ts`: health and stats, terminals
+(`/api/terminals`), files with a same-root Trash (`/api/browse`, `/api/files/*`), git, tasks, settings and
+the operator sessions that run outside DeckTerm (`/api/operators`: a view of one only attaches, and closing
+it only detaches). The terminal stream (`/ws/terminals/:id`) is handled in `startWebServer()`.
 
 Unsafe same-origin API calls need `X-DeckTerm-Request: 1`. The browser client
 adds it through `web/api-client.js`; keep new client mutations on that path.
