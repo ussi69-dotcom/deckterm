@@ -1052,6 +1052,74 @@ test("checkDiscard finds a repository among the untracked folders, the same with
   }
 });
 
+test("discard of an untracked folder is refused when a repository lies deeper in it", async () => {
+  // git clean would keep the repository, remove what is around it and exit 0.
+  const { mkdir } = await import("node:fs/promises");
+  const top = await patternRepo("nested-deeper", ["a.txt"]);
+  await mkdir(join(top, "fresh/deep"), { recursive: true });
+  await writeFile(join(top, "fresh/mine.txt"), "mine\n");
+  await git(top, "init", "-q", "-b", "main", "fresh/deep/inner");
+  await writeFile(join(top, "fresh/deep/inner/work.txt"), "work\n");
+  await writeFile(join(top, "a.txt"), "changed\n");
+  // A second work tree: its .git is a file.
+  await git(top, "worktree", "add", "-q", "--detach", "fresh/tree");
+  for (const paths of [["fresh"], ["a.txt", "fresh/"], ["."]]) {
+    const data = await refusedDiscard(top, paths);
+    expect({ reason: data.reason, paths: data.paths, message: data.message }).toEqual({
+      reason: "nested_repository",
+      paths: ["fresh/deep/inner/", "fresh/tree/"],
+      message:
+        '"fresh/deep/inner" is a Git repository of its own inside the untracked folder "fresh", so nothing was discarded. Move it elsewhere or delete it in Files, then discard again.',
+    });
+  }
+  expect(await readFile(join(top, "fresh/mine.txt"), "utf8")).toBe("mine\n");
+  expect(await readFile(join(top, "fresh/deep/inner/work.txt"), "utf8")).toBe("work\n");
+  expect(await readFile(join(top, "a.txt"), "utf8")).toBe("changed\n");
+});
+
+test("discard says when a part of an untracked folder stayed", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  const top = await patternRepo("untracked-kept", ["a.txt"]);
+  await writeFile(join(top, ".git/info/exclude"), "*.log\nskipped/\n");
+  for (const folder of ["fresh", "gone"]) await mkdir(join(top, folder));
+  await writeFile(join(top, "fresh/file.txt"), "fresh\n");
+  await writeFile(join(top, "fresh/keep.log"), "ignored\n");
+  // A repository in an ignored folder is kept as an ignored file is.
+  await git(top, "init", "-q", "-b", "main", "fresh/skipped/inner");
+  await writeFile(join(top, "gone/file.txt"), "fresh\n");
+  const res = await post("/api/git/discard", {
+    cwd: top,
+    paths: ["fresh/", "gone/"],
+    confirm: true,
+  });
+  expect(res.status).toBe(200);
+  expect(await res.json()).toEqual({
+    ok: true,
+    discarded: { tracked: [], untracked: ["gone/"] },
+    kept: ["fresh/"],
+  });
+  expect(await kindAt(join(top, "gone"))).toBe("nothing");
+  expect(await kindAt(join(top, "fresh/file.txt"))).toBe("nothing");
+  expect(await readFile(join(top, "fresh/keep.log"), "utf8")).toBe("ignored\n");
+  expect(await kindAt(join(top, "fresh/skipped/inner/.git"))).toBe("folder");
+});
+
+test("foldersLeft names the folders that are still there, the same with and without per-user isolation, and lists a folder once", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  const { foldersLeft } = await import("./git-discard-check");
+  const { executors, ops } = await discardChecks();
+  await mkdir(join(allowedRoot, "left-rule/deep/still"), { recursive: true });
+  const folders = ["deep/", "deep/still/", "deep/gone/", "gone/", "missing/gone/"];
+  for (const fx of executors) {
+    expect(await foldersLeft(fx, allowedRoot, "left-rule", folders)).toEqual(["deep/", "deep/still/"]);
+  }
+  // One call of the root helper for each folder they are in.
+  expect(ops).toEqual(["list", "list", "list"]);
+  // A look that is not possible proves nothing.
+  const failing = { list: () => Promise.reject(Object.assign(new Error("denied"), { code: "EACCES" })) };
+  expect(await foldersLeft(failing, allowedRoot, "", ["still/"])).toEqual(["still/"]);
+});
+
 test("commit --amend rewrites the last message", async () => {
   await writeFile(join(repo, "a.txt"), "three\n");
   await post("/api/git/stage", { cwd: repo, paths: ["a.txt"] });

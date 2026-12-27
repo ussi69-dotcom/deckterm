@@ -228,8 +228,9 @@ export async function checkDiscard(
   // lie elsewhere, where a file "commondir" in it points. A .git file or link
   // (a second work tree, a submodule) always counts, a pipe or the like never,
   // as git sees it. What HEAD or the file say is not read, so a few folders
-  // that git would remove are refused too. A repository deeper in an untracked folder is not looked for: git clean keeps it and
-  // removes what is around it.
+  // that git would remove are refused too (a .git link that leads nowhere is
+  // one: its target may only be away for now). A repository deeper in an
+  // untracked folder is found by repositoryInside().
   const nested: string[] = [];
   for (const path of asked.untracked ?? []) {
     if (!path.endsWith("/")) continue; // a file
@@ -247,6 +248,62 @@ export async function checkDiscard(
     };
   }
   return null;
+}
+
+/**
+ * The refusal when a repository of its own lies somewhere below one of the
+ * untracked `folders`: git clean would keep it, remove everything around it
+ * and exit 0. `listed` is what `git status -uall` lists below them: every
+ * file by its own path, so an entry that ends with a slash is a folder git
+ * does not enter, which is such a repository. One in an ignored folder is not
+ * listed; git clean keeps it with that folder (foldersLeft tells).
+ */
+export function repositoryInside(
+  folders: string[],
+  listed: string[],
+): DiscardRefusal | null {
+  const outer = (path: string) =>
+    folders.find((folder) => path !== folder && path.startsWith(folder));
+  const inside = listed.filter((path) => path.endsWith("/") && outer(path) !== undefined);
+  if (inside.length === 0) return null;
+  const [first] = inside;
+  return {
+    reason: "nested_repository",
+    paths: inside,
+    message: `"${first.slice(0, -1)}" is a Git repository of its own inside the untracked folder "${outer(first)?.slice(0, -1)}", so nothing was discarded. Move it elsewhere or delete it in Files, then discard again.`,
+  };
+}
+
+/**
+ * The untracked `folders` that are still there after git clean, which keeps
+ * ignored files and exits 0. Read from the listing of the folder each one is
+ * in, once for all in the same one. When that listing is not possible they
+ * count as still there: only a look proves that something is gone.
+ */
+export async function foldersLeft(
+  fx: Pick<FsExecutor, "list">,
+  root: string,
+  top: string,
+  folders: string[],
+): Promise<string[]> {
+  const listed = new Map<string, Set<string> | null>();
+  const left: string[] = [];
+  for (const folder of folders) {
+    const { dir, base } = posix.parse(folder);
+    let names = listed.get(dir);
+    if (names === undefined) {
+      try {
+        const entries = await fx.list(root, [top, dir].filter(Boolean).join("/"));
+        names = new Set(entries.map(({ name }) => name));
+      } catch (err) {
+        const code = (err as { code?: string } | null)?.code;
+        names = code === "not_found" || code === "ENOENT" ? new Set() : null;
+      }
+      listed.set(dir, names);
+    }
+    if (names === null || names.has(base)) left.push(folder);
+  }
+  return left;
 }
 
 /**

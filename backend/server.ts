@@ -740,6 +740,8 @@ import {
 import {
   checkDiscard,
   entriesToDiscard,
+  foldersLeft,
+  repositoryInside,
   type DiscardRefusal,
 } from "./git-discard-check";
 import {
@@ -22941,10 +22943,11 @@ export function createWebApp(
     // untracked repository, which git clean would silently keep, is refused too.
     // Something that appears in the way between this look and git's own work
     // is still lost.
+    const fx = getFsExecutor(g.git.ctx);
     let refusal: DiscardRefusal | null;
     try {
       refusal = await checkDiscard(
-        getFsExecutor(g.git.ctx),
+        fx,
         g.git.root,
         g.git.reldir,
         {
@@ -22954,6 +22957,29 @@ export function createWebApp(
       );
     } catch (err) {
       return fsErrorResponse(c, err, "Discard refused");
+    }
+    // The same for a repository deeper in an untracked folder. Git itself is
+    // asked, in one call, however many folders there are.
+    const folders = untracked.filter((path) => path.endsWith("/"));
+    if (!refusal && folders.length > 0) {
+      const inside = await runGit(g.git, [
+        "status",
+        "--porcelain",
+        "-z",
+        "-uall",
+        "--",
+        ...gitPathspecs(g.git.ctx.kind, folders),
+      ]);
+      if (!inside.ok) {
+        return c.json(
+          { error: "Git status failed", message: inside.stderr.trim() },
+          400,
+        );
+      }
+      refusal = repositoryInside(
+        folders,
+        parseGitStatusPorcelainZ(inside.output).entries.map(({ path }) => path),
+      );
     }
     if (refusal) return c.json({ error: "Discard refused", ...refusal }, 409);
     // The counts come from the status read above, before anything changes.
@@ -22998,7 +23024,15 @@ export function createWebApp(
       await discardChange.failed();
       throw err;
     }
-    return c.json({ ok: true, discarded: { tracked, untracked } });
+    const kept = await foldersLeft(fx, g.git.root, g.git.reldir, folders);
+    return c.json({
+      ok: true,
+      discarded: {
+        tracked,
+        untracked: untracked.filter((path) => !kept.includes(path)),
+      },
+      ...(kept.length > 0 ? { kept } : {}),
+    });
   });
 
   // POST /api/git/push { cwd, remote?, branch?, setUpstream? }
