@@ -876,6 +876,11 @@ describe("opening a session that cannot be restored right now", () => {
       message: SENTENCE,
     },
   };
+  // The attempt to bring it back still runs.
+  const RESTORING_CHECK = {
+    status: 503,
+    body: { ...UNAVAILABLE_CHECK.body, restoring: true },
+  };
   let web: Awaited<ReturnType<typeof serverModule.startWebServer>>;
 
   beforeAll(async () => {
@@ -1243,7 +1248,8 @@ describe("opening a session that cannot be restored right now", () => {
     verifyAnswers.set(62404, new Promise((resolve) => (answer = resolve)));
     serverModule.setRefusalCheckRestoreWaitMsForTests(100);
     try {
-      expect(await check("rs-tara-1", "tara-sub")).toEqual(UNAVAILABLE_CHECK);
+      // It says that the restore still runs, so the page tries again sooner.
+      expect(await check("rs-tara-1", "tara-sub")).toEqual(RESTORING_CHECK);
     } finally {
       serverModule.setRefusalCheckRestoreWaitMsForTests(
         serverModule.REFUSAL_CHECK_RESTORE_WAIT_MS,
@@ -1298,7 +1304,7 @@ describe("opening a session that cannot be restored right now", () => {
     serverModule.setRefusalCheckRestoreWaitMsForTests(100);
     try {
       const opened = opensSocket("rs-olaf-1", "olaf-sub");
-      expect(await check("rs-olaf-1", "olaf-sub")).toEqual(UNAVAILABLE_CHECK);
+      expect(await check("rs-olaf-1", "olaf-sub")).toEqual(RESTORING_CHECK);
       await Bun.sleep(300);
       answer(serverAnswers("rs-olaf-1", 62452, 5452));
       expect(await opened).toBe(true);

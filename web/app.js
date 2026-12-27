@@ -633,6 +633,8 @@ class ReconnectingWebSocket {
     // the last failed try found, `waitingSince` when the wait began.
     this.waiting = false;
     this.waitingSince = null;
+    // The server's last answer said that it is bringing the session back.
+    this.restoring = false;
     this.connect();
   }
 
@@ -913,7 +915,8 @@ class ReconnectingWebSocket {
     this.scheduleReconnect(socket);
   }
 
-  scheduleReconnect(socket = this.ws) {
+  // `known`: what the server just answered, when it was asked already.
+  scheduleReconnect(socket = this.ws, known = null) {
     if (!this.isCurrentSocket(socket)) return;
     const generation = this.reconnectGeneration;
     const reconnectBehavior = this.callbacks.getReconnectBehavior?.() || "auto";
@@ -945,14 +948,38 @@ class ReconnectingWebSocket {
         delay: restartDelay,
         restarting: true,
       });
-      this.reconnectTimer = setTimeout(() => {
+      const tryAgain = () => {
+        this.reconnectTimer = setTimeout(() => {
+          if (
+            this.isCurrentSocket(socket) &&
+            generation === this.reconnectGeneration &&
+            (this.callbacks.getReconnectBehavior?.() || "auto") === "auto"
+          )
+            this.connect();
+        }, restartDelay);
+      };
+      if (restartDelay === 0) {
+        tryAgain();
+        return;
+      }
+      // A try failed: the new server is not up yet, or it is and cannot open
+      // the session now. Then the page waits for the session from here on.
+      this.askServerWhy().then((outcome) => {
         if (
-          this.isCurrentSocket(socket) &&
-          generation === this.reconnectGeneration &&
-          (this.callbacks.getReconnectBehavior?.() || "auto") === "auto"
+          !this.isCurrentSocket(socket) ||
+          generation !== this.reconnectGeneration
         )
-          this.connect();
-      }, restartDelay);
+          return;
+        if (outcome !== "waiting") {
+          tryAgain();
+          return;
+        }
+        this.restartSince = null;
+        this.retryCount = window.ReconnectClassify.retryStartCount({
+          waiting: true,
+        });
+        this.scheduleReconnect(socket, outcome);
+      });
       return;
     }
     this.restartSince = null;
@@ -980,7 +1007,10 @@ class ReconnectingWebSocket {
     if (this.retryCount >= (window.ReconnectClassify?.ASK_FROM_TRY ?? 3)) {
       // Once the page has waited for this session, every try asks again.
       if (this.waitingSince !== null) this.refusalCheck?.reset();
-      this.classifyReconnect().then((outcome) => {
+      const classified = known
+        ? Promise.resolve(known)
+        : this.classifyReconnect();
+      classified.then((outcome) => {
         if (
           !this.isCurrentSocket(socket) ||
           generation !== this.reconnectGeneration
@@ -1033,6 +1063,7 @@ class ReconnectingWebSocket {
             now: Date.now(),
             retryCount: this.retryCount,
             maxRetries: this.maxRetries,
+            restoring: this.restoring,
           });
           this.waitingSince = plan.waitingSince;
           this.retryCount = plan.retryCount;
@@ -1082,6 +1113,20 @@ class ReconnectingWebSocket {
     }, delay);
   }
 
+  // The upgrade's own checks, answered as JSON (reconnect-classify.js).
+  async askServerWhy() {
+    const classify = window.ReconnectClassify;
+    const answer = await classify.askWhyRefused(fetch, this.url);
+    this.refusalCheck?.note?.(answer);
+    this.restoring = answer.payload?.restoring === true;
+    const outcome = classify.classifyRefusalCheck({
+      ...answer,
+      companySignIn: Boolean(this.callbacks.isCompanySignIn?.()),
+    });
+    if (outcome === "refused") this.refusal = answer;
+    return outcome;
+  }
+
   async classifyReconnect() {
     // M8b: once per failed series, ask the server why first (the upgrade's
     // own checks, answered as JSON). A clear answer decides; no answer or
@@ -1089,16 +1134,8 @@ class ReconnectingWebSocket {
     this.refusal = null;
     const classify = window.ReconnectClassify;
     if (classify?.askWhyRefused && this.refusalCheck?.take()) {
-      const answer = await classify.askWhyRefused(fetch, this.url);
-      this.refusalCheck.note?.(answer);
-      const outcome = classify.classifyRefusalCheck({
-        ...answer,
-        companySignIn: Boolean(this.callbacks.isCompanySignIn?.()),
-      });
-      if (outcome !== "retry") {
-        if (outcome === "refused") this.refusal = answer;
-        return outcome;
-      }
+      const outcome = await this.askServerWhy();
+      if (outcome !== "retry") return outcome;
     }
     let catalogOk = false;
     let catalogStatus = 0;

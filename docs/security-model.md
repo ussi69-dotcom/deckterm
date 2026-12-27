@@ -446,9 +446,9 @@ in it.
 - A signed-in person who knows the id of somebody else's session can tell an active session (403)
   from one that has ended or never existed (404).
 - A session that takes longer than 8 seconds to come back is answered 503 once or more while the
-  attempt goes on, and the page tries again, with 30 seconds between such tries. Bun's own 10-second
-  limit does not end an upgrade (seen with Bun 1.4.5: still waiting after 20 seconds); DeckTerm's 8
-  seconds do.
+  attempt goes on, and the page tries again, once or twice after 3 seconds and then with 30 seconds
+  between such tries. Bun's own 10-second limit does not end an upgrade (seen with Bun 1.4.5: still
+  waiting after 20 seconds); DeckTerm's 8 seconds do.
 
 ### 8.1 Files, git and execution under isolation
 

@@ -28,6 +28,7 @@ release candidate.
 - Discard with several paths finds untracked folders also where the repository's own setting `status.showUntrackedFiles` hides them; before, it restored the changed files and said nothing about the folder. With per-user isolation that setting still counts.
 - Discard of a changed `.gitignore` together with untracked files is refused before anything is changed, with the advice to discard the change of the ignore file first. Before, the restored file changed which files were removed: an ignored one could go, or an untracked one stay.
 - Settings: opening the page no longer saves the default folder again each time. A folder that you type or pick is saved as before.
+- Terminals: after a restart of the server, a terminal whose session cannot be opened yet says so at once and waits for it. Before, it said "Reconnecting" for a minute first. While the server is still bringing the session back, the page tries again after 3 seconds, at most twice, and only then every 30 seconds.
 
 ## [1.0.0-rc.22] - 2026-12-27
 

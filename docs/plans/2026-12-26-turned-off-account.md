@@ -174,8 +174,8 @@ the account is not looked up a second time.
   directory that takes 50 ms per lookup, a reload of ten terminals holds everybody up for about 3 seconds. A lookup that
   hangs costs 3 seconds once and is then not started again for 10 seconds.
 - A session that takes longer than 8 seconds to come back is answered 503 once or more while the attempt goes on, and the
-  page tries again, with 30 seconds between such tries. Bun's own 10-second limit does not end an upgrade (seen with Bun
-  1.4.5: still waiting after 20 seconds); DeckTerm's 8 seconds do.
+  page tries again, once or twice after 3 seconds and then with 30 seconds between such tries. Bun's own 10-second limit
+  does not end an upgrade (seen with Bun 1.4.5: still waiting after 20 seconds); DeckTerm's 8 seconds do.
 - A signed-in person who knows the id of somebody else's session can tell an active session (403) from one that has ended
   or never existed (404).
 - `GET /api/stats` does not look at an identity conflict; the sign-in in front of it is its protection.

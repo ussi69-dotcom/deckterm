@@ -24242,6 +24242,7 @@ async function startOwnedWebServer(
             error: "Session not available",
             reason: "session_unavailable",
             message: SESSION_UNAVAILABLE_SENTENCE,
+            ...(tmuxRestoreFlights.has(id) ? { restoring: true } : {}),
           });
 
         // A person whose account is turned off gets the same 403 for every

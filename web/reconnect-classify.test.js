@@ -319,6 +319,7 @@ test("app.js: a socket closed with 1012 reconnects at once and a failed try duri
   // The new server is not up yet: the connect fails.
   for (let i = 0; i < 12; i++) {
     Socket.made.at(-1).closeWith(1006);
+    await Bun.sleep(1);
   }
   expect(rws.retryCount).toBe(0);
   expect(statuses).not.toContain("failed");
@@ -1162,6 +1163,19 @@ test("waiting: one try every 30 seconds for 60 minutes, and none of the ten trie
   expect(over).toEqual({ giveUp: true, delay: null, waitingSince: null, retryCount: 10 });
 });
 
+test("waiting while the server is still bringing the session back: the first two tries come after 3 seconds, then every 30", () => {
+  const plan = (elapsed, restoring) =>
+    ReconnectClassifyModule.planWaitingTry({
+      waitingSince: 5000,
+      now: 5000 + elapsed,
+      retryCount: 3,
+      maxRetries: 10,
+      restoring,
+    }).delay;
+  expect([0, 3000, 6000, 60_000].map((elapsed) => plan(elapsed, true))).toEqual([3000, 3000, 30_000, 30_000]);
+  expect([0, 3000].map((elapsed) => plan(elapsed, false))).toEqual([30_000, 30_000]);
+});
+
 test("a Retry while waiting asks the server after its first failed try; any other Retry starts from zero", () => {
   expect(ReconnectClassifyModule.retryStartCount({ waiting: true })).toBe(2);
   expect(ReconnectClassifyModule.retryStartCount({ waiting: false })).toBe(0);
@@ -1294,6 +1308,79 @@ test("app.js: a session that cannot be opened right now is asked for every 30 se
   expect(run.rws.waiting).toBe(false);
   expect(run.rws.waitingSince).toBe(null);
   run.rws.close();
+});
+
+test("app.js: while the server says that it is bringing the session back, the page tries sooner", async () => {
+  const run = waitingRun({ answer: { status: 503, body: { ...UNAVAILABLE, restoring: true } } });
+  await run.failThree();
+  expect([run.statuses.at(-1), run.extras.at(-1)]).toEqual(["waiting", { delay: 3000 }]);
+  run.clock.advance(3000);
+  await run.fail();
+  expect([run.statuses.at(-1), run.extras.at(-1)]).toEqual(["waiting", { delay: 3000 }]);
+  // It was not brought back: the usual pace.
+  run.server.answer = unavailable;
+  run.clock.advance(3000);
+  await run.fail();
+  expect([run.statuses.at(-1), run.extras.at(-1)]).toEqual(["waiting", { delay: 30_000 }]);
+  run.rws.close();
+});
+
+// The server closed the socket for a restart (1012); the first try is made.
+function restartedRun(answer) {
+  const run = waitingRun({ answer });
+  run.Socket.made[0].open();
+  run.Socket.made[0].closeWith(1012);
+  run.clock.advance(0);
+  expect(run.Socket.made).toHaveLength(2);
+  return run;
+}
+
+test("app.js: a session that a restarted server cannot open yet is waited for at once, not after the minute of quick tries", async () => {
+  const run = restartedRun("offline");
+  // The new server is not up yet.
+  for (let i = 0; i < 3; i++) {
+    const sockets = run.Socket.made.length;
+    await run.fail();
+    expect(run.statuses.at(-1)).toBe("reconnecting");
+    expect(run.extras.at(-1)).toMatchObject({ delay: 500, restarting: true });
+    run.clock.advance(500);
+    expect(run.Socket.made).toHaveLength(sockets + 1);
+  }
+  // It is up, and says so.
+  run.server.answer = unavailable;
+  await run.fail();
+  for (let i = 0; i < 3; i++) {
+    expect([run.statuses.at(-1), run.extras.at(-1)]).toEqual(["waiting", { delay: 30_000 }]);
+    const sockets = run.Socket.made.length;
+    run.clock.advance(29_999);
+    expect(run.Socket.made).toHaveLength(sockets);
+    run.clock.advance(1);
+    expect(run.Socket.made).toHaveLength(sockets + 1);
+    await run.fail();
+  }
+  expect(run.rws.retryCount).toBe(2);
+  run.clock.advance(30_000);
+  run.Socket.made.at(-1).open();
+  expect(run.rws.waiting).toBe(false);
+  run.rws.close();
+});
+
+test("app.js: any other answer after a restart keeps the quick tries", async () => {
+  for (const answer of [
+    { status: 200, body: { ok: true } },
+    { status: 502, body: {} },
+    { status: 503, body: { reason: "audit_unavailable" } },
+  ]) {
+    const run = restartedRun(answer);
+    for (let i = 0; i < 5; i++) {
+      await run.fail();
+      expect(run.extras.at(-1)).toMatchObject({ delay: 500, restarting: true });
+      run.clock.advance(500);
+    }
+    expect(run.Socket.made).toHaveLength(7);
+    expect(run.rws.retryCount).toBe(0);
+    run.rws.close();
+  }
 });
 
 test("app.js: after 60 minutes of waiting the terminal says Connection lost, and Retry starts again", async () => {
