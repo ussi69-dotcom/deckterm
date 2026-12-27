@@ -1092,3 +1092,72 @@ test("a mounted file history keeps the top folder its path was named from when t
     global.fetch = ORIGINAL_FETCH;
   }
 });
+
+// ── A failed history is asked for again by a refresh ─────────────────────────
+
+test("a refresh after a failed history asks again and shows the answer, also when the status did not change", async () => {
+  let asked = 0;
+  let answer = { ok: false, status: 400, body: { error: "Git log failed" } };
+  global.fetch = async (url) => {
+    if (String(url).includes("/api/git/log")) asked += 1;
+    const { ok, status, body } = answer;
+    return { ok, status, json: async () => body };
+  };
+  try {
+    const { ctl, body } = makeHistoryCtl({}, null);
+    ctl.root = makeFakeEl();
+    ctl.historyScope = "repo";
+    const settle = () => new Promise((r) => setTimeout(r, 20));
+    const html = () => body.children.at(-1).innerHTML;
+    ctl.render();
+    await settle();
+    expect(asked).toBe(1);
+    expect(html()).toContain("Git log failed");
+
+    // It fails again: one request for one refresh, not a loop.
+    await ctl.refresh();
+    await settle();
+    expect(asked).toBe(2);
+    expect(html()).toContain("Git log failed");
+
+    const commit = { hash: "abc1234", fullHash: "a".repeat(40), message: "a commit" };
+    answer = { ok: true, status: 200, body: { commits: [commit] } };
+    await ctl.refresh();
+    await settle();
+    expect(asked).toBe(3);
+    expect(html()).toContain("a commit");
+
+    // A history that is there is left alone while nothing changed.
+    await ctl.refresh();
+    await settle();
+    expect(asked).toBe(3);
+    ctl._historyCtl?.unmount();
+  } finally {
+    global.fetch = ORIGINAL_FETCH;
+  }
+});
+
+test("the refresh that a changed repository asks for does not ask for the refused history again", async () => {
+  let asked = 0;
+  global.fetch = async () => {
+    asked += 1;
+    return {
+      ok: false,
+      status: 409,
+      json: async () => ({ error: "Git log failed", reason: "git_top_changed" }),
+    };
+  };
+  try {
+    const { ctl } = makeHistoryCtl(
+      { cwd: "/repo", statusCwd: "/repo", root: "/repo" },
+      "/repo/a.txt",
+    );
+    ctl.root = makeFakeEl();
+    ctl.render();
+    await new Promise((r) => setTimeout(r, 40));
+    expect(asked).toBe(1);
+    ctl._historyCtl?.unmount();
+  } finally {
+    global.fetch = ORIGINAL_FETCH;
+  }
+});

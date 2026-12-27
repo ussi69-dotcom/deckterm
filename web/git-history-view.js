@@ -181,7 +181,14 @@ class GitHistoryViewController {
     this.unmount();
   }
 
-  // Reload history from the server (used when the cwd or path changes).
+  // The number of the last load when it failed and none has started since,
+  // else null. A refresh of the view asks for such a history again.
+  get failedLoad() {
+    return this._error && !this._loading ? this._loadId : null;
+  }
+
+  // Reload history from the server (used when the cwd or path changes, and
+  // after a load that failed).
   refresh() {
     this._loaded = false;
     return this._load();

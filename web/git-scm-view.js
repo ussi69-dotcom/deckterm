@@ -345,6 +345,9 @@ class GitScmViewController {
       if (gm.state) gm.state.cwd = cwd;
       gm.currentCwd = cwd;
     }
+    // A history that failed before this refresh; see the end.
+    const history = this._historyCtl;
+    const failedLoad = history?.failedLoad ?? null;
     try {
       await gm.refresh();
     } catch {
@@ -358,6 +361,15 @@ class GitScmViewController {
     // (the review-flagged double render is gone), while a genuine external
     // change — a different signature — still rebuilds us.
     this.render();
+    // The signature does not know whether the history could be read: one that
+    // failed is asked for again, unless a render above has done so already.
+    if (
+      failedLoad !== null &&
+      this._historyCtl === history &&
+      history.failedLoad === failedLoad
+    ) {
+      void history.refresh();
+    }
   }
 
   // ── Render ───────────────────────────────────────────────────────────────────

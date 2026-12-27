@@ -20,6 +20,7 @@ release candidate.
 - Search: a file given as the folder to search in is now answered with "… is a file, not a folder" instead of a server error.
 - Git history: a merge commit lists the files it changed against its first parent. Before, it said "No files".
 - Git: when git cannot read a file at a commit, the answer gives git's own reason. Before, every failure was answered as "File not found at commit".
+- IDE Source Control: Refresh asks again for a history that could not be read. Before, the error stayed until the History section was closed and opened again.
 
 ## [1.0.0-rc.22] - 2026-12-27
 
