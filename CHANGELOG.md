@@ -37,6 +37,7 @@ release candidate.
 - Signing out also forgets what the page keeps of the person in the browser: the recent messages of Compose, the record of sessions, the offline copy of the settings and the command palette's recent list.
 - Settings: when the first load of the settings gets no answer, nothing is saved until the server says whose settings they are. The browser's offline copy remembers the person it was made for: what was changed meanwhile is saved only when that is the person the server names, and otherwise the page takes over the settings from the server.
 - Editor tabs that could not be opened again while the server was away are no longer saved as closed.
+- Settings: opening or reloading the page no longer saves the folders of the terminals it opens by itself, neither as the default folder nor as recent folders. A folder is saved when you open a terminal there, go to one, or choose the folder.
 
 ## [1.0.0-rc.22] - 2026-12-27
 

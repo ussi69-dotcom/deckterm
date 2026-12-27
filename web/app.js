@@ -15060,6 +15060,7 @@ class TerminalManager {
             terminal.agentStatus = next.agentStatus ?? null;
             // The server's state of this terminal has arrived (look slice
             // 15: until then its tab's state is being learnt, not changing).
+            const moved = Boolean(terminal.telemetrySeen);
             terminal.telemetrySeen = true;
             // The "needs you" card (needs-you-card.js) and the question this
             // page already answered, kept only while the agent still waits.
@@ -15109,7 +15110,7 @@ class TerminalManager {
               clientCwdUpdatedAt: terminal.cwdUpdatedAt || 0,
               requestStartedAt,
             });
-            if (liveCwd) this.applyLiveCwd(id, liveCwd);
+            if (liveCwd) this.applyLiveCwd(id, liveCwd, { moved });
           },
         });
         this.updateLinkedViewButton();
@@ -16054,9 +16055,13 @@ class TerminalManager {
       if (!cwd) return false;
       // Under tmux the server's pane cwd is authoritative; a stray OSC 7 in
       // the output (forgeable by anything printed) is swallowed.
-      const backendMode = this.terminals.get(id)?.backendMode || null;
-      if (window.LiveCwd?.acceptsOsc7Cwd?.(backendMode) === false) return true;
-      this.applyLiveCwd(id, cwd, { source: "osc7" });
+      const t = this.terminals.get(id);
+      if (window.LiveCwd?.acceptsOsc7Cwd?.(t?.backendMode || null) === false)
+        return true;
+      this.applyLiveCwd(id, cwd, {
+        source: "osc7",
+        moved: Boolean(t?.telemetrySeen),
+      });
       if (DEBUG) dbg("osc7 cwd", { id, cwd });
       return true;
     });
@@ -16068,7 +16073,9 @@ class TerminalManager {
   // the active terminal's working-directory field and the Files/Git surfaces
   // (planLiveCwdAdoption): OSC 7 is forgeable by printed output. The field
   // keeps a draft the user is editing (setDirectoryValue's draft lock).
-  applyLiveCwd(id, cwd, { source = "server" } = {}) {
+  // moved: false while this page is only learning where the shell already was
+  // (before and at the first answer of the server): that is no recent folder.
+  applyLiveCwd(id, cwd, { source = "server", moved = true } = {}) {
     const t = this.terminals.get(id);
     if (!t || t.disposed || typeof cwd !== "string" || !cwd) return false;
     const previousCwd = t.cwd;
@@ -16078,7 +16085,7 @@ class TerminalManager {
     const active = Boolean(t.workspaceId) && this.activeId === id;
     if (active) {
       this.updateWorkspaceLabel(t.workspaceId, cwd);
-      this.rememberWorkspaceById(t.workspaceId, cwd);
+      if (moved) this.rememberWorkspaceById(t.workspaceId, cwd);
     }
     t.cwdIsLive = true;
     const plan = this.planLiveCwdSurfaces({
@@ -21939,12 +21946,18 @@ class TerminalManager {
     if (t?.workspaceId && t.cwd) {
       // A live cwd (the shell's `cd`) is shown but not saved as the default,
       // and one known to be outside the allowed roots stays out of the field
-      // (New terminal would only get a 403 there).
+      // (New terminal would only get a 403 there). While the page starts it
+      // opens or restores terminals by itself: nobody chose their folders, so
+      // none is saved, neither as the default nor as a recent one.
+      const chosen = !this.bootstrapPending;
       if (this.isCwdInAllowedRoots(t.cwd) !== false) {
-        this.setDirectoryValue(t.cwd, { force: true, persist: !t.cwdIsLive });
+        this.setDirectoryValue(t.cwd, {
+          force: true,
+          persist: chosen && !t.cwdIsLive,
+        });
       }
       this.updateWorkspaceLabel(t.workspaceId, t.cwd);
-      this.rememberWorkspaceById(t.workspaceId, t.cwd);
+      if (chosen) this.rememberWorkspaceById(t.workspaceId, t.cwd);
     }
     if (DEBUG) {
       dbg("activateTerminal", {

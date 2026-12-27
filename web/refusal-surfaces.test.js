@@ -929,6 +929,110 @@ test("the saved default folder is shown and not saved again; a folder the person
   expect(writes).toEqual([["files.defaultCwd", "/typed"]]);
 });
 
+// A folder becomes the default and a recent one when the person opens a
+// terminal there, goes to one, or changes the folder in it: never because the
+// page opened or restored a terminal by itself at its start.
+test("the page start saves no default folder and no recent folder; what the person does afterwards does", async () => {
+  const LiveCwd = require("./live-cwd.js");
+  const TelemetryRefresh = require("./telemetry-refresh.js");
+  let rows = [];
+  const page = buildMethods(
+    [
+      "startBootstrap",
+      "setBootstrapPending",
+      "switchTo",
+      "activateTerminal",
+      "setDirectoryValue",
+      "rememberWorkspaceById",
+      "refreshTerminalTelemetry",
+      "applyLiveCwd",
+      "attachOsc7Handler",
+      "parseOsc7Cwd",
+    ],
+    {
+      window: { LiveCwd, TelemetryRefresh },
+      document: { body: { dataset: {} } },
+      platformDetector: { hasTouch: false },
+      normalizeWorkspacePorts: () => [],
+      DEBUG: false,
+      dbg() {},
+      fetch: async () => jsonAnswer(200, rows),
+    },
+  );
+  const writes = [];
+  page.settingsStore = { set: (key, value) => writes.push([key, value]) };
+  page.rememberRecentWorkspace = ({ cwd }) => writes.push(["recent", cwd]);
+  page.getWorkspaceSnapshot = () => ({ cwd: "", label: "" });
+  page.isCwdInAllowedRoots = () => true;
+  page.planLiveCwdSurfaces = () => ({ field: false });
+  page.fetchOperatorCatalog = async () => [];
+  page.telemetryScheduler = { refreshDone() {} };
+  page.sessionRegistry = { update() {} };
+  page.tileManager = { showWorkspace() {}, setActive() {} };
+  page.tabs = { querySelectorAll: () => [] };
+  page.workspaceLastActive = new Map();
+  page.directoryInput = { value: "", title: "" };
+  for (const name of [
+    "syncNewTerminalButtons",
+    "syncWorkspaceLauncher",
+    "closeTerminalSearch",
+    "updateWorkspaceLabel",
+    "scheduleRevealActiveTab",
+    "markAttentionSeen",
+    "updateConnectionStatus",
+    "getTerminalConnectionStatus",
+    "updateLinkedViewButton",
+    "refreshCommandPalette",
+    "syncRightSurfaceForWorkspace",
+    "focusTerminal",
+    "ensureAllowedRoots",
+    "updateSessionsAvailableBadge",
+    "pruneAttentionSeen",
+    "updateTabGroups",
+    "syncNeedsInputToasts",
+    "applyTerminalRuntimeState",
+    "applyTerminalAttention",
+    "followLiveCwdInSurfaces",
+  ]) {
+    page[name] = () => {};
+  }
+  page.terminals = new Map([
+    ["t1", { workspaceId: "ws-1", cwd: "/work/a", backendMode: "tmux" }],
+    ["t2", { workspaceId: "ws-2", cwd: "/work/b", backendMode: "tmux" }],
+    ["t3", { workspaceId: "ws-3", cwd: "/work/c", backendMode: "raw" }],
+  ]);
+  const osc7 = (id, cwd) => {
+    let report;
+    page.attachOsc7Handler(id, { parser: { registerOscHandler: (_code, handler) => (report = handler) } });
+    report(cwd);
+  };
+  // Restoring makes each terminal the active one for a moment; the page's own
+  // first terminal at an empty start comes the same way.
+  page.checkExistingTerminals = async () => {
+    for (const id of ["t1", "t3", "t2"]) page.switchTo(id);
+  };
+  await page.startBootstrap();
+  expect(page.directoryInput.value).toBe("/work/b");
+  // The first look at the server: a shell went elsewhere while no page was
+  // open. Output shown again after a reload reports old folders too.
+  rows = [{ id: "t2", cwd: "/work/b/elsewhere", backendMode: "tmux" }];
+  page.activeId = "t3";
+  osc7("t3", "/work/c/before");
+  page.activeId = "t2";
+  await page.refreshTerminalTelemetry();
+  expect(page.terminals.get("t2").cwd).toBe("/work/b/elsewhere");
+  expect(page.terminals.get("t3").cwd).toBe("/work/c/before");
+  expect(writes).toEqual([]);
+
+  // The person changes the folder in the shell, then goes to another terminal.
+  rows = [{ id: "t2", cwd: "/work/b/next", backendMode: "tmux" }];
+  await page.refreshTerminalTelemetry();
+  expect(writes).toEqual([["recent", "/work/b/next"]]);
+  writes.length = 0;
+  page.switchTo("t1");
+  expect(writes).toEqual([["files.defaultCwd", "/work/a"], ["recent", "/work/a"]]);
+});
+
 // What the page writes by itself when it starts, over the real settings
 // store: nothing where the browser has a current copy, the moved layout where
 // the copy has the older one, the marks of the moved old values where it has
