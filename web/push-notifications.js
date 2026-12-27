@@ -223,8 +223,11 @@ class PushNotificationManager {
         } catch (error) {
           if (error?.reason !== "endpoint_conflict") throw error;
           // The subscription is another account's: this browser gives it up,
-          // and the person signed in now switches push on with a press.
-          await this.subscription.unsubscribe().catch(() => false);
+          // and the person signed in now switches push on with a press. While
+          // the browser does not let go of it, this device is not clean: the
+          // error stands, and nothing is forgotten.
+          const gone = await this.subscription.unsubscribe().catch(() => false);
+          if (!gone) throw error;
           this.subscription = null;
         }
         this.setRenewPending(false);

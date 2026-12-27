@@ -19,7 +19,9 @@ function response(body, ok = true) {
 // `subscribeFailures`: how many subscribe() calls reject first; `conflict`:
 // the server answers that the subscription is another account's; `onDelete`:
 // answers the DELETE instead of the harness.
+// `onUnsubscribe`: answers the unsubscribe() of the existing subscription.
 function createHarness({
+  onUnsubscribe = null,
   postOk = true,
   conflict = false,
   onDelete = null,
@@ -55,6 +57,7 @@ function createHarness({
         toJSON: () => ({ endpoint: "https://push.example.test/old-device" }),
         unsubscribe: async () => {
           unsubscribeCalls += 1;
+          if (onUnsubscribe) return onUnsubscribe();
           currentSubscription = null;
           return true;
         },
@@ -319,6 +322,31 @@ describe("PushNotificationManager", () => {
     expect(harness.storage.has("deckterm.push.renewPending")).toBe(false);
     expect((await harness.load().initialize()).state).toBe("ready");
     expect(harness.subscribeCalls).toBe(0);
+  });
+
+  test("a subscription of another account that the browser does not give up is shown as an error, not as off", async () => {
+    for (const onUnsubscribe of [
+      async () => false,
+      async () => {
+        throw new Error("push service away");
+      },
+    ]) {
+      const harness = createHarness({
+        existingKey: Buffer.alloc(65, 7),
+        permission: "granted",
+        conflict: true,
+        onUnsubscribe,
+      });
+      harness.storage.set("deckterm.push.renewPending", "1");
+      const status = await harness.manager.initialize();
+      expect(harness.unsubscribeCalls).toBe(1);
+      expect(status).toMatchObject({ state: "error", enabled: true, description: "not yours" });
+      expect(harness.manager.hasActiveSubscription()).toBe(true);
+      expect(harness.storage.get("deckterm.push.renewPending")).toBe("1");
+      // The next page load tries again.
+      await harness.load().initialize();
+      expect(harness.unsubscribeCalls).toBe(2);
+    }
   });
 
   test("any other refused save at start keeps the subscription and says so", async () => {
