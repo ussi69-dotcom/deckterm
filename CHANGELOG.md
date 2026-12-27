@@ -38,6 +38,7 @@ release candidate.
 - Settings: when the first load of the settings gets no answer, nothing is saved until the server says whose settings they are. The browser's offline copy remembers the person it was made for: what was changed meanwhile is saved only when that is the person the server names, and otherwise the page takes over the settings from the server.
 - Editor tabs that could not be opened again while the server was away are no longer saved as closed.
 - Settings: opening or reloading the page no longer saves the folders of the terminals it opens by itself, neither as the default folder nor as recent folders. A folder is saved when you open a terminal there, go to one, or choose the folder.
+- Settings: when the first load of the settings got no answer and the page takes over the settings from the server later, a notice says that changes made before that were not saved. Before, they went back without a word.
 
 ## [1.0.0-rc.22] - 2026-12-27
 

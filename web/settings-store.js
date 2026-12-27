@@ -48,8 +48,10 @@
 // owner tag. Then everything stays. Otherwise (a copy made for another person,
 // one that does not say for whom, or no copy) nobody can tell who made those
 // changes: they are dropped, not sent, the cache becomes the server's
-// settings, and `onCopyReplaced` is called once, so that the page shows the
-// new values (not for the first load's own answer: the page reads after it).
+// settings, and `onCopyReplaced(keys)` is called once, so that the page shows
+// the new values and can say that changes were not saved: `keys` names the
+// settings whose unsent changes were dropped, an empty list when there were
+// none (no call for the first load's own answer: the page reads after it).
 //
 // A first load that is refused (401 or 403, a turned-off account for example)
 // holds every write back as well: nothing is sent until an answer names an
@@ -242,8 +244,12 @@ function createSettingsStore({
     return Array.isArray(queue[key]) && queue[key].length > 0;
   }
 
+  function unsentKeys() {
+    return [...Object.keys(pending), ...Object.keys(queue).filter(hasQueue)];
+  }
+
   function hasUnsent() {
-    return Object.keys(pending).length > 0 || Object.keys(queue).some(hasQueue);
+    return unsentKeys().length > 0;
   }
 
   function applySteps(steps, base) {
@@ -318,6 +324,7 @@ function createSettingsStore({
   function settleCopy(settings) {
     const same = copyOwner === owner;
     copyOwner = null;
+    const dropped = same ? [] : unsentKeys();
     if (!same) {
       generation += 1;
       dropUnsent();
@@ -327,7 +334,7 @@ function createSettingsStore({
     if (hasUnsent()) scheduleFlush();
     if (same || !loaded || typeof onCopyReplaced !== "function") return;
     try {
-      onCopyReplaced();
+      onCopyReplaced(dropped);
     } catch {
       // The page's part must never break the store.
     }

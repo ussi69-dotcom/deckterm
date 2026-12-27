@@ -903,6 +903,8 @@ function sharedBrowser({ who = "ann", copy = null } = {}) {
   const mine = () => (server.people[server.who] ||= {});
   const jobs = [];
   const replaced = [];
+  // What the store said was dropped, per replacement.
+  const dropped = [];
   const ownerChanges = [];
   const open = () => {
     const store = createSettingsStore({
@@ -913,7 +915,10 @@ function sharedBrowser({ who = "ann", copy = null } = {}) {
           if (jobs[id - 1]) jobs[id - 1].fn = null;
         },
       },
-      onCopyReplaced: () => replaced.push(store.owner),
+      onCopyReplaced: (keys) => {
+        replaced.push(store.owner);
+        dropped.push(keys);
+      },
       onOwnerChanged: () => ownerChanges.push(store.owner),
       fetchImpl: async (_url, options = {}) => {
         const method = options.method || "GET";
@@ -944,6 +949,7 @@ function sharedBrowser({ who = "ann", copy = null } = {}) {
     storage,
     server,
     replaced,
+    dropped,
     ownerChanges,
     open,
     copy: () => JSON.parse(storage.getItem(COPY_KEY)),
@@ -1055,6 +1061,25 @@ test("another person after a failed first load: the copy gives way to their sett
       store.set("dock.height", 5);
       await store.flush();
       expect(browser.server.puts).toEqual([{ who: "ben", settings: { "dock.height": 5 }, owner: "tag-ben" }]);
+    }
+  }
+});
+
+test("a replaced copy tells the page which changes were dropped, once, and says so when there were none", async () => {
+  for (const copy of [null, { "files.defaultCwd": "/work/ann", [COPY_OWNER]: "tag-ann" }]) {
+    for (const changed of [true, false]) {
+      const browser = sharedBrowser({ who: "ben", copy });
+      const store = browser.open();
+      await store.load();
+      if (changed) {
+        store.set("dock.height", 40);
+        store.setRebased("layout.order", ["a"], () => ["a"]);
+      }
+      browser.server.down = false;
+      await browser.runRetry();
+      await store.refresh("attention.seen");
+      await store.load();
+      expect(browser.dropped).toEqual([changed ? ["dock.height", "layout.order"] : []]);
     }
   }
 });
@@ -1251,6 +1276,23 @@ test("a replaced copy: the page takes the person's folder, tabs and seen marks, 
   expect(sets).toEqual([]);
 });
 
+test("a replaced copy: the person reads once that changes were not saved, and nothing when none of theirs was dropped", async () => {
+  const { page } = await editorTabsPage(require("./editor-tabs.js"), {});
+  page.showReplacedSettings([]);
+  // The page itself marks what was looked at: no change that anybody misses.
+  page.showReplacedSettings(["attention.seen"]);
+  expect(page.notices).toEqual([]);
+  page.showReplacedSettings(["attention.seen", "dock.height"]);
+  expect(page.notices).toHaveLength(1);
+  expect(page.notices[0]).toMatchObject({
+    key: "settings-replaced",
+    kind: "warning",
+    body: "Your settings were read from the server just now, and changes made before that were not saved.",
+  });
+  const app = await Bun.file(new URL("./app.js", import.meta.url)).text();
+  expect(app).toContain("onCopyReplaced: (dropped) => this.showReplacedSettings(dropped),");
+});
+
 test("a replaced copy that ends the IDE mode: a restore still asking the server puts nothing back", async () => {
   const EditorTabs = require("./editor-tabs.js");
   const { page, sets } = await editorTabsPage(EditorTabs, { "layout.editorTabs": ANN_TABS });
@@ -1293,6 +1335,8 @@ async function editorTabsPage(EditorTabs, settings) {
   page.isIdeModeActive = () => true;
   page.canReopenTab = async () => true;
   page.steps = [];
+  page.notices = [];
+  page.notify = (notice) => page.notices.push(notice);
   page.terminals = new Map();
   page.setDirectoryValue = (value, { persist }) => page.steps.push(persist ? "SAVED" : ["folder", value]);
   page.settingsRuntime = {

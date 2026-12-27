@@ -314,7 +314,9 @@ owner (the background retry, a `refresh`, another load, or the read described in
     the answer came. They are dropped, not sent, the store's settings become the server's, and
     the page takes the new values over (`onCopyReplaced`, `showReplacedSettings()` in
     `web/app.js`): the settings with an effect, the working directory, the "seen" marks and the
-    editor tabs. An editor tab with unsaved changes stays open.
+    editor tabs. An editor tab with unsaved changes stays open. When changes were dropped, one
+    notice says that the settings were read from the server just now and that changes made before
+    that were not saved ("seen" marks alone raise none, the page sets them by itself).
 
   A copy without a tag was written by an earlier release, or during an outage in a browser that
   had none. A change made while the first load is still on its way follows the same rule.

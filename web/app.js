@@ -6962,7 +6962,7 @@ class TerminalManager {
     this.settingsStore =
       window.SettingsStore?.createSettingsStore?.({
         onOwnerChanged: () => this.showSettingsOwnerChanged(),
-        onCopyReplaced: () => this.showReplacedSettings(),
+        onCopyReplaced: (dropped) => this.showReplacedSettings(dropped),
         onSettingsFull: () => this.showSettingsFull(),
         onWriteRefused: (message) => this.showSettingsRefused(message),
       }) || null;
@@ -10630,8 +10630,10 @@ class TerminalManager {
   // is not known to be of the person whom the server names (web/settings-store.js:
   // this browser's copy was made for somebody else, or there was none). The
   // page takes over the new values, as at its start; only an editor tab with
-  // unsaved changes stays. Nothing here is a change to save.
-  showReplacedSettings() {
+  // unsaved changes stays. Nothing here is a change to save. `dropped` names
+  // the settings changed meanwhile and not saved: the person is told once. The
+  // "seen" marks do not count, the page sets them by itself.
+  showReplacedSettings(dropped = []) {
     this._attentionSeen = null;
     this.setDirectoryValue("", { force: true, persist: false });
     // No sound is played as a sample.
@@ -10651,6 +10653,14 @@ class TerminalManager {
     }
     this.ideShell?.applyMode();
     void this.restoreEditorTabs();
+    if (dropped.some((key) => key !== "attention.seen")) {
+      this.notify({
+        key: "settings-replaced",
+        kind: "warning",
+        title: "Some changes were not saved",
+        body: "Your settings were read from the server just now, and changes made before that were not saved.",
+      });
+    }
   }
 
   // The server refused a settings write because this person's store is full
