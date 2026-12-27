@@ -9,6 +9,7 @@ import {
   type HostServicesReply,
 } from "./host-services";
 import type {
+  HelperActionAnswer,
   HelperDecision,
   HelperGround,
   HelperOperation,
@@ -141,7 +142,7 @@ function bench({
   const steps: string[] = [];
   const reads = { begun: { services: 0, "service-actions": 0 }, open: 0, ends: [] as string[] };
   const pause: { cause: HostServicesPause } = { cause: null };
-  const audit = { rows: [...rows], isBroken: false, readsOf: 0 };
+  const audit = { rows: [...rows], isBroken: false, isUnread: false, readsOf: 0 };
   const lists: Array<{ atMs: number; list: HostService[] } | null> = [];
   const failures: string[] = [];
   const timers: Array<{ fn: () => void; ms: number }> = [];
@@ -230,7 +231,10 @@ function bench({
           audit.readsOf++;
           return audit.rows.filter((row) => row.name === name).slice(0, limit);
         },
-        allowedSince: (sinceMs) => audit.rows.filter((row) => row.decision === "allow" && row.atMs >= sinceMs),
+        allowedSince(sinceMs) {
+          if (audit.isUnread) throw new Error("the table is locked");
+          return audit.rows.filter((row) => row.decision === "allow" && row.atMs >= sinceMs);
+        },
       },
       now: () => clock.atMs,
       onList: (told) => lists.push(told),
@@ -691,6 +695,25 @@ describe("a preview", () => {
     expect(status).toBe(503);
     expect(body).toMatchObject({ reason: "helper-error", code: "busy" });
   });
+
+  test("a look that the helper refused or did not answer has one row, also when it was pressed twice", async () => {
+    const b = bench();
+    await b.step();
+    b.helper.on.preview = () => NO_ANSWER;
+    await Promise.all([b.services.preview(NAME, ONE), b.services.preview(NAME, ONE)]);
+    expect(b.reasons()).toEqual(["no-answer"]);
+    b.helper.on.preview = () => errorLine("busy");
+    await b.services.preview(NAME, ONE);
+    expect(b.reasons()).toEqual(["no-answer", "helper-error"]);
+    expect(b.audit.rows[0]).toMatchObject({
+      actorUserId: ONE.id,
+      action: "host.service.preview",
+      name: NAME,
+      decision: "deny",
+      reason: "helper-error",
+      data: {},
+    });
+  });
 });
 
 describe("no action without a preview", () => {
@@ -938,6 +961,66 @@ describe("an action", () => {
     }
   });
 
+  test("the same preview sent again after its end leaves that end the last word, whatever comes back", async () => {
+    const again = (b: Bench, more: Partial<HelperActionAnswer>) =>
+      line({
+        verb: "start", atMs: b.clock.atMs, result: "begun", repeated: true, refusal: null,
+        decision: decisionOf("refuse"), service: b.helper.services[0], ...more,
+      });
+    const REPLIES: ReadonlyArray<[string, (b: Bench) => Reply]> = [
+      ["begun already", (b) => again(b, {})],
+      ["refused", (b) => again(b, { result: "refused", repeated: false, refusal: "preview-expired" })],
+      ["no answer", () => NO_ANSWER],
+      ["not sent", () => ({ fault: "no-helper", sent: false })],
+    ];
+    for (const [what, reply] of REPLIES) {
+      // The helper tells the newest two operations: this one may have left them.
+      for (const isOnRecord of [true, false]) {
+        const b = bench();
+        await b.step();
+        const { id } = await b.press();
+        b.end(NAME, id, "failed", "exited");
+        await b.step();
+        const endedAtMs = b.clock.atMs;
+        if (!isOnRecord) b.change(NAME, () => ({ operations: [] }));
+        await b.steady(3);
+        b.helper.on.start = () => reply(b);
+        await b.services.act(NAME, "start", id, ONE);
+        await b.steady(20);
+        expect([what, isOnRecord, b.reasons()]).toEqual([what, isOnRecord, ["change", "change_failed", "change"]]);
+        expect(b.trail()).toMatchObject([{ outcome: "failed", reason: "exited", endedAtMs }]);
+        expect(b.service()?.asked).toBeNull();
+      }
+    }
+  });
+
+  test("nothing to do, pressed twice, has one end", async () => {
+    const b = bench();
+    await b.step();
+    b.helper.on.start = () =>
+      line({
+        verb: "start", atMs: b.clock.atMs, result: "nothing", repeated: false, refusal: null,
+        decision: decisionOf("nothing"), service: b.helper.services[0],
+      });
+    const { id } = await b.press();
+    expect((await b.services.act(NAME, "start", id, ONE)).status).toBe(200);
+    expect(b.reasons()).toEqual(["change", "change_done", "change"]);
+    expect(b.trail()).toMatchObject([{ outcome: "done" }]);
+  });
+
+  test("the same preview sent again without an answer is followed as what it began", async () => {
+    const b = bench();
+    await b.step();
+    const { id } = await b.press();
+    b.helper.on.start = () => NO_ANSWER;
+    expect((await b.services.act(NAME, "start", id, ONE)).status).toBe(202);
+    expect(b.service()?.asked).toBeNull();
+    expect(b.trail()).toMatchObject([{ outcome: "going" }]);
+    b.end(NAME, id, "done");
+    await b.step();
+    expect(b.reasons()).toEqual(["change", "change", "change_done"]);
+  });
+
   test("a preview that never reached the helper is told as nothing started, and is used up", async () => {
     const b = bench();
     await b.step();
@@ -971,6 +1054,84 @@ describe("an action", () => {
     );
     expect((await sent).status).toBe(200);
     expect(b.service()?.operations).toEqual([operation]);
+  });
+
+  test("a look that was answered before a list and comes after it takes nothing back", async () => {
+    const b = bench();
+    await b.step();
+    const { id } = await b.press();
+    const list = deferred<Reply>();
+    const look = deferred<Reply>();
+    b.helper.on.list = () => list.promise;
+    b.helper.on.preview = () => look.promise;
+    await b.step();
+    const looking = b.services.preview(NAME, ONE);
+    const { atMs } = b.clock;
+    const [service] = b.helper.services;
+    b.clock.atMs += SECOND;
+    b.end(NAME, id, "done");
+    list.resolve(line({ verb: "list", atMs: b.clock.atMs, services: b.helper.services }));
+    await settled();
+    expect(b.reasons()).toEqual(["change", "change_done"]);
+    const decision = decisionOf("begin");
+    const decisions = { start: decision, stop: decision, restart: decision };
+    look.resolve(line({ verb: "preview", atMs, preview: { id: idOf(50), validForMs: MINUTE }, service, decisions }));
+    expect((await looking).status).toBe(200);
+    expect(b.service()?.operations).toMatchObject([{ id, state: "done" }]);
+    expect(b.trail()).toMatchObject([{ outcome: "done" }]);
+  });
+
+  test("of two answers of the same moment the one that tells more of the operations holds", async () => {
+    const going = operationOf(idOf(60));
+    const done = operationOf(idOf(60), { state: "done", endedAtMs: T0 + SECOND });
+    for (const [less, more] of [
+      [[going], [done]],
+      [[], [going]],
+    ]) {
+      for (const isListFirst of [true, false]) {
+        const b = bench();
+        await b.step();
+        const list = deferred<Reply>();
+        const look = deferred<Reply>();
+        b.helper.on.list = () => list.promise;
+        b.helper.on.preview = () => look.promise;
+        await b.steady(3);
+        expect(b.verbs()).toEqual(["list", "list"]);
+        const looking = b.services.preview(NAME, ONE);
+        const { atMs } = b.clock;
+        const decision = decisionOf("begin");
+        const tellList = () =>
+          list.resolve(
+            line({
+              verb: "list", atMs,
+              services: [serviceOf(NAME, { operations: more }), serviceOf(OTHER, { cards: [5] })],
+            }),
+          );
+        const tellLook = () =>
+          look.resolve(
+            line({
+              verb: "preview", atMs, preview: { id: idOf(50), validForMs: MINUTE },
+              service: serviceOf(NAME, { operations: less }),
+              decisions: { start: decision, stop: decision, restart: decision },
+            }),
+          );
+        for (const tell of isListFirst ? [tellList, tellLook] : [tellLook, tellList]) {
+          tell();
+          await settled();
+        }
+        expect((await looking).status).toBe(200);
+        expect(b.service()?.operations).toEqual(more);
+      }
+    }
+  });
+
+  test("an answer to a later question holds, also when the host's clock was set back", async () => {
+    const b = bench();
+    await b.step();
+    b.change(NAME, () => ({ revision: "aaaaaaaaaaaa" }));
+    b.helper.on.list = () => line({ verb: "list", atMs: T0 - 60 * MINUTE, services: b.helper.services });
+    await b.steady(3);
+    expect(b.service()?.revision).toBe("aaaaaaaaaaaa");
   });
 
   test("an operation with its id and another verb is not its own", async () => {
@@ -1017,6 +1178,63 @@ describe("an action whose answer never comes", () => {
     expect(b.verbs().filter((each) => each === "stop")).toHaveLength(1);
     late.resolve(NO_ANSWER);
     expect((await first).status).toBe(202);
+  });
+
+  test("an end that a list told while the answer was awaited is written down with it", async () => {
+    for (const isLost of [true, false]) {
+      const b = bench();
+      await b.step();
+      const id = await b.look();
+      const late = deferred<Reply>();
+      b.helper.on.start = () => late.promise;
+      const sent = b.services.act(NAME, "start", id, ONE);
+      const going = operationOf(id, { beganAtMs: b.clock.atMs });
+      b.begin(NAME, going);
+      b.end(NAME, id, "done");
+      await b.steady(3);
+      // How the press ended is said by its answer first.
+      expect(b.reasons()).toEqual(["change"]);
+      const begun = line({
+        verb: "start", atMs: going.beganAtMs, result: "begun", repeated: false, refusal: null,
+        decision: decisionOf("begin"), service: { ...b.helper.services[0], operations: [going] },
+      });
+      // Whether the helper still tells of it later does not matter any more.
+      b.change(NAME, () => ({ operations: [] }));
+      late.resolve(isLost ? NO_ANSWER : begun);
+      expect((await sent).status).toBe(isLost ? 202 : 200);
+      expect(b.reasons()).toEqual(["change", "change_done"]);
+      expect(b.service()?.asked).toBeNull();
+      await b.steady(20);
+      expect(b.reasons()).toEqual(["change", "change_done"]);
+    }
+  });
+
+  test("an end that a list told while the answer was awaited is not taken back by an older answer", async () => {
+    const b = bench();
+    await b.step();
+    const id = await b.look();
+    const lateStart = deferred<Reply>();
+    const lateStop = deferred<Reply>();
+    b.helper.on.start = () => lateStart.promise;
+    b.helper.on.stop = () => lateStop.promise;
+    const started = b.services.act(NAME, "start", id, ONE);
+    b.begin(NAME, operationOf(id, { beganAtMs: b.clock.atMs }));
+    const other = await b.look();
+    const stopped = b.services.act(NAME, "stop", other, ONE);
+    b.begin(NAME, operationOf(other, { verb: "stop", beganAtMs: b.clock.atMs }));
+    // What the helper answers to the stop: the start goes on. It comes after the list that has its end.
+    const older = line({
+      verb: "stop", atMs: b.clock.atMs, result: "begun", repeated: false, refusal: null,
+      decision: decisionOf("begin"), service: b.helper.services[0],
+    });
+    b.end(NAME, id, "done");
+    await b.steady(3);
+    lateStop.resolve(older);
+    expect((await stopped).status).toBe(200);
+    lateStart.resolve(NO_ANSWER);
+    expect((await started).status).toBe(202);
+    expect(b.reasons()).toEqual(["change", "change", "change_done"]);
+    expect(dataOf(b, "change_done")).toEqual({ preview: id });
   });
 
   test("it did not begin, once 70 seconds are over and nobody has its operation", async () => {
@@ -1146,6 +1364,54 @@ describe("a restart in the middle of an action", () => {
     await b.steady(20);
     expect(b.audit.rows).toHaveLength(4);
     expect(b.service()?.asked).toBeNull();
+  });
+
+  test("while the rows of before cannot be read nothing but a stop is sent", async () => {
+    const b = bench({ rows: [changeRow(idOf(70), T0 - MINUTE)] });
+    b.audit.isUnread = true;
+    await b.step();
+    const id = await b.look();
+    for (const verb of ["start", "restart"] as const) {
+      expect(refusalOf(await b.services.act(NAME, verb, id, ONE))).toEqual([503, "audit_unavailable"]);
+    }
+    expect(b.verbs()).toEqual(["list", "preview"]);
+    expect((await b.services.act(NAME, "stop", id, ONE)).status).toBe(200);
+    b.audit.isUnread = false;
+    await b.steady(3);
+    const next = await b.look();
+    // Now it is known that one of before is still open.
+    expect(refusalOf(await b.services.act(NAME, "start", next, ONE))).toEqual([409, "action_under_way"]);
+  });
+
+  test("that they cannot be read is told after an action under way and after a pause", async () => {
+    const b = bench();
+    b.audit.isUnread = true;
+    await b.step();
+    const id = await b.look();
+    b.pause.cause = "switch";
+    expect(refusalOf(await b.services.act(NAME, "start", id, ONE))).toEqual([409, "paused_on_page"]);
+    b.pause.cause = null;
+    b.helper.on.stop = () => NO_ANSWER;
+    expect((await b.services.act(NAME, "stop", id, ONE)).status).toBe(202);
+    const next = await b.look();
+    expect(refusalOf(await b.services.act(NAME, "start", next, ONE))).toEqual([409, "action_under_way"]);
+  });
+
+  test("what was sent since the start is not taken up while its second row waits to be written", async () => {
+    const b = bench();
+    b.audit.isUnread = true;
+    await b.step();
+    const { id } = await b.press("stop");
+    b.end(NAME, id, "done");
+    b.audit.isBroken = true;
+    await b.step();
+    expect(b.reasons()).toEqual(["change"]);
+    b.audit.isUnread = false;
+    await b.steady(3);
+    expect(b.service()?.asked).toBeNull();
+    b.audit.isBroken = false;
+    await b.steady(3);
+    expect(b.reasons()).toEqual(["change", "change_done"]);
   });
 
   test("an open row is found behind any number of refusals", async () => {

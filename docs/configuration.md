@@ -39,7 +39,7 @@ form; switches take only `1` or `0`. The bounds are in
 | `DECKTERM_TERMINAL_LIST_ENDED_LIMIT` | `10` | Ended sessions listed in the sessions drawer (`0`: active ones only). Retention is unaffected. |
 | `DECKTERM_TASK_MAX_ROUNDS` | `5` | Worker and judge rounds of a task. |
 | `DECKTERM_TASK_PROVIDERS` | `codex,claude` | Agents tasks may use. |
-| `DECKTERM_OPERATOR_TMUX_DIR` | `/tmp/tmux-<uid>` | Folder of the operator tmux sockets listed in the Agents panel. |
+| `DECKTERM_OPERATOR_TMUX_DIR` | `/tmp/tmux-<uid>` | Folder of the operator tmux sockets listed in the Agents panel. It is used only when the service account owns it and nobody else may write to it (tmux makes it 0700). |
 | `DECKTERM_OPERATOR_TMUX_BIN` | `/usr/bin/tmux` | tmux program of the operator sessions. |
 | `OPENCODE_WEB_DEBUG` | unset | `1` turns debug logging on (traffic and lifecycle detail). Failures print as one error line each without it. With `1` the answer to a failed API request also carries the error's text: keep it off on a server other people reach. |
 | `DECKTERM_SHUTDOWN_GRACE_MS` | `5000` | On a stop, how long DeckTerm waits for requests and database writes in flight before it exits (0 to 60000; keep it below the unit's `TimeoutStopSec`). tmux sessions are never ended by a stop. |

@@ -19,6 +19,7 @@ import {
 } from "./host-services-contract";
 import type {
   HelperActionAnswer,
+  HelperDecision,
   HelperListAnswer,
   HelperPreviewAnswer,
   HelperRequest,
@@ -78,10 +79,17 @@ const PREVIEW = String.raw`{
 }`.replace("{ }", () => SERVICE);
 
 const DECISION = JSON.stringify((JSON.parse(PREVIEW) as HelperPreviewAnswer).decisions.start);
-const filled = (text: string) =>
-  text.replace('"decision":{ }', () => '"decision":' + DECISION).replace('"service":{ }', () => '"service":' + SERVICE);
+/** The same service with nothing against it. */
+const DECISION_TO_BEGIN = JSON.stringify({
+  ...(JSON.parse(DECISION) as HelperDecision),
+  would: "begin",
+  grounds: (JSON.parse(DECISION) as HelperDecision).grounds.slice(0, 1),
+});
+const filled = (text: string, decision = DECISION) =>
+  text.replace('"decision":{ }', () => '"decision":' + decision).replace('"service":{ }', () => '"service":' + SERVICE);
 const BEGUN = filled(
   '{"v":1,"ok":true,"verb":"start","atMs":1800000004000,"result":"begun","repeated":false,"refusal":null,"decision":{ },"service":{ }}',
+  DECISION_TO_BEGIN,
 );
 const REFUSED = filled(
   '{"v":1,"ok":true,"verb":"start","atMs":1800000004000,"result":"refused","repeated":false,"refusal":"grounds","decision":{ },"service":{ }}',
@@ -484,14 +492,17 @@ describe("contradictions, each with a twin that is none", () => {
   });
 
   test("the same in the decision of an action", () => {
-    expect(parseHelperAnswer(changed(BEGUN, ["decision", "would"], "begin"), ASK_START)).toEqual(
+    expect(parseHelperAnswer(changed(BEGUN, ["decision", "grounds", 0, "met"], false), ASK_START)).toEqual(
       notUnderstood("contradiction"),
     );
   });
 
   test("a result and its refusal", () => {
-    const result = (word: string, refusal: string | null) =>
-      parseHelperAnswer(changed(changed(BEGUN, ["result"], word), ["refusal"], refusal), ASK_START);
+    const FITS = { begun: "begin", nothing: "nothing", refused: "refuse" };
+    const result = (word: keyof typeof FITS, refusal: string | null) => {
+      const decided = changed(BEGUN, ["decision", "would"], FITS[word]);
+      return parseHelperAnswer(changed(changed(decided, ["result"], word), ["refusal"], refusal), ASK_START);
+    };
     for (const refusal of ["grounds", "preview-changed", "preview-expired", "preview-unknown"]) {
       expect((answerOf(result("refused", refusal)) as HelperActionAnswer).refusal as string | null).toBe(refusal);
       expect(result("begun", refusal)).toEqual(notUnderstood("contradiction"));
@@ -500,6 +511,29 @@ describe("contradictions, each with a twin that is none", () => {
     expect(result("refused", null)).toEqual(notUnderstood("contradiction"));
     expect(result("begun", null).kind).toBe("answer");
     expect(result("nothing", null).kind).toBe("answer");
+  });
+
+  test("a result that does not follow from its decision", () => {
+    const REST = { begun: null, nothing: null, refused: "grounds" };
+    const answer = (result: keyof typeof REST, would: string, refusal: string | null, repeated = false) => {
+      const decided = changed(BEGUN, ["decision", "would"], would);
+      const told = changed(changed(decided, ["result"], result), ["refusal"], refusal);
+      return parseHelperAnswer(changed(told, ["repeated"], repeated), ASK_START);
+    };
+    const FITS = [["begun", "begin"], ["nothing", "nothing"], ["refused", "refuse"]] as const;
+    for (const [result, fitting] of FITS) {
+      for (const [, would] of FITS) {
+        const parsed = answer(result, would, REST[result]);
+        if (would === fitting) expect(parsed.kind).toBe("answer");
+        else expect([result, would, parsed]).toEqual([result, would, notUnderstood("contradiction")]);
+        // A repeated answer tells an earlier decision beside the one of now.
+        expect(answer(result, would, REST[result], true).kind).toBe("answer");
+      }
+    }
+    // Such a look is refused whatever would be decided now.
+    for (const refusal of ["preview-changed", "preview-expired", "preview-unknown"]) {
+      for (const [, would] of FITS) expect(answer("refused", would, refusal).kind).toBe("answer");
+    }
   });
 
   test("a state that is known without a source or without the time it was confirmed", () => {
@@ -536,7 +570,8 @@ describe("contradictions, each with a twin that is none", () => {
     expect(preview(["decisions", "start", "grounds", 0, "seenAtMs"], null).kind).toBe("answer");
     expect(preview(["decisions", "start", "grounds"], []).kind).toBe("answer");
     // A repeated answer to an action whose decision, made now, is another one.
-    expect(parseHelperAnswer(changed(BEGUN, ["repeated"], true), ASK_START).kind).toBe("answer");
+    const later = changed(BEGUN, ["decision"], JSON.parse(DECISION) as Json);
+    expect(parseHelperAnswer(changed(later, ["repeated"], true), ASK_START).kind).toBe("answer");
   });
 });
 

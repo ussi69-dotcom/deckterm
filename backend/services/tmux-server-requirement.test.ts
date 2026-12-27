@@ -71,7 +71,8 @@ test("the error names the unit to start", async () => {
     .createSession("t1", tmpdir(), 80, 24, "u1", "u@example.com")
     .then(() => null)
     .catch((caught) => caught as Error);
-  expect(error?.message).toContain("deckterm-tmux.service");
+  // A user unit (deploy/README.md), so the command needs --user.
+  expect(error?.message).toContain("systemctl --user start deckterm-tmux.service");
   expect(error?.message).toContain(socketPath);
 });
 

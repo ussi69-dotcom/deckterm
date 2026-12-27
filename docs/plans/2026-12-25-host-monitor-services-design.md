@@ -363,11 +363,15 @@ is sent.
 | No permission, or the helper's error `not-allowed` | `not-allowed` | failed | certainly not begun |
 | No answer in time | `no-answer` | failed | **outcome not known** |
 | Closed before the line feed, or longer than 64 KiB | `not-understood` | failed | **outcome not known** |
-| No JSON, a field that is missing or of another type, a contradiction (`begin` with a ground that is not met) | `not-understood` | failed | **outcome not known** |
+| No JSON, a field that is missing or of another type, a contradiction (`begin` with a ground that is not met, or a result that does not follow from the decision beside it, but for a repeated one) | `not-understood` | failed | **outcome not known** |
 | Another `v`, or `unsupported-version` | `other-version` | failed | outcome not known; with the error certainly not begun |
-| Another error of the list | `helper-error` with its code | failed; `busy` and `unknown-name` whole | certainly not begun |
+| Any other error, also one with a code that DeckTerm does not know | `helper-error` with its code | failed; `busy` and `unknown-name` whole | certainly not begun: with an error nothing has changed, whatever its word |
 | A field more than the contract has | ignored | whole | as answered |
-| A word for a state, source or reason that DeckTerm does not know | that one is "not known" | whole | as answered |
+| A word for one of the four states, a source or a reason that DeckTerm does not know | that one is "not known" | whole | as answered |
+
+A word by which the page would act is never guessed: with another word for a verb, an operation's state, a decision, a
+result or a refusal the whole answer is not understood. The client reads up to the line feed and closes; what a helper
+sends behind it in the same piece makes the answer not understood, and what would come later is not waited for.
 
 A newer helper is thus never half understood: it either still speaks version 1, or nothing is told and nothing is
 offered. **No request is ever sent again by itself.** What a lost answer leads to is in part 3.
@@ -529,6 +533,11 @@ export type HostServiceAct = {
 A list older than three of its intervals counts as not known, by the rule of the other readers (`STALE_INTERVALS`).
 After a failed request the last list stays until then, with its time.
 
+Two questions can be under way side by side, and the later one may be answered first. Of two such answers the one that
+the helper gave later holds, by its own time. When both have the same time, the one that tells more of the operations
+holds: the end of one that goes on in the other, or a newer one that the other does not have yet. Else the answer to the
+later question holds.
+
 ### The routes
 
 They stand in a file of their own, `host-services-routes.ts`, which the server registers as it does the sign-in routes
@@ -565,7 +574,7 @@ export type HostServiceResult =
 | 409 | `preview_unknown` | an id that this person did not get here |
 | 409 | `action_under_way` | an action: another one for this service has no outcome yet, but for a stop; a look: another person's look at this service is under way |
 | 409 | `paused_by_host`, `paused_on_page` | a pause |
-| 503 | `audit_unavailable` | the row before the action could not be written |
+| 503 | `audit_unavailable` | the row before the action could not be written; or, but for a stop, the rows from before DeckTerm's start could not be read yet, so nobody knows whether an action of then is still open |
 
 A person whose account is turned off is answered 403 by the server's early answer before these routes run, also where
 the monitor or this part is off (`docs/plans/2026-12-26-turned-off-account.md`).
@@ -614,7 +623,7 @@ Resource type `host-service`, resource id the service's name. The rule is that o
 | Action | When | Decision, reason | Data |
 |---|---|---|---|
 | `host.service.read` | a refused read | deny, as the access says | none |
-| `host.service.preview` | a refused preview; also an action without a valid verb by a person who may not act | deny, the reason | none |
+| `host.service.preview` | a refused preview, by DeckTerm or by the helper, and one without a usable answer; also an action without a valid verb by a person who may not act | deny, the reason | none |
 | `host.service.start`, `.stop`, `.restart` | refused by DeckTerm | deny, the reason | the verb |
 | the same | before it is sent | allow, `change` | preview id, revision, cards, each ground's id with met or not, `example` |
 | the same | it ended well | allow, `change_done` | preview id |
@@ -628,8 +637,8 @@ record of each preview and action, with the calling process and not the person; 
 
 A refusal of the right always leaves a row: where the request names no valid verb, it is written as a refused preview,
 because the right is the same for a look and for an action and every action begins with a look. When a look is sent
-again after its operation is over, and this press begins nothing, no second row is written: the end of the first press
-stays.
+again after its end is written down, no other second row is written, whatever comes back: the end of the first press
+stays. One that is sent again while its operation goes on is followed as the one operation that it began.
 
 **The trail on the page** is read from these rows with `listAuditPage` (`services/audit-trail.ts`) by type and name,
 joined with the helper's two operations by the preview's id. An operation without a row was not begun through this
@@ -657,9 +666,12 @@ Beside that an action needs an id that only an answer to this person had. The tw
    stop.
 2. With every sample `status` of that service is asked, but not while the host pauses.
 3. **An operation with this preview's id is there**: it began. From then on its state is told, and its end written down.
+   What a list told of it while the answer was still awaited counts too, and an end that was told stays the end when an
+   older answer comes after it.
 4. **There is none, `deciding` is false, and 70 seconds have passed since the request was sent**: it did not begin and
    cannot any more (promises 5 and 6). This holds for a helper that was started anew too: it knows the operations on
    record and no preview from before. `change_failed`, "not begun".
+   When the host defines the service no more, nobody can tell it: `change_unknown`, after the same time.
 5. **There is none, but both operations are newer than the request**: `change_unknown`. This needs two others in the
    meantime.
 6. While the helper gives no answer it stays "not known", however long.
@@ -671,8 +683,9 @@ DeckTerm never sends the action a second time, although it could without harm: a
 The operation goes on: the helper has it. DeckTerm has forgotten its previews, so an old page's confirmation is refused
 with `preview_unknown` and the person looks again. Whatever has a row `change` of the last 24 hours without a second row
 is taken up as "outcome open" with the first list, and points 3 to 6 apply; the 70 seconds then count from the row's
-time or from the start, whichever is later. A stop of the service waits for requests in flight as today, 5 seconds; an
-answer that comes later is found by the same way.
+time or from the start, whichever is later. What was sent since the start is not taken up, also while its second row
+still waits to be written. A stop of the service waits for requests in flight as today, 5 seconds; an answer that comes
+later is found by the same way.
 
 ### What needs a look
 
@@ -975,7 +988,7 @@ set forward just after a lost press, the sentence can come too early; no action 
 | an outcome is open | "The outcome of the last {start} is not known yet." |
 | taken out | "The host has taken this service out." |
 | too often | "Too many looks in a minute. Wait a moment." · "Too many actions in a minute. Wait a moment." |
-| audit row | "Nothing was sent, because it could not be recorded. Try again." |
+| audit row | "Nothing was sent, because the audit trail could not be read or written. Try again." |
 | the part was switched off since | "The services are switched off on this server. Nothing was sent." |
 | 403 without a reason that is known here | the server's own words; without any, the sentence of the first row |
 

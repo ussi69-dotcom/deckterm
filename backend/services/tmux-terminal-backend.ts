@@ -328,11 +328,32 @@ export class TmuxServerUnavailableError extends Error {
         `unit so that sessions survive a backend restart; starting it here ` +
         `would put it back inside deckterm.service's control group, where the ` +
         `next restart destroys every session. Start it with: ` +
-        `systemctl start deckterm-tmux.service`,
+        `systemctl --user start deckterm-tmux.service`,
     );
     this.name = "TmuxServerUnavailableError";
     this.socketPath = socketPath;
   }
+}
+
+/**
+ * HTTP answer for a new terminal refused by TmuxServerUnavailableError, or
+ * null for other errors. The error's own message names the socket and is for
+ * the server's log only.
+ */
+export function tmuxServerUnavailableResponse(
+  err: unknown,
+): { status: 503; body: { error: string; reason: string } } | null {
+  if (!(err instanceof TmuxServerUnavailableError)) return null;
+  return {
+    status: 503,
+    body: {
+      error:
+        "A new terminal cannot be opened: the tmux server of this DeckTerm " +
+        "is not running. An administrator has to start its unit " +
+        "(deckterm-tmux.service).",
+      reason: "tmux_server_not_running",
+    },
+  };
 }
 
 // tmux's own default is 2,000 lines (reasons on ensureServerOptions below).

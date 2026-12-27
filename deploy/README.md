@@ -167,8 +167,12 @@ mkdir -p ~/.config/systemd/user/deckterm.service.d
 printf '[Unit]\nWants=deckterm-tmux.service\nAfter=deckterm-tmux.service\n' \
   > ~/.config/systemd/user/deckterm.service.d/tmux-unit.conf
 systemctl --user daemon-reload
-systemctl --user enable --now deckterm-tmux.service
+systemctl --user enable deckterm-tmux.service
 ```
+
+`enable` without `--now` is deliberate: it makes the unit start at boot and
+leaves it stopped for now. Started while DeckTerm's own tmux server still runs,
+the unit ends every open session (next section).
 
 Then add to the settings file (`shared/.env`):
 
@@ -176,21 +180,58 @@ Then add to the settings file (`shared/.env`):
 TMUX_REQUIRE_EXTERNAL_SERVER=1
 ```
 
-With that set, the backend refuses to start a tmux server itself: if the unit is
-not running it fails terminal creation with a message naming the unit, instead of
-silently recreating the original problem. Leave it unset for local checkouts,
-where no unit is installed and the implicit start is what you want.
+With that set, the backend refuses to start a tmux server itself, instead of
+silently recreating the original problem. While the unit is not running, opening
+a new terminal is answered with HTTP 503, the reason `tmux_server_not_running`
+and the sentence "A new terminal cannot be opened: the tmux server of this
+DeckTerm is not running. An administrator has to start its unit
+(deckterm-tmux.service)."; the page shows that sentence. Leave it unset for local
+checkouts, where no unit is installed and the implicit start is what you want.
 
 The drop-in uses `Wants=` rather than `Requires=` so a broken tmux server does
 not take the web UI down with it.
 
+Finish with the steps of the next section, also on a server without open
+sessions: they put the unit and the setting into use.
+
 ### Migrating a running box
 
-Sessions cannot be moved between control groups. Adopting this costs **one last
-restart that destroys the current sessions** — after that they are protected.
+Sessions cannot be moved between control groups. Adopting this **ends the current
+sessions once**, in whatever order it is done; after that they are protected.
 Check what is running in them first and save anything you need: each
 session's transcript (`$DECKTERM_STATE_DIR/tmux/pipes/<session>.log`) is deleted
 once the session is gone — on close, or at the latest on the next startup.
+
+The order is: stop the backend, end the old tmux server, start the tmux unit,
+start the backend. Run it over SSH, not in a DeckTerm terminal: that terminal
+ends with the old tmux server, halfway through the steps.
+
+```bash
+systemctl --user stop deckterm.service
+# ends the old tmux server and every session in it
+(cd ~/apps/deckterm/current && env -i HOME="$HOME" \
+  PATH="$HOME/.local/bin:$HOME/.bun/bin:/usr/local/bin:/usr/bin:/bin" \
+  ~/.bun/bin/bun --env-file="$HOME/apps/deckterm/shared/.env" \
+  backend/tmux-server-launch.ts --kill)
+systemctl --user start deckterm-tmux.service
+systemctl --user is-active deckterm-tmux.service   # must print "active"
+systemctl --user start deckterm.service
+```
+
+The second step is needed because of `KillMode=process`: stopping
+`deckterm.service` leaves the old tmux server running on the socket. The backend
+is stopped first so that it cannot start another one in its own control group
+in between.
+
+Do **not** start the tmux unit while the old server runs. `tmux start-server`
+then only connects to that server and exits, so the unit has no process of its
+own. systemd takes the unit as finished and runs its `ExecStop`, which ends the
+old server with every session, and the unit is left inactive.
+
+If `is-active` prints `inactive`, the old server was still running at the start;
+that start has ended it, so start the tmux unit once more before the backend.
+Afterwards `systemctl --user status deckterm-tmux.service` lists the tmux server
+under the unit's own `CGroup`.
 
 ### The socket path is derived, never hardcoded
 
