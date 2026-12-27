@@ -2184,9 +2184,7 @@ async function resolveClipboardHomeTarget(c: any): Promise<
   };
   // Only reached with isolation on, where the context is never legacy.
   if (ctx.kind !== "brokered") return deny("clipboard_not_brokered");
-  const stateDir =
-    process.env.DECKTERM_STATE_DIR ||
-    `${process.env.HOME || "/home/deploy"}/.deckterm`;
+  const stateDir = resolveStateDir();
   let facts: ReturnType<typeof gatherOsAccountFacts>;
   try {
     facts = gatherOsAccountFacts(
@@ -2976,9 +2974,7 @@ function probeAdoptionAccount(
   userId: string,
   mapping: NonNullable<AdoptionMapping>,
 ): AdoptionAccount | null {
-  const stateDir =
-    process.env.DECKTERM_STATE_DIR ||
-    `${process.env.HOME || "/home/deploy"}/.deckterm`;
+  const stateDir = resolveStateDir();
   const orNull = <T>(lookup: () => T): T | null => {
     try {
       return lookup();
@@ -12008,7 +12004,7 @@ async function getTmuxSessionInfo(
   if (backend) return backend.getSessionInfo(sessionName);
   if (!tmuxTerminalBackend) {
     return {
-      cwd: process.env.HOME || "/home/deploy",
+      cwd: process.env.HOME || "/",
       cols: 120,
       rows: 30,
       panePid: 0,
@@ -15317,10 +15313,7 @@ export function createWebApp(
   // ---------------------------------------------------------------------
 
   function osMappingProtectedPaths(): string[] {
-    const stateDir =
-      process.env.DECKTERM_STATE_DIR ||
-      `${process.env.HOME || "/home/deploy"}/.deckterm`;
-    return osMappingProtectedPathsFor(stateDir);
+    return osMappingProtectedPathsFor(resolveStateDir());
   }
 
   /** The facts and the policy an account link is checked against, or null when
