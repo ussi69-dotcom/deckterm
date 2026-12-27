@@ -27,6 +27,7 @@ release candidate.
 - Discard on a disk that takes upper and lower case, or two forms of an accented letter, for the same name: a symbolic link that leads nowhere is now found in the way under its other spelling too, and Discard is refused as for any other link there.
 - Discard with several paths finds untracked folders also where the repository's own setting `status.showUntrackedFiles` hides them; before, it restored the changed files and said nothing about the folder. With per-user isolation that setting still counts.
 - Discard of a changed `.gitignore` together with untracked files is refused before anything is changed, with the advice to discard the change of the ignore file first. Before, the restored file changed which files were removed: an ignored one could go, or an untracked one stay.
+- Settings: opening the page no longer saves the default folder again each time. A folder that you type or pick is saved as before.
 
 ## [1.0.0-rc.22] - 2026-12-27
 

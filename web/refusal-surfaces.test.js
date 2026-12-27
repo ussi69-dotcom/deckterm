@@ -916,9 +916,23 @@ test("a New button that is off has the neutral look of a button that waits, also
   }
 });
 
+test("the saved default folder is shown and not saved again; a folder the person commits is saved", () => {
+  const page = buildMethods(["applyDefaultCwd", "setDirectoryValue"], {});
+  const writes = [];
+  page.settingsStore = { set: (key, value) => writes.push([key, value]) };
+  page.directoryInput = { value: "", title: "" };
+  page.markDirectoryDraftEdited = () => {};
+  page.applyDefaultCwd("/work");
+  expect(page.directoryInput).toEqual({ value: "/work", title: "/work" });
+  expect(writes).toEqual([]);
+  page.setDirectoryValue("/typed", { force: true, userDraft: true });
+  expect(writes).toEqual([["files.defaultCwd", "/typed"]]);
+});
+
 // What the page writes by itself when it starts, over the real settings
-// store: the saved default folder goes back into the working-directory field,
-// which saves it again.
+// store: nothing where the browser has a current copy, the moved layout where
+// the copy has the older one, the marks of the moved old values where it has
+// no copy.
 test("the page start writes no setting for a turned-off account", () =>
   withFreshFlag(async () => {
     const { createSettingsStore } = require("./settings-store.js");
@@ -934,6 +948,7 @@ test("the page start writes no setting for a turned-off account", () =>
       "layout.schemaVersion": 4,
       "files.defaultCwd": "/work",
     });
+    const OLD_LAYOUT = JSON.stringify({ ...JSON.parse(COPY), "layout.schemaVersion": 3 });
     // refused: the server refuses the first read already, as it does when the
     // account was off before the page was opened.
     const start = async ({ accountOff = false, refused = false, copy = COPY }) => {
@@ -971,8 +986,9 @@ test("the page start writes no setting for a turned-off account", () =>
       await Bun.sleep(0);
       return sent;
     };
-    expect(await start({})).toEqual([["files.defaultCwd"]]);
-    expect(await start({ accountOff: true })).toEqual([]);
+    expect(await start({})).toEqual([]);
+    expect((await start({ copy: OLD_LAYOUT }))[0]).toContain("layout.schemaVersion");
+    expect(await start({ accountOff: true, copy: OLD_LAYOUT })).toEqual([]);
     // The status has not arrived yet; the refused read is enough.
     expect(await start({ refused: true })).toEqual([]);
     // A browser without a copy marks its old values as moved, but not for

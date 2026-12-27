@@ -10748,10 +10748,11 @@ class TerminalManager {
 
   // Side effect for files.defaultCwd. A path value used purely as a navigation
   // default — NOT trusted as authorized (Codex #4); the backend file gates still
-  // apply on the resulting loadDir. Only restores a non-empty stored value.
+  // apply on the resulting loadDir. Only restores a non-empty stored value, and
+  // never saves it again: it comes from the store.
   applyDefaultCwd(value) {
     const dir = typeof value === "string" ? value : "";
-    if (dir) this.setDirectoryValue(dir, { force: true });
+    if (dir) this.setDirectoryValue(dir, { force: true, persist: false });
   }
 
   // Side effect for editor.autosave ("off"|"1000"|"5000"). Live-updates every
