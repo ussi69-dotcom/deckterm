@@ -14,7 +14,7 @@ release candidate.
 ### Fixed
 
 - Terminals: when a person's account is turned off, their open terminals keep their last output as it was. Before, the word `user_disabled` was printed after the prompt. The page also asks why it was disconnected before it tries to connect again.
-- With Cloudflare Access or the tunnel sign-in, the page of a person whose account is turned off no longer lets them press things that cannot work without a word. Settings, Files, a linked view, an operator and a session from the Sessions list or the Agents panel lead to the card or the notice that says why, and nothing is sent; open Settings are closed. The CPU, RAM and disk figures and the counts of sessions are hidden instead of keeping their last values, and the lists of sessions are greyed.
+- With Cloudflare Access or the tunnel sign-in, the page of a person whose account is turned off says why when they press something that cannot work any more. Settings, Files, a linked view, an operator and a session from the Sessions list or the Agents panel lead to the card or the notice that says why, and nothing is sent; open Settings are closed. The CPU, RAM and disk figures and the counts of sessions are hidden instead of keeping their last values, and the lists of sessions are greyed.
 - While an account is turned off, the plus on the New buttons is greyed as well.
 - Opening the page in a browser that has no copy of the settings no longer sends a write for a person whose account is turned off. It was refused and left a row in the audit trail each time. After a refused first read of the settings, the page now holds writes back until the server says whose settings they are.
 
