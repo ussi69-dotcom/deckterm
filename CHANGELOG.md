@@ -43,6 +43,7 @@ release candidate.
 - Sessions list: a refusal that says why, for example that your account is turned off, is shown as that sentence alone, without "Failed to load sessions" before it.
 - Signing out also forgets the order of the terminal tabs that the browser kept.
 - Discard of a changed ignore file together with untracked files removes the files that the list showed and leaves the ignored ones alone, also when the ignore file is one that the Git setting `core.excludesFile` names. Before, the ignore file was restored first and changed which files were removed. When the second half of a Discard fails, the message says what was already removed.
+- Search and replace: a file given as the folder to replace in is answered with "… is a file, not a folder", in the preview and in the replace itself, instead of a server error.
 
 ## [1.0.0-rc.22] - 2026-12-27
 

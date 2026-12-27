@@ -20221,6 +20221,15 @@ export function createWebApp(
       return c.json(scoped.body, { status: scoped.status as any });
     }
 
+    // As in the search: grep starts in this folder. Under per-user isolation
+    // the root helper refuses a plain file there and the preview is empty.
+    if (execCtx.ctx.kind === "legacy") {
+      const folderStat = await stat(join(scoped.root, scoped.relPath)).catch(() => null);
+      if (folderStat && !folderStat.isDirectory()) {
+        return c.json({ error: `${requestedCwd} is a file, not a folder` }, 400);
+      }
+    }
+
     try {
       if (body.preview === true) {
         let explicitPaths: string[] | null = null;
