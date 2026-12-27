@@ -92,58 +92,16 @@ re-attaches (test: `backend/attach-exit-liveness.test.ts`).
 
 ## API
 
-| Endpoint                    | Method    | Description                              |
-| --------------------------- | --------- | ---------------------------------------- |
-| `/api/health`               | GET       | Server status and release identity       |
-| `/api/stats`                | GET       | CPU, RAM and disk usage                  |
-| `/api/terminals`            | GET, POST | List or create PTYs                      |
-| `/api/terminals/:id`        | DELETE    | Kill a PTY                               |
-| `/api/terminals/:id/resize` | POST      | Resize a PTY                             |
-| `/ws/terminals/:id`         | WS        | Terminal I/O stream                      |
-| `/api/browse?path=`         | GET       | List an authorized directory             |
-| `/api/files/download?path=` | GET       | Download an authorized regular file      |
-| `/api/files/upload?path=`   | POST      | Upload into an authorized directory; a taken name is refused (409) unless `onExists=keep_both` or `onExists=replace` (old file to Trash first) |
-| `/api/files/mkdir?path=`    | POST      | Create a directory                       |
-| `/api/files`                | DELETE    | Move an item to same-root Trash          |
-| `/api/files/rename`         | POST      | Rename an item                           |
-| `/api/files/trash?path=`    | GET       | List the current root's Trash items      |
-| `/api/files/trash/restore`  | POST      | Restore one Trash item without overwrite |
-| `/api/files/trash/purge`    | POST      | Permanently purge one Trash item         |
-| `/api/operators`            | GET       | Running operator sessions (outside DeckTerm) the actor may open |
-| `/api/operators/:name/attach` | POST    | Open (or return) an attached view; closing it only detaches |
+The routes are registered in `createWebApp()` in `backend/server.ts`: health and stats, terminals
+(`/api/terminals`, `/ws/terminals/:id`), files with a same-root Trash (`/api/browse`, `/api/files/*`),
+git, tasks, settings and the operator sessions that run outside DeckTerm (`/api/operators`).
 
 Unsafe same-origin API calls need `X-DeckTerm-Request: 1`. The browser client
 adds it through `web/api-client.js`; keep new client mutations on that path.
 
 ## Runtime configuration
 
-| Variable | Default | Meaning |
-|---|---|---|
-| `PORT` | `4174` | HTTP port (the installer picks the first free one from 4173) |
-| `HOST` | `127.0.0.1` | Bind address; safe local default |
-| `OPENCODE_WEB_DEBUG` | unset | `1` turns debug logging on (compatibility name) |
-| `OPENCODE_WEB_MAX_TERMINALS` | `40` | Server-wide terminal cap (per person: `MAX_TERMINALS_PER_USER`, 10) |
-| `MAX_TERMINALS_PER_USER` | `10` | Per-actor PTY cap |
-| `ALLOWED_FILE_ROOTS` | service home | Authorized legacy file roots, comma-separated |
-| `DECKTERM_STATE_DIR` | `~/.deckterm` | Private database, tmux and task state |
-| `TMUX_BACKEND` | unset (off) | `1` keeps terminals in tmux; the installer sets it |
-| `DECKTERM_PUBLISH_MODE` | empty (= `local`) | `local`, `cloudflare-access` (`cloudflare`), `cloudflare-tunnel`, `nginx`, `direct`; anything else refuses to start |
-| `TRUSTED_ORIGINS` | empty | Exact comma-separated HTTP(S) browser origins |
-| `CF_ACCESS_REQUIRED` | unset (off) | `1` requires Cloudflare Access JWT validation |
-| `CF_ACCESS_TEAM_NAME` / `CF_ACCESS_AUD` | empty | Required issuer team and audience when CF Access is required |
-| `DECKTERM_OIDC_REQUIRED` | unset | `1` switches on company sign-in (Entra ID); `DECKTERM_OIDC_*` hold its values |
-| `DECKTERM_OS_ISOLATION` | unset (off) | `1`: terminals, files, git and search run as each person's mapped Unix account through the root helper, or are denied |
-| `DECKTERM_TRUSTED_TEAM` | unset | Trusted-team declaration: `1` allows a second person while isolation is off (all act as the service account); audited at every start |
-| `DECKTERM_MIN_UID` | `1000` | Lowest mappable Unix user id |
-| `DECKTERM_OS_USERS_GROUP` | `deckterm-users` | Group a mappable account must be in |
-| `DECKTERM_PRIVILEGED_GIDS` | empty | Extra group ids that make an account unmappable |
-| `DECKTERM_ISOLATION_PER_UID_CAP` | `8` | Concurrent brokered file/git/search operations per uid (`429` above) |
-| `DECKTERM_ISOLATION_GLOBAL_CAP` | `64` | The same across all users |
-| `DECKTERM_RELEASE` | `RELEASE_ID` file, else `dev` | Release identity returned by health |
-| `DECKTERM_OPERATOR_TMUX_DIR` | `/tmp/tmux-<uid>` | Operator tmux socket folder (owned by the service user, 0700) |
-| `DECKTERM_OPERATOR_TMUX_BIN` | `/usr/bin/tmux` | tmux binary the operator servers run |
-
-The full table, checked against the code, is in `docs/configuration.md`.
+The defaults bind `127.0.0.1:4174` and keep state in `~/.deckterm`. The full table, checked against the code, is in `docs/configuration.md`.
 
 Public or proxy publishing, and Cloudflare Access, require explicit
 `TRUSTED_ORIGINS`; the server refuses to start without them. Values must be
