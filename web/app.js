@@ -8171,7 +8171,28 @@ class TerminalManager {
       return;
     }
     const answer = res.ok ? await res.json().catch(() => null) : null;
+    this.forgetSignedOutPerson();
     window.location.assign(this.signOutDestination(answer?.redirect));
+  }
+
+  // What the page keeps of the person in this browser and gets again from the
+  // server, or can do without: the recent messages, the record of sessions,
+  // the offline copy of the settings and the palette's recent list. The old
+  // lists and settings that are not moved to a person yet stay: this browser
+  // holds their only copy.
+  forgetSignedOutPerson() {
+    this.sessionRegistry?.clear();
+    for (const [area, key] of [
+      ["sessionStorage", window.ComposeSheet?.COMPOSE_HISTORY_STORAGE_KEY],
+      ["localStorage", window.SettingsStore?.SETTINGS_CACHE_STORAGE_KEY],
+      ["localStorage", window.PaletteProviders?.PALETTE_MRU_KEY],
+    ]) {
+      try {
+        if (key) window[area].removeItem(key);
+      } catch {
+        // Storage is not available: nothing is kept there either.
+      }
+    }
   }
 
   signOutDestination(redirect) {

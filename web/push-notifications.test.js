@@ -385,17 +385,39 @@ describe("PushNotificationManager", () => {
     expect(bare.getStatus().supported).toBe(false);
   });
 
-  test("the page's sign-out switches push off before it asks the server to end the session", async () => {
+  // The page's sign-out (web/app.js), with the server's answer to the logout.
+  async function signOutPage(answer) {
+    const { COMPOSE_HISTORY_STORAGE_KEY } = require("./compose-sheet.js");
+    const { SETTINGS_CACHE_STORAGE_KEY } = require("./settings-store.js");
+    const { PALETTE_MRU_KEY } = require("./palette-providers.js");
     const app = await Bun.file(new URL("./app.js", import.meta.url)).text();
     const start = app.indexOf("  async signOut() {");
     const source = app.slice(start, app.indexOf("\n  signOutDestination(", start));
     const steps = [];
-    const page = new Function("fetch", "window", `return ({\n${source}\n});`)(
+    const area = (initial) => {
+      const map = new Map(Object.entries(initial));
+      return { map, removeItem: (key) => map.delete(key) };
+    };
+    const localStorage = area({
+      "deckterm.settings.cache.v1": "{}",
+      "deckterm-palette-mru": "{}",
+      "deckterm-saved-commands": "[]",
+      "deckterm-tab-order": "[]",
+    });
+    const sessionStorage = area({ "deckterm.compose.history.v1": "{}" });
+    const page = new Function("fetch", "window", `return new (class {\n${source}\n})();`)(
       async (url) => {
         steps.push(url);
-        return { ok: true, status: 200, json: async () => ({ redirect: "/auth/signed-out" }) };
+        return answer;
       },
-      { location: { assign: (to) => steps.push(to) } },
+      {
+        location: { assign: (to) => steps.push(to) },
+        localStorage,
+        sessionStorage,
+        ComposeSheet: { COMPOSE_HISTORY_STORAGE_KEY },
+        SettingsStore: { SETTINGS_CACHE_STORAGE_KEY },
+        PaletteProviders: { PALETTE_MRU_KEY },
+      },
     );
     page.pushNotifications = {
       disableForSignOut: async () => {
@@ -403,9 +425,32 @@ describe("PushNotificationManager", () => {
         steps.push("push off");
       },
     };
-    page.signOutDestination = (to) => to;
+    page.sessionRegistry = { clear: () => steps.push("registry cleared") };
+    page.notify = () => steps.push("notice");
+    page.signOutDestination = (to) => to || "/auth/signed-out";
     await page.signOut();
-    expect(steps).toEqual(["push off", "/api/auth/logout", "/auth/signed-out"]);
+    return { steps, local: [...localStorage.map.keys()], session: [...sessionStorage.map.keys()] };
+  }
+
+  test("the page's sign-out switches push off first and forgets the person's things in the browser", async () => {
+    for (const answer of [
+      { ok: true, status: 200, json: async () => ({ redirect: "/auth/signed-out" }) },
+      { ok: false, status: 401, json: async () => ({}) },
+    ]) {
+      const { steps, local, session } = await signOutPage(answer);
+      expect(steps).toEqual(["push off", "/api/auth/logout", "registry cleared", "/auth/signed-out"]);
+      expect(session).toEqual([]);
+      // Kept: the only copy of what is not in the person's settings yet, and
+      // what says nothing about the person.
+      expect(local).toEqual(["deckterm-saved-commands", "deckterm-tab-order"]);
+    }
+  });
+
+  test("a sign-out that did not work forgets nothing", async () => {
+    const { steps, local, session } = await signOutPage({ ok: false, status: 503 });
+    expect(steps).toEqual(["push off", "/api/auth/logout", "notice"]);
+    expect(session).toHaveLength(1);
+    expect(local).toHaveLength(4);
   });
 
   test("an account without push rights is unavailable without touching the service worker", async () => {

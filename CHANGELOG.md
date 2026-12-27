@@ -34,6 +34,7 @@ release candidate.
 - Push notifications: signing out switches them off on this device, so the next person on the browser does not get them; switch them on again after signing back in. A browser whose push registration belongs to another account shows the switch as off, ready to be switched on, instead of an error.
 - Settings that a browser kept from an early version of DeckTerm move to one person only: they are moved once the page knows whose settings it holds, and the browser's old copy is removed after they are saved.
 - With no terminal open, "Recent directories" shows only folders of the person who is signed in: the current folder and those of the sessions the server lists for them.
+- Signing out also forgets what the page keeps of the person in the browser: the recent messages of Compose, the record of sessions, the offline copy of the settings and the command palette's recent list.
 
 ## [1.0.0-rc.22] - 2026-12-27
 
