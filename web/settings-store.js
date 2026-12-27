@@ -42,13 +42,14 @@
 // tries); a try that succeeds checks the owner, takes the two lists (only
 // them) into the cache and sends what waited, a refused try stops the retries.
 //
-// Until then the cache shows the browser's copy, whoever is signed in. The
-// answer that names the owner decides about it. The copy was made for the same
-// person: everything stays, and their changes are sent. It was made for
-// another person, or does not say for whom: the cache becomes the server's
-// settings, every change made on top of that copy is dropped, not sent, and
-// `onCopyReplaced` is called once, so that the page shows the new values.
-// Without a copy nothing of anybody was shown, and the changes are sent.
+// Until then the cache shows the browser's copy, if there is one, whoever is
+// signed in. The answer that names the owner decides by one rule: what was
+// changed before it is sent only when the browser's copy carries the same
+// owner tag. Then everything stays. Otherwise (a copy made for another person,
+// one that does not say for whom, or no copy) nobody can tell who made those
+// changes: they are dropped, not sent, the cache becomes the server's
+// settings, and `onCopyReplaced` is called once, so that the page shows the
+// new values (not for the first load's own answer: the page reads after it).
 //
 // A first load that is refused (401 or 403, a turned-off account for example)
 // holds every write back as well: nothing is sent until an answer names an
@@ -178,10 +179,9 @@ function createSettingsStore({
   let flushInFlight = null;
   let loaded = false;
   let owner = null;
-  // The cache shows the browser's copy, and no answer has named an owner yet;
-  // copyOwner is whose copy it is, null when it does not say.
-  let copyShown = false;
-  let copyOwner = null;
+  // While no answer has named an owner: the owner tag of the browser's copy,
+  // null when there is no copy or it does not say.
+  let copyOwner = readStorageCache()?.owner ?? null;
   // The first load was refused, and no answer has named an owner since.
   let loadRefused = false;
   let ownerChanged = false;
@@ -229,7 +229,7 @@ function createSettingsStore({
   function writeStorageCache() {
     if (!storage || !loaded) return;
     const copy = withoutPrivate(cache);
-    const tag = owner ?? (copyShown ? copyOwner : null);
+    const tag = owner ?? copyOwner;
     if (tag) copy[COPY_OWNER_FIELD] = tag;
     try {
       storage.setItem(SETTINGS_CACHE_STORAGE_KEY, JSON.stringify(copy));
@@ -313,19 +313,19 @@ function createSettingsStore({
     }
   }
 
-  // The first answer that names an owner decides about the copy shown so far
-  // (see the header); `settings` are that answer's.
+  // The first answer that names an owner decides about what was shown and
+  // changed so far (see the header); `settings` are that answer's.
   function settleCopy(settings) {
-    const replaced = copyShown && copyOwner !== owner;
-    copyShown = false;
-    if (replaced) {
+    const same = copyOwner === owner;
+    copyOwner = null;
+    if (!same) {
       generation += 1;
       dropUnsent();
       cache = { ...settings };
     }
     writeStorageCache();
     if (hasUnsent()) scheduleFlush();
-    if (!replaced || typeof onCopyReplaced !== "function") return;
+    if (same || !loaded || typeof onCopyReplaced !== "function") return;
     try {
       onCopyReplaced();
     } catch {
@@ -450,6 +450,7 @@ function createSettingsStore({
         writeStorageCache();
         return cache;
       }
+      copyOwner = null;
       cache = { ...answer.body.settings };
       reapplyQueuedChanges();
       loaded = true;
@@ -466,8 +467,10 @@ function createSettingsStore({
     }
     const fallback = readStorageCache();
     if (owner === null) {
-      copyShown = Boolean(fallback);
-      copyOwner = fallback?.owner ?? null;
+      const tag = fallback?.owner ?? null;
+      // The copy is another one now: the changes were not made over it.
+      if (tag !== copyOwner) dropUnsent();
+      copyOwner = tag;
     }
     // Once the owner is known, a copy made for somebody else stays out.
     if (fallback && (owner === null || fallback.owner === owner)) {
@@ -850,6 +853,8 @@ function createSettingsStore({
     queue = {};
     for (const key of PERSON_PRIVATE_SETTINGS_KEYS) delete cache[key];
     owner = null;
+    copyOwner = null;
+    loaded = false;
     loadRefused = false;
     ownerChanged = false;
     if (retryHandle !== null) {

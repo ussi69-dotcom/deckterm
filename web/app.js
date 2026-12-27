@@ -10613,11 +10613,11 @@ class TerminalManager {
     });
   }
 
-  // The first settings load had no answer, so the page showed this browser's
-  // copy, and the server now says that somebody else is signed in than the
-  // person it was made for (web/settings-store.js). The page takes over the
-  // new values, as at its start; only an editor tab with unsaved changes
-  // stays. Nothing here is a change to save.
+  // The first settings load had no answer, and what the page showed until now
+  // is not known to be of the person whom the server names (web/settings-store.js:
+  // this browser's copy was made for somebody else, or there was none). The
+  // page takes over the new values, as at its start; only an editor tab with
+  // unsaved changes stays. Nothing here is a change to save.
   showReplacedSettings() {
     this._attentionSeen = null;
     this.setDirectoryValue("", { force: true, persist: false });

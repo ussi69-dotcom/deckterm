@@ -35,7 +35,7 @@ release candidate.
 - Settings that a browser kept from an early version of DeckTerm move to one person only: they are moved once the page knows whose settings it holds, and the browser's old copy is removed after they are saved.
 - With no terminal open, "Recent directories" shows only folders of the person who is signed in: the current folder and those of the sessions the server lists for them.
 - Signing out also forgets what the page keeps of the person in the browser: the recent messages of Compose, the record of sessions, the offline copy of the settings and the command palette's recent list.
-- Settings: when the first load of the settings gets no answer, nothing is saved until the server says whose settings they are. The browser's offline copy remembers the person it was made for: for the same person only what they changed meanwhile is saved, and for anybody else the page takes over their own settings from the server.
+- Settings: when the first load of the settings gets no answer, nothing is saved until the server says whose settings they are. The browser's offline copy remembers the person it was made for: what was changed meanwhile is saved only when that is the person the server names, and otherwise the page takes over the settings from the server.
 - Editor tabs that could not be opened again while the server was away are no longer saved as closed.
 
 ## [1.0.0-rc.22] - 2026-12-27

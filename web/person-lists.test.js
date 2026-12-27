@@ -861,9 +861,13 @@ test("B: a 401 or 403 on the flush's read, on a PUT or on refresh drops the queu
   }
 });
 
+// This browser's copy of ann's settings.
+const annsCopy = () =>
+  createFakeStorage({ "deckterm.settings.cache.v1": JSON.stringify({ "deckterm.copyOwner": "tag-ann" }) });
+
 test("C: while the owner is unknown a list change is refused: nothing queued, nothing cached", async () => {
   const server = createSyncServer();
-  const t = syncTab(server, "ann");
+  const t = syncTab(server, "ann", { browser: annsCopy() });
   server.down = true;
   await t.store.load();
   server.down = false;
@@ -895,7 +899,7 @@ test("C: a retry that succeeds takes only the two lists into the cache and check
   server.settingsOf("ann")["palette.savedCommands"] = [cmd("old")];
   server.settingsOf("ann")["dock.height"] = 1;
   const scheduler = createRecordingScheduler();
-  const t = syncTab(server, "ann", { scheduler });
+  const t = syncTab(server, "ann", { scheduler, browser: annsCopy() });
   server.down = true;
   await t.store.load();
   t.store.set("dock.height", 5);

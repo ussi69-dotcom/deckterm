@@ -305,16 +305,19 @@ owner (the background retry, a `refresh`, another load, or the read described in
   sends its PUT, with the tag. A read that fails, is refused or names no owner sends nothing and
   leaves the changes queued for the next try, as any failed flush does. Once an answer has named
   the owner, the changes that may be sent go out by themselves.
-- The answer that names the owner decides about the copy, by the tag the copy carries:
-  - the same owner: the page goes on with what it shows, and only the keys changed meanwhile are
+- What was changed before the answer that names the owner is sent only when the browser's copy
+  carries the same owner tag as that answer:
+  - the same tag: the page goes on with what it shows, and only the keys changed meanwhile are
     sent. No other key is written, so newer values from another device stay on the server;
-  - another owner, or a copy without a tag (one written by an earlier release, or during an outage
-    in a browser that had none): the store's settings become the server's, every change made on
-    top of that copy is dropped, not sent, and the page takes the new values over
-    (`onCopyReplaced`, `showReplacedSettings()` in `web/app.js`): the settings with an effect, the
-    working directory, the "seen" marks and the editor tabs. An editor tab with unsaved changes
-    stays open;
-  - no copy at all: nothing of anybody was shown, so the changes made meanwhile are sent.
+  - anything else (a copy made for another person, a copy without a tag, no copy at all): the page
+    cannot tell who made the changes, because the person at the browser may have changed before
+    the answer came. They are dropped, not sent, the store's settings become the server's, and
+    the page takes the new values over (`onCopyReplaced`, `showReplacedSettings()` in
+    `web/app.js`): the settings with an effect, the working directory, the "seen" marks and the
+    editor tabs. An editor tab with unsaved changes stays open.
+
+  A copy without a tag was written by an earlier release, or during an outage in a browser that
+  had none. A change made while the first load is still on its way follows the same rule.
 
 What the page does by itself at its start is no change of the person's: the version stamp of the
 layout and the empty tab list are written only once the owner is known, and restoring the editor
@@ -356,6 +359,6 @@ it shows the reload notice.
 - `backend/foundation-person-settings.test.ts` (HTTP, its own `bun test` run): the routes keyed
   by the person in tunnel mode, the owner tag, the bounds.
 - `web/settings-store.test.js` (the page's store): among others the first load without an answer
-  (2.6a), for the same person, for another one and for a copy without a tag.
+  (2.6a), for the same person, for another one, for a copy without a tag and without a copy.
 - `web/person-lists.test.js` (page modules): two people on one browser, the import, the offline
   copy (never the lists), several tabs, the two-tab race, another person signed in.

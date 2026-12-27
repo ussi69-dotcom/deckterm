@@ -122,6 +122,7 @@ test("explicit flush rejects an HTTP failure and retains entries for retry", asy
     storage: createFakeStorage(),
     scheduler: createFakeScheduler(),
   });
+  await store.load();
   store.set("terminal.scrollbackLimit", 10000);
   await expect(store.flush()).rejects.toThrow("HTTP 503");
   fail = false;
@@ -413,7 +414,9 @@ test("every PUT carries the owner the store read; after a failed load the read i
   expect(puts.at(-1).owner).toBe("tag-ann");
 
   loadFails = true;
-  const late = createSettingsStore({ fetchImpl, storage: createFakeStorage(), scheduler: createFakeScheduler() });
+  const own = createFakeStorage();
+  own.setItem("deckterm.settings.cache.v1", JSON.stringify({ "deckterm.copyOwner": "tag-ann" }));
+  const late = createSettingsStore({ fetchImpl, storage: own, scheduler: createFakeScheduler() });
   await late.load();
   expect(late.owner).toBeNull();
   loadFails = false;
@@ -768,11 +771,12 @@ test("a 400 without DeckTerm's error body is no refusal: no notice, and the valu
 // later and says nothing; the page's one card or notice says it.
 const { setCallerAccountOff } = require("./access-denied.js");
 
-function accountStore({ answer, lists = false } = {}) {
+function accountStore({ answer, lists = false, copy = null } = {}) {
   const calls = [];
   const notices = [];
   const scheduler = createFakeScheduler();
   const storage = createFakeStorage();
+  if (copy) storage.setItem("deckterm.settings.cache.v1", JSON.stringify(copy));
   const store = createSettingsStore({
     fetchImpl: async (url, options = {}) => {
       calls.push(options.method || "GET");
@@ -823,10 +827,11 @@ test("a turned-off account: no setting is sent, none is kept, and no caller sees
   expect(notices).toEqual([]);
 });
 
-test("a refused first load (401 or 403): writes wait until an answer names whose settings they are", async () => {
-  for (const status of [401, 403]) {
+test("a refused first load (401 or 403): writes wait until an answer names whose settings they are, and go only over that person's own copy", async () => {
+  for (const [status, own] of [[401, true], [403, true], [401, false], [403, false]]) {
     let refuse = true;
     const { store, calls, notices, scheduler } = accountStore({
+      copy: own ? { "deckterm.copyOwner": "o1" } : null,
       answer: () =>
         refuse
           ? new Response("{}", { status })
@@ -843,7 +848,8 @@ test("a refused first load (401 or 403): writes wait until an answer names whose
     refuse = false;
     await store.refresh("attention.seen");
     await store.flush();
-    expect(calls).toEqual(["GET", "PUT"]);
+    expect(calls).toEqual(own ? ["GET", "PUT"] : ["GET"]);
+    expect(store.get("dock.height")).toBe(own ? 40 : undefined);
   }
 });
 
@@ -1053,19 +1059,62 @@ test("another person after a failed first load: the copy gives way to their sett
   }
 });
 
-test("without a copy in the browser nothing of anybody was shown: the changes made meanwhile are sent, with the tag", async () => {
-  const browser = sharedBrowser();
+test("without a copy in the browser nobody knows who made the changes before the first answer: they are dropped", async () => {
+  for (const named of ["flush", "retry", "refresh", "load"]) {
+    const browser = sharedBrowser();
+    browser.server.people.ann = { "dock.height": 3 };
+    const store = browser.open();
+    await store.load();
+    store.set("dock.height", 40);
+    store.setRebased("layout.order", ["a"], () => ["a"]);
+    // Whose this copy is was never known.
+    expect(browser.copy()).toEqual({ "dock.height": 40, "layout.order": ["a"] });
+    browser.server.down = false;
+    if (named === "flush") await store.flush();
+    if (named === "retry") await browser.runRetry();
+    if (named === "refresh") await store.refresh("attention.seen");
+    if (named === "load") await store.load();
+    await browser.runDebounce();
+    expect([named, browser.server.puts]).toEqual([named, []]);
+    expect(store.get("dock.height")).toBe(3);
+    expect(store.get("layout.order")).toBeUndefined();
+    expect(browser.replaced).toEqual(["tag-ann"]);
+    expect(browser.copy()).toEqual({ "dock.height": 3, [COPY_OWNER]: "tag-ann" });
+    store.set("dock.height", 41);
+    await store.flush();
+    expect(browser.server.puts).toEqual([{ who: "ann", settings: { "dock.height": 41 }, owner: "tag-ann" }]);
+  }
+});
+
+test("a change made while the first load is on its way follows the same rule", async () => {
+  for (const tag of ["tag-ann", "tag-ben", null]) {
+    const browser = sharedBrowser({ copy: tag ? { [COPY_OWNER]: tag } : null });
+    browser.server.down = false;
+    browser.server.people.ann = { "dock.height": 3 };
+    const store = browser.open();
+    const loading = store.load();
+    store.set("dock.height", 40);
+    await loading;
+    await browser.runDebounce();
+    expect([tag, browser.server.puts.map((put) => put.settings)]).toEqual([tag, tag === "tag-ann" ? [{ "dock.height": 40 }] : []]);
+    // The page has read nothing before this answer.
+    expect(browser.replaced).toEqual([]);
+  }
+});
+
+test("a change made over one person's copy does not pass to the person whose copy a later load finds", async () => {
+  const browser = sharedBrowser({ who: "ben", copy: { [COPY_OWNER]: "tag-ann" } });
   const store = browser.open();
   await store.load();
   store.set("dock.height", 40);
-  // Whose this copy is was never known.
-  expect(browser.copy()).toEqual({ "dock.height": 40 });
+  // Another tab saved the next person's copy meanwhile.
+  browser.storage.setItem(COPY_KEY, JSON.stringify({ [COPY_OWNER]: "tag-ben" }));
+  await store.load();
   browser.server.down = false;
   await store.flush();
-  expect(browser.server.puts).toEqual([{ who: "ann", settings: { "dock.height": 40 }, owner: "tag-ann" }]);
-  expect(browser.replaced).toEqual([]);
-  store.set("dock.height", 41);
-  expect(browser.copy()).toEqual({ "dock.height": 41, [COPY_OWNER]: "tag-ann" });
+  await browser.runRetry();
+  await browser.runDebounce();
+  expect(browser.server.puts).toEqual([]);
 });
 
 test("a first load that answers takes the server's settings, whoever the copy belongs to, and the page is told nothing", async () => {
@@ -1106,7 +1155,7 @@ test("a change made before the first load has ended leaves the browser's copy as
   expect(browser.server.puts).toEqual([{ who: "ann", settings: { "dock.height": 40 }, owner: "tag-ann" }]);
 });
 
-test("an answer that names no owner lets nothing out, and the changes stay queued", async () => {
+test("an answer that names no owner lets nothing out; a change made under it is dropped once one is named", async () => {
   const requests = [];
   let owner;
   const store = createSettingsStore({
@@ -1123,18 +1172,24 @@ test("an answer that names no owner lets nothing out, and the changes stay queue
   expect(requests).toEqual(["GET", "GET"]);
   owner = "tag-ann";
   await store.flush();
+  expect(requests).toEqual(["GET", "GET", "GET"]);
+  expect(store.get("dock.height")).toBeUndefined();
+  store.set("dock.height", 41);
+  await store.flush();
   expect(requests).toEqual(["GET", "GET", "GET", "PUT"]);
 });
 
 test("a refused read in front of a write sends nothing and keeps the change", async () => {
   let status = 503;
   const puts = [];
+  const storage = createFakeStorage();
+  storage.setItem(COPY_KEY, JSON.stringify({ [COPY_OWNER]: "tag-ann" }));
   const store = createSettingsStore({
     fetchImpl: async (_url, options = {}) => {
       if (options.method === "PUT") puts.push(JSON.parse(options.body));
       return jsonResponse({ settings: {}, owner: "tag-ann", versions: {} }, status);
     },
-    storage: createFakeStorage(),
+    storage,
     scheduler: createFakeScheduler(),
   });
   await store.load();
