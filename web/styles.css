@@ -1501,6 +1501,11 @@ body {
   cursor: not-allowed;
 }
 
+.session-actions .btn-new[aria-disabled="true"] svg,
+.sessions-new-btn[aria-disabled="true"] svg {
+  opacity: 0.42;
+}
+
 /* The account is turned off, so nothing below is read any more: figures and
    counts go, as the GPU group does, and the lists of sessions are greyed. */
 body[data-account-off] :is(.server-stats, .agents-summary-chip, .sessions-available-badge) {

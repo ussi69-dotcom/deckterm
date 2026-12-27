@@ -909,6 +909,11 @@ test("a New button that is off has the neutral look of a button that waits, also
     expect(rule[1]).toContain(button + '[aria-disabled="true"],');
     expect(rule[1]).toContain(button + '[aria-disabled="true"]:hover');
   }
+  // The plus is a wide stroke, which the muted colour alone leaves bright.
+  const icon = css.match(/([^{}]*)\{\s*opacity: 0\.42;\s*\}/g).find((text) => text.includes(".btn-new"));
+  for (const button of [".session-actions .btn-new", ".sessions-new-btn"]) {
+    expect(icon).toContain(button + '[aria-disabled="true"] svg');
+  }
 });
 
 // What the page writes by itself when it starts, over the real settings
