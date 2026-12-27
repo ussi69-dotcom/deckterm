@@ -29,7 +29,7 @@ release candidate.
 - Discard of a changed `.gitignore` together with untracked files is refused before anything is changed, with the advice to discard the change of the ignore file first. Before, the restored file changed which files were removed: an ignored one could go, or an untracked one stay.
 - Settings: opening the page no longer saves the default folder again each time. A folder that you type or pick is saved as before.
 - Terminals: after a restart of the server, a terminal whose session cannot be opened yet says so at once and waits for it. Before, it said "Reconnecting" for a minute first. While the server is still bringing the session back, the page tries again after 3 seconds, at most twice, and only then every 30 seconds.
-- Terminals: after a restart of the server, or when the connection comes back, the scrollback no longer holds the old lines twice. Somebody who had scrolled back with a mouse stays about where they were reading.
+- Terminals: after a restart of the server, or when the connection comes back, the scrollback no longer holds the old lines twice. Somebody who had scrolled back with a mouse stays about where they were reading. What the terminal shows after a reconnect is what tmux keeps of the session (10,000 lines unless set otherwise), as after a reload of the page; older lines that only the page still held are gone then.
 
 ## [1.0.0-rc.22] - 2026-12-27
 
