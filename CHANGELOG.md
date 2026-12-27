@@ -48,6 +48,7 @@ release candidate.
 - Git panel: when the deletion of a file is staged and a new file is at the same path, the Space key and the diff act on the row that is selected. Before, they always took the staged one. A click on a row also shows the side that has its changes, staged or working tree.
 - Discard of a file that was added with `git add -N` is refused, and the message says what to do instead. Before, it emptied the file.
 - Discard on a file whose changes are all staged says that they have to be unstaged first. Before, nothing happened and the answer said that the file was discarded. For API users, `POST /api/git/discard` with several paths names such files in `staged`.
+- IDE Source Control: when Discard is refused, or Git reports a failure, the view says why. Before, the message went to the hidden Git panel and nothing was shown.
 
 ## [1.0.0-rc.22] - 2026-12-27
 

@@ -5412,6 +5412,8 @@ class GitManager {
     }
   }
 
+  // Returns { ok, error? } for the IDE Source Control view, which has a status
+  // line of its own; undefined when the person answered no.
   async discardFile(file) {
     // The top folder of the status this path was listed by, read here before
     // any wait: a status that arrives meanwhile must not change it (gitTopBody).
@@ -5445,14 +5447,16 @@ class GitManager {
       });
       const data = await res.json();
       if (data.error) {
-        this.showCommitStatus(formatGitError(data, "Discard failed"), "error");
+        const error = formatGitError(data, "Discard failed");
+        this.showCommitStatus(error, "error");
         if (isGitTopChanged(data)) await this.refresh();
-        return;
+        return { ok: false, error };
       }
       if (this.state.selectedPath === file.path) {
         this.state.selectedPath = null;
       }
       await this.refresh();
+      return { ok: true };
     } catch (err) {
       console.error("Discard error:", err);
     }

@@ -1096,3 +1096,49 @@ test("app.js: focus on a row selects it also when the other row of its path is s
   expect(appMethod("  renderFiles() {")).toContain("if (this.isSelectedRow(el)) return;");
   expect(appMethod("  async showDiff(path) {")).toContain("const file = this.findFile(resolvedPath) || {");
 });
+
+test("app.js: the sentence of every discard refusal is shown in the panel and handed to the caller", async () => {
+  const { formatGitError } = require("./git-error.js");
+  const text = appMethod("  async discardFile(file) {") + "\n  }";
+  let answer;
+  const make = new Function(
+    "fetch",
+    "window",
+    "statusLetter",
+    "formatGitError",
+    "gitTopBody",
+    "isGitTopChanged",
+    `return ({ ${text} }).discardFile;`,
+  );
+  const discardFile = make(
+    async () => ({ json: async () => answer }),
+    { confirm: () => true },
+    statusLetter,
+    formatGitError,
+    gitTopBody,
+    isGitTopChanged,
+  );
+  const shown = [];
+  const panel = {
+    state: { cwd: "/repo", root: "/repo" },
+    showCommitStatus: (...args) => shown.push(args),
+    async refresh() {},
+  };
+  const message = 'What to do about "a.txt".';
+  for (const reason of [
+    "path_in_the_way",
+    "nested_repository",
+    "staged_deletion",
+    "unresolved_conflict",
+    "intent_to_add",
+    "only_staged",
+  ]) {
+    answer = { error: "Discard refused", reason, paths: ["a.txt"], message };
+    const result = await discardFile.call(panel, { path: "a.txt", status: "M" });
+    expect(shown.pop()).toEqual([`Discard refused: ${message}`, "error"]);
+    expect(result).toEqual({ ok: false, error: `Discard refused: ${message}` });
+  }
+  answer = { ok: true };
+  expect(await discardFile.call(panel, { path: "a.txt", status: "M" })).toEqual({ ok: true });
+  expect(shown).toEqual([]);
+});

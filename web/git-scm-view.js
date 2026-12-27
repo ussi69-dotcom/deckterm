@@ -1049,7 +1049,14 @@ class GitScmViewController {
         // discardFile picks delete-vs-revert correctly). If the file is no
         // longer in the model, no-op rather than mis-classify a bare path.
         const file = this.findFile(gm, path, sectionKey);
-        if (file) void gm.discardFile?.(file).then(() => this.render());
+        if (file) {
+          void gm.discardFile?.(file).then((result) => {
+            // The Git panel's status line is hidden here.
+            const statusEl = this.q(".ide-scm-commit-status");
+            if (statusEl && result) statusEl.textContent = result.ok ? "" : result.error;
+            this.render();
+          });
+        }
       } else if (action === "open") {
         this.openFile(path);
       } else if (

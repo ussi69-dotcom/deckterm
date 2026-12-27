@@ -746,6 +746,37 @@ test("onTreeClick discards the file of the pressed row when two rows have one pa
   expect(discarded).toEqual([untracked, staged]);
 });
 
+// The Git panel's own status line is hidden while the IDE view is open.
+test("a refused discard shows its sentence in the view, and the next one that works clears it", async () => {
+  const gm = makeFakeGm({
+    files: { staged: [], changes: [{ path: "a.txt", status: "M" }], untracked: [] },
+  });
+  const { ctl, container } = makeScmController({ gm });
+  ctl.mount(container);
+  const statusEl = makeFakeEl();
+  ctl.root._subs[".ide-scm-commit-status"] = statusEl;
+  const press = async (result) => {
+    gm.discardFile = async () => result;
+    ctl.onTreeClick({
+      target: {
+        closest(sel) {
+          if (sel === ".ide-scm-file") return { dataset: { path: "a.txt", section: "changes" } };
+          if (sel === ".ide-scm-file-action") return { dataset: { fileAction: "discard" } };
+          return null;
+        },
+      },
+      stopPropagation() {},
+    });
+    await new Promise((r) => setTimeout(r, 0));
+  };
+  await press({ ok: false, error: "Discard refused: What to do." });
+  expect(statusEl.textContent).toBe("Discard refused: What to do.");
+  await press(undefined); // the question was answered with no
+  expect(statusEl.textContent).toBe("Discard refused: What to do.");
+  await press({ ok: true });
+  expect(statusEl.textContent).toBe("");
+});
+
 // ── Git UX pass: rows, keyboard, not-a-repository state ──────────────────────
 
 const scmHelpers = require("./git-scm.js");
