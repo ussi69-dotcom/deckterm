@@ -897,6 +897,15 @@ test("diffModeForSelection shows the side that has the selected file's changes",
   expect(diffModeForSelection("commit", onlyStaged, "a.md")).toBe("commit");
   expect(diffModeForSelection("conflict", onlyChanged, "a.md")).toBe("conflict");
   expect(diffModeForSelection("working", null, "a.md")).toBe("working");
+  // The status lists a file that is staged and changed again in one row.
+  const again = { staged: [{ path: "a.md", unstagedStatus: "M" }], changes: [], untracked: [] };
+  expect(diffModeForSelection("working", again, "a.md", false)).toBe("working");
+  expect(diffModeForSelection("staged", again, "a.md", false)).toBe("staged");
+  // A staged deletion and a new file at its path: each row has one side.
+  const twoRows = { staged: [{ path: "a.md" }], changes: [], untracked: [{ path: "a.md" }] };
+  expect(diffModeForSelection("working", twoRows, "a.md", false)).toBe("staged");
+  expect(diffModeForSelection("staged", twoRows, "a.md", true)).toBe("working");
+  expect(diffModeForSelection("commit", twoRows, "a.md", false)).toBe("commit");
 });
 
 // GitManager methods read out of app.js and run against a stand-in panel. The
@@ -917,7 +926,11 @@ function renderFilesSelectionStep() {
 function gitPanelHost(files) {
   const names = [
     "  async show(cwd) {",
+    "  isSelectedRow(el) {",
+    "  selectedRowAt(rows) {",
+    "  selectRow(el) {",
     "  findFile(path) {",
+    "  stageSelectedFile() {",
     "  navigateFiles(delta) {",
     "  highlightSelectedFile() {",
     "  showSelectedDiff() {",
@@ -934,6 +947,7 @@ function gitPanelHost(files) {
     "document",
     "fetch",
     "diffModeForSelection",
+    "statusLetter",
     "gitTopBody",
     "formatGitError",
     "isGitTopChanged",
@@ -944,6 +958,7 @@ function gitPanelHost(files) {
     { getElementById: () => null, activeElement: null },
     async () => ({ json: async () => ({ ok: true }) }),
     diffModeForSelection,
+    statusLetter,
     () => ({}),
     (data, fallback) => fallback,
     () => false,
@@ -955,6 +970,7 @@ function gitPanelHost(files) {
     filesAfterRefresh: files,
     state: {
       selectedPath: null,
+      selectedUntracked: false,
       selectedIndex: 0,
       diffMode: "working",
       rightView: "diff",
@@ -965,7 +981,11 @@ function gitPanelHost(files) {
     async refresh() {
       this.state.files = this.filesAfterRefresh;
       this.rows = this.getAllFiles().map((file, index) => ({
-        dataset: { path: file.path, index: String(index) },
+        dataset: {
+          path: file.path,
+          index: String(index),
+          untracked: String(file.untracked === true),
+        },
         marked: false,
         classList: {
           toggle: (name, on) => {
@@ -1032,4 +1052,47 @@ test("app.js: a row the person picked keeps its diff after a stage and an unstag
   await host.show("/repo");
   expect(host.markedPaths()).toEqual(["README.md"]);
   expect(host.shown.at(-1)).toBe("README.md (working)");
+});
+
+// A staged deletion and a new file at its path are two rows with one path.
+test("app.js: Space and the diff take the selected one of two rows with one path", async () => {
+  const removed = { path: "notes.txt", status: "D", stagedStatus: "D", staged: true };
+  const fresh = { path: "notes.txt", status: "??", untracked: true };
+  const host = gitPanelHost({ staged: [removed], changes: [], untracked: [fresh] });
+  await host.show("/repo");
+  const staged = [];
+  host.toggleStage = (path, isStaged) => staged.push([path, isStaged]);
+  const marked = () => host.rows.map((row) => row.marked);
+
+  host.activateFileRow(host.rows[1]);
+  expect(marked()).toEqual([false, true]);
+  expect(host.findFile("notes.txt")).toBe(fresh);
+  host.stageSelectedFile();
+  expect(host.shown.at(-1)).toBe("notes.txt (working)");
+
+  // k and j move between the two rows; Enter shows the selected one.
+  host.navigateFiles(-1);
+  expect(marked()).toEqual([true, false]);
+  expect(host.findFile("notes.txt")).toBe(removed);
+  host.stageSelectedFile();
+  host.showSelectedDiff();
+  expect(host.shown.at(-1)).toBe("notes.txt (staged)");
+  host.navigateFiles(1);
+  expect(marked()).toEqual([false, true]);
+  expect(staged).toEqual([["notes.txt", undefined], ["notes.txt", true]]);
+
+  // The selection stays on its row when the list is drawn anew.
+  await host.refresh();
+  expect(marked()).toEqual([false, true]);
+  // Once the path has one row again, that row is the selected one.
+  const added = { path: "notes.txt", status: "M", stagedStatus: "M", staged: true };
+  host.filesAfterRefresh = { staged: [added], changes: [], untracked: [] };
+  await host.refresh();
+  expect(marked()).toEqual([true]);
+  expect(host.findFile("notes.txt")).toBe(added);
+});
+
+test("app.js: focus on a row selects it also when the other row of its path is selected, and the diff reads the selected file", () => {
+  expect(appMethod("  renderFiles() {")).toContain("if (this.isSelectedRow(el)) return;");
+  expect(appMethod("  async showDiff(path) {")).toContain("const file = this.findFile(resolvedPath) || {");
 });

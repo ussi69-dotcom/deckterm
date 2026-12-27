@@ -3999,6 +3999,7 @@ class GitManager {
       stashesError: null, // why the stash list could not be read
       selectedIndex: 0,
       selectedPath: null,
+      selectedUntracked: false, // which row, when two have the selected path
       activePanel: "files", // 'files' | 'history' | 'branches'
       diff: null,
       diffMode: "working", // 'working' | 'staged' | 'commit'
@@ -4373,21 +4374,47 @@ class GitManager {
     return [...this.panel.querySelectorAll(".git-file")];
   }
 
+  // A staged deletion and a new file at its path are two rows with one path,
+  // so the selection also keeps which of the two it is on.
+  isSelectedRow(el) {
+    return (
+      el.dataset.path === this.state.selectedPath &&
+      (el.dataset.untracked === "true") === this.state.selectedUntracked
+    );
+  }
+
+  selectedRowAt(rows) {
+    const at = rows.findIndex((el) => this.isSelectedRow(el));
+    if (at !== -1) return at;
+    return rows.findIndex((el) => el.dataset.path === this.state.selectedPath);
+  }
+
+  selectRow(el) {
+    this.state.selectedPath = el.dataset.path;
+    this.state.selectedUntracked = el.dataset.untracked === "true";
+  }
+
+  // The listed file at `path`; of two, the one whose row is selected.
   findFile(path) {
     if (!path) return null;
-    return this.getAllFiles().find((f) => f.path === path) || null;
+    const files = this.getAllFiles().filter((f) => f.path === path);
+    return (
+      files.find(
+        (f) => (statusLetter(f) === "U") === this.state.selectedUntracked,
+      ) ||
+      files[0] ||
+      null
+    );
   }
 
   navigateFiles(delta) {
     const rows = this.fileRows();
     if (rows.length === 0) return;
-    let at = rows.findIndex(
-      (el) => el.dataset.path === this.state.selectedPath,
-    );
+    let at = this.selectedRowAt(rows);
     if (at === -1) at = Math.min(this.state.selectedIndex, rows.length - 1);
     const next = Math.max(0, Math.min(rows.length - 1, at + delta));
     this.state.selectedIndex = next;
-    this.state.selectedPath = rows[next].dataset.path;
+    this.selectRow(rows[next]);
     this.highlightSelectedFile();
     // Keyboard users who focused a row keep focus on the selection.
     if (document.activeElement?.classList?.contains("git-file")) {
@@ -4397,9 +4424,7 @@ class GitManager {
 
   highlightSelectedFile() {
     const rows = this.fileRows();
-    let selectedAt = rows.findIndex(
-      (el) => el.dataset.path === this.state.selectedPath,
-    );
+    let selectedAt = this.selectedRowAt(rows);
     if (selectedAt === -1 && rows.length > 0 && this.state.selectedIndex >= 0) {
       selectedAt = Math.min(this.state.selectedIndex, rows.length - 1);
     }
@@ -4407,7 +4432,7 @@ class GitManager {
 
     const selected = rows[selectedAt];
     if (selected) {
-      this.state.selectedPath = selected.dataset.path;
+      this.selectRow(selected);
       this.state.selectedIndex = selectedAt;
       selected.scrollIntoView({
         block: "nearest",
@@ -4423,29 +4448,30 @@ class GitManager {
     }
   }
 
+  // The diff of the selected row, on the side that has its changes
+  // (diffModeForSelection).
   showSelectedDiff() {
     const path = this.state.selectedPath;
-    if (path && this.fileRows().some((el) => el.dataset.path === path)) {
-      this.showDiff(path);
-    }
-  }
-
-  // After the file list is drawn anew (Git opened, a stage or an unstage),
-  // the row shown as selected gets its diff, on the side that has its
-  // changes (diffModeForSelection). Without this the panel showed a selected
-  // row with no diff, or the diff from before the stage.
-  showListedSelectionDiff() {
-    if (this.panel.classList.contains("hidden")) return;
-    if (this.state.rightView === "timeline" || !this.state.selectedPath) return;
+    if (!path || !this.fileRows().some((el) => el.dataset.path === path)) return;
     const mode = diffModeForSelection(
       this.state.diffMode || "working",
       this.state.files,
-      this.state.selectedPath,
+      path,
+      this.state.selectedUntracked,
     );
     if (mode !== this.state.diffMode) {
       this.state.diffMode = mode;
       this.updateDiffModeUI();
     }
+    this.showDiff(path);
+  }
+
+  // After the file list is drawn anew (Git opened, a stage or an unstage),
+  // the row shown as selected gets its diff. Without this the panel showed a
+  // selected row with no diff, or the diff from before the stage.
+  showListedSelectionDiff() {
+    if (this.panel.classList.contains("hidden")) return;
+    if (this.state.rightView === "timeline") return;
     this.showSelectedDiff();
   }
 
@@ -5007,7 +5033,7 @@ class GitManager {
 
     // Groups with files render first (in their usual order); empty groups
     // follow as one compact header line each. Row data-index is the row's
-    // position in render order; file lookups go by path (see findFile()).
+    // position in render order; file lookups go by path and row (see findFile()).
     let html = "";
     let rowIndex = 0;
     orderFileSections(sections).forEach((section) => {
@@ -5140,9 +5166,9 @@ class GitManager {
         this.activateFileRow(el);
       });
       el.addEventListener("focus", () => {
-        if (el.dataset.path === this.state.selectedPath) return;
+        if (this.isSelectedRow(el)) return;
         this.state.selectedIndex = parseInt(el.dataset.index, 10);
-        this.state.selectedPath = el.dataset.path;
+        this.selectRow(el);
         this.highlightSelectedFile();
       });
     });
@@ -5167,12 +5193,12 @@ class GitManager {
   // view — otherwise a tap on a phone seems to do nothing.
   activateFileRow(el) {
     this.state.selectedIndex = parseInt(el.dataset.index, 10);
-    this.state.selectedPath = el.dataset.path;
+    this.selectRow(el);
     this.highlightSelectedFile();
     if (this.state.rightView === "timeline") {
       this.showTimeline(el.dataset.path);
     } else {
-      this.showDiff(el.dataset.path);
+      this.showSelectedDiff();
     }
     if (this.isSingleColumnLayout()) {
       this.panel
@@ -5580,9 +5606,11 @@ class GitManager {
       a.path.localeCompare(b.path),
     );
     files.forEach((file) => {
-      const isSelected = this.state.selectedPath === file.path;
       const { name: fileName, dir } = splitRepoPath(file.path);
       const letter = statusLetter(file);
+      const isSelected =
+        this.state.selectedPath === file.path &&
+        this.state.selectedUntracked === (letter === "U");
       const colorClass = statusClass(letter);
       const discardTitle =
         letter === "U" ? "Delete untracked file" : "Discard changes";
@@ -5646,7 +5674,7 @@ class GitManager {
     }
 
     try {
-      const file = this.getAllFiles().find((f) => f.path === resolvedPath) || {
+      const file = this.findFile(resolvedPath) || {
         path: resolvedPath,
       };
       const sources = diffSources(mode, file, this.state.selectedCommit);
