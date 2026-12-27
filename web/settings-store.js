@@ -242,6 +242,10 @@ function createSettingsStore({
     return Array.isArray(queue[key]) && queue[key].length > 0;
   }
 
+  function hasUnsent() {
+    return Object.keys(pending).length > 0 || Object.keys(queue).some(hasQueue);
+  }
+
   function applySteps(steps, base) {
     let value = base;
     for (const step of steps) value = step.rebase(value);
@@ -320,6 +324,7 @@ function createSettingsStore({
       cache = { ...settings };
     }
     writeStorageCache();
+    if (hasUnsent()) scheduleFlush();
     if (!replaced || typeof onCopyReplaced !== "function") return;
     try {
       onCopyReplaced();
@@ -427,7 +432,6 @@ function createSettingsStore({
     stopRetries();
     if (!acceptLateAnswer(answer.body)) return;
     loaded = true;
-    if (Object.keys(pending).length) scheduleFlush();
   }
 
   async function load() {
@@ -553,7 +557,7 @@ function createSettingsStore({
 
   async function performFlush() {
     if (ownerChanged) throw settingsOwnerChangedError();
-    if (owner === null && fetchImpl && (Object.keys(pending).length || Object.keys(queue).some(hasQueue))) {
+    if (owner === null && fetchImpl && hasUnsent()) {
       await learnOwner();
       if (settingsAccountOff()) {
         dropUnsent();

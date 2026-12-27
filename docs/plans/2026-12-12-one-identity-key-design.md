@@ -303,8 +303,8 @@ owner (the background retry, a `refresh`, another load, or the read described in
 
 - No setting is written. A flush first reads the settings, which names the owner, and only then
   sends its PUT, with the tag. A read that fails, is refused or names no owner sends nothing and
-  leaves the changes queued for the next try, as any failed flush does. After a background retry
-  that got its answer the waiting changes go out by themselves.
+  leaves the changes queued for the next try, as any failed flush does. Once an answer has named
+  the owner, the changes that may be sent go out by themselves.
 - The answer that names the owner decides about the copy, by the tag the copy carries:
   - the same owner: the page goes on with what it shows, and only the keys changed meanwhile are
     sent. No other key is written, so newer values from another device stay on the server;

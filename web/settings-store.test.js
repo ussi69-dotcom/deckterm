@@ -998,6 +998,19 @@ test("the same person after a failed first load: only what they changed is sent,
   }
 });
 
+test("a change that waits as a step goes out after the retry that got its answer, with the tag", async () => {
+  const browser = sharedBrowser({ copy: { [COPY_OWNER]: "tag-ann" } });
+  const store = browser.open();
+  await store.load();
+  expect(store.setRebased("layout.order", ["a"], (order) => [...(order || []), "a"])).toBe(true);
+  await expect(store.flush()).rejects.toThrow("HTTP 503");
+  browser.server.down = false;
+  browser.server.people.ann = { "layout.order": ["b"] };
+  await browser.runRetry();
+  await browser.runDebounce();
+  expect(browser.server.puts).toEqual([{ who: "ann", settings: { "layout.order": ["b", "a"] }, owner: "tag-ann" }]);
+});
+
 test("another person after a failed first load: the copy gives way to their settings and what was changed on top of it is dropped", async () => {
   for (const tag of ["tag-ann", null]) {
     for (const named of ["flush", "debounce", "retry", "refresh", "load"]) {
