@@ -19547,6 +19547,15 @@ export function createWebApp(
       );
     }
 
+    // grep starts in this folder; a plain file cannot be started in.
+    const folderStat = await stat(resolvedRoot).catch(() => null);
+    if (folderStat && !folderStat.isDirectory()) {
+      return c.json(
+        { error: `${requestedCwd} is a file, not a folder`, requestId },
+        400,
+      );
+    }
+
     // ── Run the bounded grep (argv-style, no shell) ──────────────────────────
     const {
       matches,
