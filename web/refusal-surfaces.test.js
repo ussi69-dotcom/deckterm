@@ -162,6 +162,37 @@ test("a refused Sessions list shows the refusal, not HTTP 403", async () => {
   expect(list.innerHTML).not.toContain("HTTP 403");
 });
 
+test("the Sessions list shows a refusal that explains itself as that sentence alone; any other failure keeps its prefix", () =>
+  withFreshFlag(async () => {
+    const shown = async (answer) => {
+      const list = { innerHTML: "" };
+      const page = buildMethods(["refreshSessionsPanel"], {
+        fetch: answer,
+        window: pageWindow,
+        document: { getElementById: (id) => (id === "sessions-list" ? list : null) },
+      });
+      page.fetchOperatorCatalog = async () => [];
+      page.escapeHtml = (text) => String(text);
+      expect(await page.refreshSessionsPanel()).toBe("error");
+      return list.innerHTML.replace(/<[^>]*>/g, "");
+    };
+    expect(await shown(async () => jsonAnswer(403, USER_DISABLED))).toBe(OFF_SENTENCE);
+    const conflict = { error: "DeckTerm identity resolution conflict", reason: "identity_conflict" };
+    expect(await shown(async () => jsonAnswer(403, conflict))).toBe(
+      AccessDenied.describeAccessDenied(conflict, { status: 403 }).text,
+    );
+    expect(await shown(async () => jsonAnswer(500, { error: "The disk is full" }))).toBe(
+      "Failed to load sessions: The disk is full",
+    );
+    expect(
+      await shown(async () => {
+        throw new TypeError("network down");
+      }),
+    ).toBe("Failed to load sessions: network down");
+    AccessDenied.setCallerAccountOff(true);
+    expect(await shown(async () => jsonAnswer(200, []))).toBe(OFF_SENTENCE);
+  }));
+
 test("opening an operator and the Git status line use the shared sentences", () => {
   // Opening an operator: every refusal, not only the isolation ones.
   const operator = methodSource("openOperatorView");

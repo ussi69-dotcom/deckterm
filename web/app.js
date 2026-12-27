@@ -10254,9 +10254,12 @@ class TerminalManager {
     const list = document.getElementById("sessions-list");
     if (!list) return;
     list.innerHTML = "<div class='task-item'>Loading sessions…</div>";
+    // The sentence of a refusal that explains itself stands alone.
+    let explained = false;
     try {
       if (window.AccessDenied?.callerAccountOff?.()) {
         // The refusal the server would give, unasked.
+        explained = true;
         throw new Error(window.AccessDenied.accountOffNotice().body);
       }
       const operatorsPromise = this.fetchOperatorCatalog();
@@ -10266,8 +10269,12 @@ class TerminalManager {
       if (!res.ok) {
         // The refusal in plain words (web/access-denied.js), not "HTTP 403".
         const body = await res.json().catch(() => null);
+        const { status } = res;
+        explained = Boolean(
+          window.AccessDenied?.describeAccessDenied?.(body, { status }),
+        );
         throw new Error(
-          window.AccessDenied?.refusalText?.(body, { status: res.status }) ||
+          window.AccessDenied?.refusalText?.(body, { status }) ||
             `HTTP ${res.status}`,
         );
       }
@@ -10397,7 +10404,7 @@ class TerminalManager {
       this.updateSessionTerminationCountdowns();
       return "rows";
     } catch (err) {
-      list.innerHTML = `<div class='task-item'>Failed to load sessions: ${this.escapeHtml(err?.message)}</div>`;
+      list.innerHTML = `<div class='task-item'>${explained ? "" : "Failed to load sessions: "}${this.escapeHtml(err?.message)}</div>`;
       return "error";
     }
   }
