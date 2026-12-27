@@ -324,3 +324,97 @@ test.skipIf(!TMUX_AVAILABLE)(
   },
   60_000,
 );
+
+// The scrollback after a replay. The replay is the whole history of the tmux
+// pane, and the page still holds the lines it had before the reconnect: the
+// server clears them first, or each reconnect adds the history once more.
+// The page's own xterm.js (web/vendor) takes what the server sends.
+
+interface PageTerminal {
+  write(data: string, done: () => void): void;
+  buffer: {
+    active: {
+      baseY: number;
+      length: number;
+      getLine(y: number): { translateToString(trimRight: boolean): string } | undefined;
+    };
+  };
+}
+
+function pageTerminal(): PageTerminal {
+  const source = readFileSync(join(REPO_ROOT, "web/vendor/xterm.min.js"), "utf8");
+  const mod = { exports: {} as { Terminal?: new (options: object) => PageTerminal } };
+  // No `navigator`: xterm.js then takes itself to run outside a browser.
+  new Function("module", "exports", "self", "window", "navigator", source)(
+    mod, mod.exports, {}, {}, undefined,
+  );
+  return new mod.exports.Terminal!({ cols: 80, rows: 24, scrollback: 10_000, allowProposedApi: true });
+}
+
+const linesOf = (page: PageTerminal) =>
+  Array.from({ length: page.buffer.active.length }, (_, y) =>
+    page.buffer.active.getLine(y)!.translateToString(true),
+  );
+const rowsOf = (page: PageTerminal) => linesOf(page).filter((line) => /^row-\d+-end$/.test(line));
+
+/** Writes a connection's terminal output, from message `from` on, to the page. */
+const show = (page: PageTerminal, handle: WsHandle, from = 0) =>
+  new Promise<void>((done) =>
+    page.write(
+      handle.messages.slice(from).filter((message) => !message.startsWith('{"type":')).join(""),
+      done,
+    ),
+  );
+
+test.skipIf(!TMUX_AVAILABLE)(
+  "a page that connects again holds each line of the history once, also under a full-screen program",
+  async () => {
+    const h = await startHarness();
+    const id = await createTerminal(h);
+    const page = pageTerminal();
+    const type = (handle: WsHandle, data: string) =>
+      handle.ws.send(JSON.stringify({ type: "input", data }));
+    const reconnect = async (previous: WsHandle) => {
+      previous.ws.close();
+      await previous.closed;
+      const next = await attachWs(h, id);
+      await waitFor(() => joined(next).includes('"phase":"ready"'), "the end of the replay");
+      await show(page, next);
+      return next;
+    };
+    const rows = Array.from({ length: 60 }, (_, i) => `row-${i + 1}-end`);
+
+    let handle = await attachWs(h, id);
+    type(handle, "for i in $(seq 1 60); do echo row-$i-end; done\r");
+    await waitFor(() => joined(handle).includes("row-60-end"), "the printed rows");
+    await Bun.sleep(200);
+    await show(page, handle);
+
+    for (let i = 0; i < 3; i++) {
+      handle = await reconnect(handle);
+      expect(rowsOf(page)).toEqual(rows);
+    }
+
+    let from = handle.messages.length;
+    type(handle, "printf '\\033[?1049h\\033[2J\\033[Hfull%s' screen; read -r _; printf '\\033[?1049l'\r");
+    await waitFor(() => joined(handle, from).includes("fullscreen"), "the full-screen program");
+    await Bun.sleep(200);
+    await show(page, handle, from);
+    handle = await reconnect(handle);
+    // The program's screen, and nothing twice above it.
+    const lines = linesOf(page);
+    expect(lines.slice(page.buffer.active.baseY).filter(Boolean)).toEqual(["fullscreen"]);
+    expect(rowsOf(page)).toEqual(rows.slice(0, rowsOf(page).length));
+
+    // The program ends: tmux paints the shell's screen again.
+    from = handle.messages.length;
+    type(handle, "\r");
+    await waitFor(() => joined(handle, from).includes("row-60-end"), "the shell's screen");
+    await Bun.sleep(200);
+    await show(page, handle, from);
+    expect(rowsOf(page)).toEqual(rows);
+    handle.ws.close();
+    await handle.closed;
+  },
+  60_000,
+);

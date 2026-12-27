@@ -1558,3 +1558,45 @@ test("the overlay of an ended session says when it was ended for being idle", ()
   page.updateOverlay("t", "dead");
   expect(parts[".overlay-message"].textContent).toBe("Terminal no longer exists");
 });
+
+// The replay after a reconnect clears the scrollback and writes it again
+// (backend/services/terminal-replay.ts). The view of somebody who had
+// scrolled back would be left at the top of it.
+function replayInto(view, { hasTouch = false, linesAfter = view.baseY } = {}) {
+  const page = new Function(
+    "window",
+    "platformDetector",
+    "return ({\n" + appMethodSource("handleReconnectLifecycle") + "\n});",
+  )({}, { hasTouch });
+  const scrolledTo = [];
+  const buffer = { active: { ...view } };
+  const terminal = {
+    buffer,
+    write: (_data, done) => done?.(),
+    scrollToLine: (line) => scrolledTo.push(line),
+  };
+  Object.assign(page, {
+    terminals: new Map([["t", { terminal }]]),
+    activeId: "other",
+    getWorkspaceTab: () => null,
+    updatePaneControls() {},
+    performReconnectLayoutSync() {},
+  });
+  page.handleReconnectLifecycle("t", { phase: "replay-start" });
+  buffer.active = { baseY: linesAfter, viewportY: 0 };
+  page.handleReconnectLifecycle("t", { phase: "replay-complete" });
+  page.handleReconnectLifecycle("t", { phase: "ready" });
+  return scrolledTo;
+}
+
+test("app.js: a reader who scrolled back is as far from the end after a replay as before it", () => {
+  expect(replayInto({ baseY: 500, viewportY: 470 })).toEqual([470]);
+  // Repeated lines are gone, or new ones came.
+  expect(replayInto({ baseY: 500, viewportY: 470 }, { linesAfter: 300 })).toEqual([270]);
+  expect(replayInto({ baseY: 500, viewportY: 100 }, { linesAfter: 300 })).toEqual([0]);
+});
+
+test("app.js: a view at the end, and a touch device, are left to follow the replay", () => {
+  expect(replayInto({ baseY: 500, viewportY: 500 })).toEqual([]);
+  expect(replayInto({ baseY: 500, viewportY: 470 }, { hasTouch: true })).toEqual([]);
+});

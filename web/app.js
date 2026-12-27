@@ -20734,6 +20734,13 @@ class TerminalManager {
       // is dropped (web/terminal-clipboard.js) until "ready" below. Each
       // replay is numbered, so an older replay's end cannot clear this one.
       window.TerminalClipboard?.beginReplay(t);
+      // The replay clears the scrollback and writes it again: a reader who
+      // scrolled back is put back at "ready", as far from the end as before.
+      // Touch devices go to the prompt instead (the layout sync below).
+      const view = t.terminal?.buffer?.active;
+      if (view && !platformDetector.hasTouch) {
+        t.replayLinesFromEnd ||= view.baseY - view.viewportY;
+      }
       t.awaitingReconnectReady = true;
       t.connectionStatus = "reconnecting";
       if (id === this.activeId) {
@@ -20756,6 +20763,15 @@ class TerminalManager {
 
     if (message.phase === "ready") {
       t.awaitingReconnectReady = false;
+      const linesFromEnd = t.replayLinesFromEnd;
+      if (linesFromEnd > 0) {
+        t.replayLinesFromEnd = 0;
+        t.terminal.write("", () => {
+          if (t.disposed) return;
+          const end = t.terminal.buffer.active.baseY;
+          t.terminal.scrollToLine(Math.max(0, end - linesFromEnd));
+        });
+      }
       if (t.clipboardReplaying) {
         // xterm.js parses written output later; the callback of an empty
         // write runs once everything written before it (the replay) is

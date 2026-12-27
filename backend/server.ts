@@ -456,6 +456,7 @@ import type {
 import {
   clientModeRestoreFor,
   formatTmuxCaptureForTerminal,
+  tmuxReplayForTerminal,
 } from "./services/terminal-replay";
 import {
   isReadOnlyAllowedMessageType,
@@ -12325,7 +12326,9 @@ async function sendTmuxPaneCapture(
 
   sendOutputText(
     ws,
-    `${clearFirst ? "\x1b[2J\x1b[H" : ""}${formatTmuxCaptureForTerminal(output)}`,
+    clearFirst
+      ? tmuxReplayForTerminal(output)
+      : formatTmuxCaptureForTerminal(output),
   );
   debug(
     `[reconnect] Sent ${output.length} bytes from tmux ${reason} for ${terminalId}`,
