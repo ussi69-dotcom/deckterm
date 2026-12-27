@@ -22421,6 +22421,9 @@ class TerminalManager {
         document,
         storage,
         legacyStorage,
+        // A page whose browser is signed in as somebody else now shows none.
+        historyOwner: () =>
+          this.settingsStore?.ownerChanged ? null : this.settingsStore?.owner,
         intro: window.FeatureGuide?.PANEL_INTROS?.compose || "",
         // Photos upload like a desktop image paste (web/image-upload.js);
         // one that fails is announced through the toast service.

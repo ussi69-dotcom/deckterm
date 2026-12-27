@@ -32,7 +32,9 @@
 //
 // The last 20 sent messages are kept for this browser tab only
 // (sessionStorage — sends can include passwords or tokens typed on a phone);
-// tapping one puts it back into the text box, and "Clear" forgets them. An
+// tapping one puts it back into the text box, and "Clear" forgets them. They
+// belong to the person who wrote them: the list is stored with the settings
+// owner tag, and is neither read nor written while the owner is unknown. An
 // older persistent localStorage copy is deleted on first use. Pure parts are
 // exported for Bun unit tests; app.js owns the glue (window.ComposeSheet).
 
@@ -196,21 +198,30 @@ function addToComposeHistory(history, text, max = COMPOSE_HISTORY_MAX) {
   );
 }
 
-function loadComposeHistory(storage) {
+/**
+ * `owner`: the settings owner tag (web/settings-store.js) of the person who
+ * is signed in. Nothing for an unknown owner, for a list another person wrote
+ * and for one stored without an owner.
+ */
+function loadComposeHistory(storage, owner) {
+  if (!owner) return [];
   try {
-    return parseComposeHistory(
-      storage?.getItem?.(COMPOSE_HISTORY_STORAGE_KEY) ?? null,
+    const stored = JSON.parse(
+      storage?.getItem?.(COMPOSE_HISTORY_STORAGE_KEY) ?? "null",
     );
+    return stored?.owner === owner ? parseComposeHistory(stored.items) : [];
   } catch {
     return [];
   }
 }
 
-function saveComposeHistory(storage, history) {
+/** False, and nothing stored, while the owner is unknown. */
+function saveComposeHistory(storage, history, owner) {
+  if (!owner) return false;
   try {
     storage?.setItem?.(
       COMPOSE_HISTORY_STORAGE_KEY,
-      JSON.stringify(parseComposeHistory(history)),
+      JSON.stringify({ owner, items: parseComposeHistory(history) }),
     );
     return true;
   } catch {
@@ -348,6 +359,8 @@ class ComposeSheet {
     document: doc,
     storage = null,
     legacyStorage = null,
+    // () => the settings owner tag of the person signed in, or null.
+    historyOwner = null,
     onSend,
     onClose = null,
     mount = null,
@@ -385,6 +398,7 @@ class ComposeSheet {
     // Optional one-line "what is this for" under the header.
     this.intro = typeof intro === "string" ? intro.trim() : "";
     this.storage = storage;
+    this.historyOwner = () => historyOwner?.() || null;
     this.onSend = onSend;
     this.onClose = onClose;
     this.mount = mount;
@@ -392,7 +406,7 @@ class ComposeSheet {
     if (legacyStorage && legacyStorage !== storage) {
       purgeLegacyComposeHistory(legacyStorage);
     }
-    this.history = loadComposeHistory(storage);
+    this.history = loadComposeHistory(storage, this.historyOwner());
   }
 
   get isOpen() {
@@ -860,7 +874,7 @@ class ComposeSheet {
 
   open({ targetLabel = "", text = null } = {}) {
     this.build();
-    this.history = loadComposeHistory(this.storage);
+    this.history = loadComposeHistory(this.storage, this.historyOwner());
     this.renderHistory();
     this.els.target.textContent = targetLabel ? `to ${targetLabel}` : "";
     if (typeof text === "string") this.els.input.value = text;
@@ -943,8 +957,13 @@ class ComposeSheet {
     }
     if (!ok) return false;
     // Only the person's words: a photo's path is gone within the hour.
-    this.history = addToComposeHistory(this.history, words);
-    saveComposeHistory(this.storage, this.history);
+    const owner = this.historyOwner();
+    saveComposeHistory(
+      this.storage,
+      addToComposeHistory(loadComposeHistory(this.storage, owner), words),
+      owner,
+    );
+    this.history = loadComposeHistory(this.storage, owner);
     this.els.input.value = "";
     this.clearImages();
     this.syncButtons();

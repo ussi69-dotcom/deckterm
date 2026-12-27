@@ -106,12 +106,12 @@ describe("compose history", () => {
       getItem: (key) => (store.has(key) ? store.get(key) : null),
       setItem: (key, value) => store.set(key, value),
     };
-    expect(saveComposeHistory(storage, ["b", "a"])).toBe(true);
-    expect(JSON.parse(store.get(COMPOSE_HISTORY_STORAGE_KEY))).toEqual([
-      "b",
-      "a",
-    ]);
-    expect(loadComposeHistory(storage)).toEqual(["b", "a"]);
+    expect(saveComposeHistory(storage, ["b", "a"], "tag-ann")).toBe(true);
+    expect(JSON.parse(store.get(COMPOSE_HISTORY_STORAGE_KEY))).toEqual({
+      owner: "tag-ann",
+      items: ["b", "a"],
+    });
+    expect(loadComposeHistory(storage, "tag-ann")).toEqual(["b", "a"]);
 
     const broken = {
       getItem: () => {
@@ -121,9 +121,9 @@ describe("compose history", () => {
         throw new Error("quota");
       },
     };
-    expect(loadComposeHistory(broken)).toEqual([]);
-    expect(saveComposeHistory(broken, ["a"])).toBe(false);
-    expect(loadComposeHistory(null)).toEqual([]);
+    expect(loadComposeHistory(broken, "tag-ann")).toEqual([]);
+    expect(saveComposeHistory(broken, ["a"], "tag-ann")).toBe(false);
+    expect(loadComposeHistory(null, "tag-ann")).toEqual([]);
   });
 
   test("preview is one line and clipped", () => {
@@ -361,10 +361,64 @@ describe("compose history privacy", () => {
 
   test("Clear removes every saved message", () => {
     const storage = memoryStorage();
-    saveComposeHistory(storage, ["sudo password", "b"]);
+    saveComposeHistory(storage, ["sudo password", "b"], "tag-ann");
     expect(clearComposeHistory(storage)).toBe(true);
     expect(storage.store.has(COMPOSE_HISTORY_STORAGE_KEY)).toBe(false);
-    expect(loadComposeHistory(storage)).toEqual([]);
+    expect(loadComposeHistory(storage, "tag-ann")).toEqual([]);
+  });
+
+  test("the history belongs to the person who wrote it: another or an unknown person gets nothing", () => {
+    const storage = memoryStorage();
+    saveComposeHistory(storage, ["ann's message"], "tag-ann");
+    expect(loadComposeHistory(storage, "tag-ann")).toEqual(["ann's message"]);
+    for (const owner of ["tag-ben", null, undefined, ""]) {
+      expect(loadComposeHistory(storage, owner)).toEqual([]);
+    }
+    // While nobody is known nothing is stored, and what is there stays.
+    expect(saveComposeHistory(storage, ["whose?"], null)).toBe(false);
+    expect(loadComposeHistory(storage, "tag-ann")).toEqual(["ann's message"]);
+    // The next person's first message replaces the list, it does not join it.
+    expect(saveComposeHistory(storage, ["ben's message"], "tag-ben")).toBe(true);
+    expect(loadComposeHistory(storage, "tag-ben")).toEqual(["ben's message"]);
+    expect(loadComposeHistory(storage, "tag-ann")).toEqual([]);
+  });
+
+  test("a list stored without a person is nobody's", () => {
+    const storage = memoryStorage({
+      [COMPOSE_HISTORY_STORAGE_KEY]: JSON.stringify(["from an earlier version"]),
+    });
+    expect(loadComposeHistory(storage, "tag-ann")).toEqual([]);
+    expect(loadComposeHistory(storage, null)).toEqual([]);
+  });
+
+  test("the sheet asks who is signed in each time it reads or saves", async () => {
+    const storage = memoryStorage();
+    let owner = null;
+    const sheet = new ComposeSheet({
+      document: null,
+      storage,
+      historyOwner: () => owner,
+      onSend: () => true,
+      imageUpload: null,
+    });
+    sheet.syncButtons = () => {};
+    sheet.clearImages = () => {};
+    sheet.els = { input: { value: "" } };
+    const send = async (text) => {
+      sheet.els.input.value = text;
+      expect(await sheet.submit({ submit: true })).toBe(true);
+    };
+    await send("before anybody is known");
+    expect(storage.store.has(COMPOSE_HISTORY_STORAGE_KEY)).toBe(false);
+    expect(sheet.history).toEqual([]);
+    saveComposeHistory(storage, ["older"], "tag-ann");
+    owner = "tag-ann";
+    await send("newer");
+    expect(loadComposeHistory(storage, "tag-ann")).toEqual(["newer", "older"]);
+    owner = "tag-ben";
+    await send("mine");
+    expect(sheet.history).toEqual(["mine"]);
+    expect(loadComposeHistory(storage, "tag-ben")).toEqual(["mine"]);
   });
 
   test("the old persistent localStorage copy is deleted, not carried over", () => {
@@ -602,6 +656,7 @@ function makeSheet({ prepareImage = null, uploadImage = null } = {}) {
       getItem: (key) => (storage.has(key) ? storage.get(key) : null),
       setItem: (key, value) => storage.set(key, value),
     },
+    historyOwner: () => "tag-ann",
     onSend: (plan) => {
       sent.push(plan);
       return true;
@@ -714,7 +769,7 @@ describe("Compose sheet: Add photo", () => {
     expect(sheet.images).toEqual([]);
     expect(urls.revoked.sort()).toEqual(["blob:a.png", "blob:b.jpg"]);
     expect(sheet.isOpen).toBe(false);
-    expect(JSON.parse(storage.get(COMPOSE_HISTORY_STORAGE_KEY))).toEqual([
+    expect(JSON.parse(storage.get(COMPOSE_HISTORY_STORAGE_KEY)).items).toEqual([
       "why does this fail?",
     ]);
   });
