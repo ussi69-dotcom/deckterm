@@ -2316,6 +2316,20 @@ describe("with the web server started", () => {
     }
   }, 15_000);
 
+  test("the pages of a person who is turned off close with 4403 user_disabled, and nothing is written into the terminal", async () => {
+    const ylva = await openSession("ylva", 63116);
+    const { ws, received } = await openSocket(ylva.id, "ylva-sub");
+    const closed = new Promise<[number, string]>((resolve) =>
+      ws.addEventListener("close", (event) => {
+        const { code, reason } = event as CloseEvent;
+        resolve([code, reason]);
+      }),
+    );
+    await setDisabledByOwner(ylva.userId, true);
+    expect(await closed).toEqual([4403, "user_disabled"]);
+    expect(received.text).not.toContain("user_disabled");
+  }, 15_000);
+
   // What the owner's request answers; one that fails counts as well.
   const ownerRequest = async (method: string, path: string, body: object) =>
     (

@@ -119,6 +119,15 @@ function classifySocketClose({ code, opened, companySignIn, authMeStatus }) {
   return authMeStatus === 401 ? "signin" : "retry";
 }
 
+// The person's account was turned off (ACCOUNT_OFF_CLOSE in
+// backend/services/disabled-person-gate.ts). The page reads the status before
+// it connects again. Older pages treat it as any other close.
+const ACCOUNT_OFF_CLOSE_CODE = 4403;
+
+function isAccountOffClose(code) {
+  return code === ACCOUNT_OFF_CLOSE_CODE;
+}
+
 // Limits S11: the server closes a terminal socket that fell too far behind on
 // output with 1013 ("Try Again Later", reason "output-overflow"), instead of
 // queueing without bound or dropping output silently. For the page it is an
@@ -389,6 +398,7 @@ const ReconnectClassify = {
   endedOverlayMessage,
   formatReconnectAttempt,
   formatWaitingForSession,
+  isAccountOffClose,
   isServerRestartClose,
   nextReconnectChip,
   planWaitingTry,

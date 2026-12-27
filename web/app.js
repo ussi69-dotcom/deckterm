@@ -813,6 +813,10 @@ class ReconnectingWebSocket {
         this.scheduleReconnect(socket);
         return;
       }
+      if (window.ReconnectClassify?.isAccountOffClose?.(event?.code)) {
+        void this.askAboutAccount(socket);
+        return;
+      }
       // Company sign-in (design 5.4): 4401 means the sign-in session ended;
       // a failed connect (1006) asks /api/auth/me once before deciding.
       const decision =
@@ -869,6 +873,14 @@ class ReconnectingWebSocket {
       } catch {}
     }
     if (!stoppedBefore) this.callbacks.onStatusChange("refused");
+  }
+
+  // The server closed the socket because the person's account is turned off.
+  // The page reads the status first: an account that is off stops this
+  // terminal (stopForAccountOff), any other answer is the normal reconnect.
+  async askAboutAccount(socket) {
+    await this.callbacks.onAccountOff?.();
+    this.scheduleReconnect(socket);
   }
 
   // One GET /api/auth/me after a failed connect in company sign-in mode: 401
@@ -18783,6 +18795,7 @@ class TerminalManager {
       getReconnectBehavior: () => this.reconnectBehavior,
       isCompanySignIn: () => this.companySignIn,
       isEdgeSignIn: () => this.edgeSignIn,
+      onAccountOff: () => this.noteAccountRefused(),
     });
 
     const inputState = this.createInputState();
@@ -21048,6 +21061,7 @@ class TerminalManager {
           getReconnectBehavior: () => this.reconnectBehavior,
           isCompanySignIn: () => this.companySignIn,
           isEdgeSignIn: () => this.edgeSignIn,
+          onAccountOff: () => this.noteAccountRefused(),
         },
       );
 

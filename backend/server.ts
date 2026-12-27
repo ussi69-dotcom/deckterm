@@ -30,6 +30,7 @@ import {
   downloadHeaders,
 } from "./services/transfers";
 import {
+  ACCOUNT_OFF_CLOSE,
   REFUSED_CHANGE_ROW_EVERY_MS,
   disabledPersonPace,
   refusalRowEveryMs,
@@ -10211,13 +10212,17 @@ async function drainForShutdown(
   }
 }
 
-function closeTerminalSockets(id: string, message?: string) {
+function closeTerminalSockets(
+  id: string,
+  message?: string,
+  close?: { code: number; reason: string },
+) {
   const sockets = terminalSockets.get(id);
   if (!sockets) return;
   for (const ws of sockets) {
     try {
       if (message) ws.send(message);
-      ws.close();
+      ws.close(close?.code, close?.reason);
     } catch {
       // ignore
     }
@@ -10977,7 +10982,13 @@ async function stopSessionOfRevoked(term: Terminal): Promise<void> {
 
 function closeSocketsOfRevoked(term: Terminal, reason: string) {
   try {
-    closeTerminalSockets(term.id, reason);
+    // What is sent here is written into the terminal. An account that is turned
+    // off is told by the close itself, and the last output stays as it was.
+    if (reason === ACCOUNT_OFF_CLOSE.reason) {
+      closeTerminalSockets(term.id, undefined, ACCOUNT_OFF_CLOSE);
+    } else {
+      closeTerminalSockets(term.id, reason);
+    }
   } catch (err) {
     logFailure("revocation", `closeTerminalSockets failed for ${term.id}`, err);
   }
@@ -11120,7 +11131,11 @@ function closeAllSocketsFor(
       // best-effort and must never abort the sweep — a failed audit row for
       // one socket must not skip closing the rest.
       try {
-        ws.close();
+        if (reason === ACCOUNT_OFF_CLOSE.reason) {
+          ws.close(ACCOUNT_OFF_CLOSE.code, ACCOUNT_OFF_CLOSE.reason);
+        } else {
+          ws.close();
+        }
       } catch {
         // ignore
       }

@@ -11,6 +11,10 @@ release candidate.
 
 - Monitor: who has reserved the cards. On a machine that several people or scripts share, the agreement on who has the cards is often one small file. With `DECKTERM_HOST_MONITOR_SLOT_FILE` set to its absolute path, the server reads that file every 15 seconds, and a part "Reserved" stands first on the tabs Overview and Measuring: for what the cards are reserved, by whom, which of them and until when, with the time that is left, or that nobody has reserved them. A card that somebody holds beside the reserved ones is named below. What cannot be read is said as not known, never as free. The file is plain text with a `key: value` per line (`who`, `job`, `since`, `until`, `cards`), at most 4 KiB; its words are shown to owners and administrators as plain text, and its path is shown to nobody. This only shows what the file says: DeckTerm reserves and frees nothing by it and never writes the file. A pause from the host ends this read too. For API users, `GET /api/host/summary` has the field `slot`. Without the setting the Monitor is as before. Design: `docs/plans/2026-12-26-host-monitor-slot-design.md`.
 
+### Fixed
+
+- Terminals: when a person's account is turned off, their open terminals keep their last output as it was. Before, the word `user_disabled` was printed after the prompt. The page also asks why it was disconnected before it tries to connect again.
+
 ## [1.0.0-rc.22] - 2026-12-27
 
 ### Fixed

@@ -326,6 +326,61 @@ test("app.js: a socket closed with 1012 reconnects at once and a failed try duri
   rws.close();
 });
 
+// The person's account is turned off: the server closes their sockets with
+// 4403. The status decides (onAccountOff), and until it has answered the
+// terminal is not tried again.
+test("4403 is an account that was turned off; every other code is not, and the server's code is the page's", async () => {
+  const { isAccountOffClose } = ReconnectClassifyModule;
+  const { ACCOUNT_OFF_CLOSE } = await import("../backend/services/disabled-person-gate");
+  expect(isAccountOffClose(ACCOUNT_OFF_CLOSE.code)).toBe(true);
+  for (const code of [1000, 1001, 1006, 1012, 1013, 4401, undefined]) {
+    expect(isAccountOffClose(code)).toBe(false);
+  }
+});
+
+test("app.js: a socket closed with 4403 asks for the status first; an account that is off ends it, another answer reconnects", async () => {
+  const run = (isOff) => {
+    const { Rws, Socket } = loadReconnectingWebSocket(async () => {
+      throw new Error("the socket itself asks nothing");
+    });
+    const statuses = [];
+    const answer = Promise.withResolvers();
+    let asked = 0;
+    const rws = new Rws("ws://h/ws/terminals/t1", "t1", {
+      onMessage: () => {},
+      onStatusChange: (status) => statuses.push(status),
+      // As the page does (noteAccountRefused): it stops the terminals itself.
+      onAccountOff: async () => {
+        asked++;
+        await answer.promise;
+        if (isOff) rws.stopForAccountOff();
+      },
+    });
+    rws.startHeartbeat = () => {};
+    Socket.made[0].open();
+    statuses.length = 0;
+    Socket.made[0].closeWith(4403);
+    return { rws, Socket, statuses, answer, asked: () => asked };
+  };
+  for (const [isOff, status] of [[true, "refused"], [false, "reconnecting"]]) {
+    const { rws, Socket, statuses, answer, asked } = run(isOff);
+    await Bun.sleep(5);
+    expect([asked(), statuses, rws.reconnectTimer]).toEqual([1, [], null]);
+    answer.resolve();
+    await Bun.sleep(5);
+    expect(statuses).toEqual([status]);
+    expect(rws.reconnectTimer === null).toBe(isOff);
+    expect(Socket.made).toHaveLength(1);
+    rws.close();
+  }
+});
+
+test("app.js: both ways to open a terminal ask for the status when a socket closes with 4403", () => {
+  const source = readFileSync(join(import.meta.dir, "app.js"), "utf8");
+  expect(source.match(/new ReconnectingWebSocket\(/g)).toHaveLength(2);
+  expect(source.match(/onAccountOff: \(\) => this\.noteAccountRefused\(\),/g)).toHaveLength(2);
+});
+
 // Limits S11: a socket closed for falling behind on output (1013) reconnects
 // like any dropped connection, also in company sign-in mode; it is not a
 // server restart and not a sign-in end. The server's code matches the page's.

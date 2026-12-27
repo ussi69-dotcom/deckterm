@@ -1651,6 +1651,32 @@ test.skipIf(!TMUX_AVAILABLE)(
 );
 
 test.skipIf(!TMUX_AVAILABLE)(
+  "the pages of a person who is disabled close with 4403 user_disabled, on their own session and on one of nobody, and nothing is written into the terminal",
+  async () => {
+    const h = await startPeopleHarness();
+    const ada = h.person("ada-sub");
+    const own = await openTerminal(h, "ada-sub");
+    const nobodys = await sessionWithoutTerminal(h, "nobodys", null);
+    const pages = [];
+    for (const id of [own, nobodys]) {
+      const page = await attachWs(h, id, await h.signedIn("ada-sub"));
+      const closed = new Promise<[number, string]>((resolve) =>
+        page.ws.addEventListener("close", ({ code, reason }) => resolve([code, reason])),
+      );
+      pages.push({ page, closed });
+    }
+
+    expect((await setDisabled(h, ada, true)).status).toBe(200);
+
+    for (const { page, closed } of pages) {
+      expect(await closed).toEqual([4403, "user_disabled"]);
+      expect(page.messages.join("")).not.toContain("user_disabled");
+    }
+  },
+  60_000,
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
   "a stop whose answer does not come ends the row and deletes the session's log once tmux says the session is gone; a running session keeps its log",
   async () => {
     const h = await startPeopleHarness();
