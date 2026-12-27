@@ -322,14 +322,21 @@ class PushNotificationManager {
   // they switch push on again after signing back in. Never rejects, and never
   // takes longer than `limitMs`.
   async disableForSignOut(limitMs = SIGN_OUT_LIMIT_MS) {
-    this.setRenewPending(false);
-    if (!this.supported() || this.state === "unavailable") return;
     let timer = null;
-    const limit = new Promise((resolve) => {
-      timer = setTimeout(resolve, limitMs);
-    });
-    await Promise.race([this.disable(), limit]);
-    clearTimeout(timer);
+    try {
+      this.setRenewPending(false);
+      if (!this.supported() || this.state === "unavailable") return;
+      const limit = new Promise((resolve) => {
+        timer = setTimeout(resolve, limitMs);
+      });
+      // Its own catch: it may fail after the limit, when nobody waits for it.
+      const off = this.disable().catch(() => false);
+      await Promise.race([off, limit]);
+    } catch {
+      // The sign-out goes on.
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   async setEnabled(enabled) {

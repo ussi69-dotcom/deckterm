@@ -374,6 +374,29 @@ describe("PushNotificationManager", () => {
     }
   });
 
+  test("switching push off for a sign-out never rejects, whatever fails inside", async () => {
+    const fail = () => {
+      throw new Error("broken");
+    };
+    const names = Object.getOwnPropertyNames(PushNotificationManager.prototype).filter(
+      (name) => !["constructor", "disableForSignOut"].includes(name),
+    );
+    expect(names).toContain("disable");
+    const broken = createHarness().manager;
+    for (const name of names) broken[name] = fail;
+    expect(await broken.disableForSignOut(20)).toBeUndefined();
+    // Each one alone, so that the later ones are reached too.
+    for (const name of names) {
+      const { manager } = createHarness();
+      await manager.initialize();
+      manager[name] = fail;
+      expect(await manager.disableForSignOut(20)).toBeUndefined();
+    }
+    const listener = createHarness().manager;
+    listener.onChange = fail;
+    expect(await listener.disableForSignOut(20)).toBeUndefined();
+  });
+
   test("signing out asks nothing where push cannot be used", async () => {
     const off = createHarness({ config: { configured: false, publicKey: null } });
     await off.manager.initialize();
@@ -386,7 +409,7 @@ describe("PushNotificationManager", () => {
   });
 
   // The page's sign-out (web/app.js), with the server's answer to the logout.
-  async function signOutPage(answer) {
+  async function signOutPage(answer, pushOff = null) {
     const { COMPOSE_HISTORY_STORAGE_KEY } = require("./compose-sheet.js");
     const { SETTINGS_CACHE_STORAGE_KEY } = require("./settings-store.js");
     const { PALETTE_MRU_KEY } = require("./palette-providers.js");
@@ -420,10 +443,10 @@ describe("PushNotificationManager", () => {
       },
     );
     page.pushNotifications = {
-      disableForSignOut: async () => {
+      disableForSignOut: pushOff || (async () => {
         await Bun.sleep(1);
         steps.push("push off");
-      },
+      }),
     };
     page.sessionRegistry = { clear: () => steps.push("registry cleared") };
     page.notify = () => steps.push("notice");
@@ -443,6 +466,18 @@ describe("PushNotificationManager", () => {
       // Kept: the only copy of what is not in the person's settings yet, and
       // what says nothing about the person.
       expect(local).toEqual(["deckterm-saved-commands", "deckterm-tab-order"]);
+    }
+  });
+
+  test("a failure to switch push off does not stop the sign-out", async () => {
+    for (const pushOff of [
+      () => {
+        throw new Error("broken");
+      },
+      () => Promise.reject(new Error("broken")),
+    ]) {
+      const { steps } = await signOutPage({ ok: true, status: 200, json: async () => ({}) }, pushOff);
+      expect(steps).toEqual(["/api/auth/logout", "registry cleared", "/auth/signed-out"]);
     }
   });
 

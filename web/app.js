@@ -8151,7 +8151,11 @@ class TerminalManager {
   async signOut() {
     if (this.signingOut) return;
     this.signingOut = true;
-    await this.pushNotifications?.disableForSignOut?.();
+    try {
+      await this.pushNotifications?.disableForSignOut?.();
+    } catch {
+      // Whatever happens to push, the session must end.
+    }
     let res = null;
     try {
       res = await fetch("/api/auth/logout", {
