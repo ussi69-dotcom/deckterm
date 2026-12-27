@@ -22,6 +22,9 @@ release candidate.
 - Git: when git cannot read a file at a commit, the answer gives git's own reason. Before, every failure was answered as "File not found at commit".
 - IDE Source Control: Refresh asks again for a history that could not be read. Before, the error stayed until the History section was closed and opened again.
 - Git panel and IDE Source Control: when the stashes cannot be read, the panel says so. Before, it kept the old rows or showed no stashes. Another folder no longer starts with the stashes of the one before.
+- Git panel: when the deletion of a file is staged and a new file is at the same path, "Delete untracked file" on the new file's row works; before, it failed with a message from Git. The deletion stays staged. The buttons of the two rows now each act on their own row, and Discard on the row of the staged deletion says what to do and removes nothing.
+- Discard of an untracked folder that has a Git repository deeper inside is refused, with the repository's name, before anything is removed. Before, everything around the repository was deleted and the answer said that the folder was gone. When ignored files stay in a folder, the answer of `POST /api/git/discard` names it in `kept`, not among the discarded paths.
+- Discard on a disk that takes upper and lower case, or two forms of an accented letter, for the same name: a symbolic link that leads nowhere is now found in the way under its other spelling too, and Discard is refused as for any other link there.
 
 ## [1.0.0-rc.22] - 2026-12-27
 

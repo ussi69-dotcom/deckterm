@@ -20,9 +20,14 @@ any git write):
   in the way. At the path itself a folder with something in it is in the way when the status says the file is
   deleted or changed its type in the work tree; a submodule, which is rightly a folder, is not.
 - An untracked folder is a repository of its own when its `.git` is a file or a link, or a folder that holds `HEAD`.
-- Either case refuses the **whole** request with 409, a reason (`path_in_the_way`, `nested_repository`), the paths
-  and one sentence for the person. Nothing is restored and nothing is removed, also not the other paths of the same
-  request. A look that fails refuses too.
+- The same holds for a repository deeper inside an untracked folder: git would keep it and remove what is around it.
+  One `git status -uall` over the untracked folders of the request names such repositories.
+- A deletion that is staged and a new file (or folder) at the same path are two rows of the panel with one path. The
+  Untracked row sends `untracked: true`, which limits the request to untracked entries: the new file is removed and
+  the deletion stays staged. Without it nobody can tell which of the two is meant, and the request is refused.
+- Each of these cases refuses the **whole** request with 409, a reason (`path_in_the_way`, `nested_repository`,
+  `staged_deletion`), the paths and one sentence for the person. Nothing is restored and nothing is removed, also not
+  the other paths of the same request. A look that fails refuses too.
 - A requested path that is exactly an untracked file or link means "remove this one". The tracked entries that
   status lists below that name (`docs/guide.md` for the file `docs`) are neither restored nor looked at, unless
   another requested path names them or a folder above them.
@@ -30,12 +35,17 @@ any git write):
   per-user isolation, and no link is followed.
 - Some disks keep the spelling of a name but find it under another one (upper and lower case, two Unicode forms).
   When only another spelling of a path part is listed, the route asks the disk once whether the tracked spelling is
-  there; if it is, the listed entry is what stands at that place.
+  there; if it is, the listed entry is what stands at that place. When a link is among the listed ones, the question
+  is about the entry itself, so a link that leads nowhere counts too.
+- An untracked folder of which something stayed (git clean keeps ignored files, and a repository in an ignored
+  folder) is not among the `discarded` paths of the answer; the answer names it in `kept`.
 
-**Limits that stay.** Something that appears in the way between the look and git's own work is not protected. A
-repository deeper inside an untracked folder is not looked for: git keeps it and removes what is around it. Without
-per-user isolation, on a disk that takes two spellings for one name, a link that leads nowhere under another
-spelling counts as free. A `.git` folder that holds only `HEAD` is refused although git would remove the folder.
+**Limits that stay.** Something that appears in the way between the look and git's own work is not protected.
+A `.git` folder that holds only `HEAD`, and a `.git` link that leads nowhere, are refused although git would remove
+the folder: the link's target may only be away for the moment. When a folder lists two names that differ only in case
+or in the Unicode form of their letters and the disk takes one of them for the tracked name, the request is refused,
+because DeckTerm cannot tell which one. With per-user isolation every folder on the way to a tracked path costs one
+call of the root helper, whose request takes one folder.
 
 ## 2. Search: results lost to DeckTerm's own folder
 
