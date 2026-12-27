@@ -10480,9 +10480,12 @@ class TerminalManager {
   // settings store. Flush-before-flag: only after the debounced PUT resolves do
   // we record `settings.migratedV1`, so the migrated values can't be lost if the
   // tab closes mid-flight. Idempotent (the migration helper no-ops when flagged).
+  // The old keys belong to one person, as the old lists do (importBrowserLists):
+  // nothing runs before an answer has named whose settings these are, and the
+  // keys are removed once they were saved or this person's were moved before.
   async runSettingsMigration() {
     if (
-      !this.settingsStore ||
+      !this.settingsStore?.owner ||
       !window.SettingsMigration?.migrateLegacySettings
     ) {
       return;
@@ -10507,6 +10510,9 @@ class TerminalManager {
       this.settingsStore,
       schema,
     );
+    const removeOldKeys = () =>
+      window.SettingsMigration.removeLegacySettings?.(storage);
+    if (result.alreadyMigrated) removeOldKeys();
     if (
       result.alreadyMigrated &&
       !deprecated.migrated.length &&
@@ -10519,6 +10525,8 @@ class TerminalManager {
       // remotely without the values it certifies.
       if (!result.alreadyMigrated) this.settingsStore.set(flagKey, true);
       await this.settingsStore.flush();
+      // A turned-off account's flush saves nothing.
+      if (!this.settingsStore.writesStopped) removeOldKeys();
     } catch {
       // A failed flush leaves the flag unset; the next load+migration retries.
     }
