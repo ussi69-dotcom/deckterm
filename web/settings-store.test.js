@@ -1307,6 +1307,41 @@ test("a replaced copy that ends the IDE mode: a restore still asking the server 
   expect(sets).toEqual([]);
 });
 
+test("no saved tab comes back while the person's account is turned off, Settings included, and the server is not asked", async () => {
+  const EditorTabs = require("./editor-tabs.js");
+  const { setCallerAccountOff } = require("./access-denied");
+  const saved = { ...ANN_TABS, tabs: [{ type: "settings", ref: "global" }, ...ANN_TABS.tabs] };
+  const { page, sets } = await editorTabsPage(EditorTabs, { "layout.editorTabs": saved });
+  const open = () => page.editorTabs.model.state.tabs.map((tab) => tab.type);
+  const asked = [];
+  let letGo;
+  page.canReopenTab = (tab) => {
+    asked.push(tab.type);
+    return new Promise((resolve) => (letGo = resolve));
+  };
+  try {
+    // The page learns of the account while the tabs are being looked at.
+    const late = page.restoreEditorTabs();
+    await Bun.sleep(0);
+    setCallerAccountOff(true);
+    page.canReopenTab = async (tab) => void asked.push(tab.type);
+    letGo(true);
+    await Promise.race([late, Bun.sleep(50)]);
+    expect(open()).toEqual([]);
+    // It knew before.
+    asked.length = 0;
+    await page.restoreEditorTabs();
+    expect([asked, open()]).toEqual([[], []]);
+    // Nothing is saved as closed.
+    expect(sets).toEqual([]);
+  } finally {
+    setCallerAccountOff(false);
+  }
+  page.canReopenTab = async () => true;
+  await page.restoreEditorTabs();
+  expect(open()).toEqual(["settings", "file"]);
+});
+
 // The editor-tab methods of app.js over the real model and a plain store.
 async function editorTabsPage(EditorTabs, settings) {
   const app = await Bun.file(new URL("./app.js", import.meta.url)).text();
@@ -1328,7 +1363,7 @@ async function editorTabsPage(EditorTabs, settings) {
   }
   const names = ["initEditorTabs", "restoreEditorTabs", "setRestoredEditorTabs", "showReplacedSettings"];
   const page = new Function("window", "document", `return new (class {${names.map(method).join("\n")}})();`)(
-    { EditorTabs: { ...EditorTabs, EditorTabsController } },
+    { EditorTabs: { ...EditorTabs, EditorTabsController }, AccessDenied: require("./access-denied") },
     {},
   );
   page.settingsStore = { get: (key, fallback) => settings[key] ?? fallback, set: (...args) => sets.push(args) };

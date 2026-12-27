@@ -1074,3 +1074,27 @@ test("a file history refused because the repository changed shows the message an
   expect(ctl._error).toBe(`Git log failed: ${message}`);
   ctl.unmount();
 });
+
+test("a turned-off account: the history asks nothing and shows the refusal's sentence", async () => {
+  const { setCallerAccountOff, describeAccessDenied } = require("./access-denied");
+  const asked = [];
+  const { ctl, container } = makeController({
+    fetchImpl: async (url) => {
+      asked.push(url);
+      return { ok: true, status: 200, json: async () => ({ commits: [], files: [] }) };
+    },
+  });
+  setCallerAccountOff(true);
+  try {
+    ctl.mount(container);
+    await new Promise((r) => setTimeout(r, 10));
+    await ctl._loadCommitFiles("abc");
+    const { text } = describeAccessDenied({ reason: "user_disabled" });
+    expect(ctl._error).toBe(text);
+    expect(ctl._filesErrors.get("abc")).toBe(text);
+    expect(asked).toEqual([]);
+  } finally {
+    setCallerAccountOff(false);
+    ctl.unmount();
+  }
+});

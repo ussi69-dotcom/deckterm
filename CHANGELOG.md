@@ -40,6 +40,7 @@ release candidate.
 - Settings: opening or reloading the page no longer saves the folders of the terminals it opens by itself, neither as the default folder nor as recent folders. A folder is saved when you open a terminal there, go to one, or choose the folder.
 - Settings: when the first load of the settings got no answer and the page takes over the settings from the server later, a notice says that changes made before that were not saved. Before, they went back without a word.
 - Terminals: when the server closes a terminal's connection because the account may be turned off, the page waits at most 8 seconds for the answer to its question and then connects again as usual. Before, an answer that never ended left the terminal disconnected.
+- While an account is turned off, the page no longer sends requests that the server refuses for the GPU figures, for the close of a terminal's tab, from the Git panel and the IDE's Source Control, and for the editor tabs of an earlier visit. A saved Settings tab no longer comes back in IDE mode, and the number of waiting sessions leaves the browser tab's title.
 
 ## [1.0.0-rc.22] - 2026-12-27
 

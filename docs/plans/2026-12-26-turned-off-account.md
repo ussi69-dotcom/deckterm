@@ -148,10 +148,13 @@ the account is not looked up a second time.
 - The New buttons are disabled, the plus included. What a person asks for in another way sends nothing either: a new
   terminal from the palette or by the keyboard shortcut, a linked view, an operator, a session from the Sessions list, the
   Agents panel, a push message or Undo, Settings and Files. Such a press leads to the card or the notice; on the card the
-  button takes the focus. The Sessions list says the sentence instead of asking.
-- Settings that are open when the page learns of the account are closed, because a change there would not be saved.
+  button takes the focus. The same holds for Git and every press in an open Git panel, and for the close of a terminal's
+  tab: the tab goes, and its session stays as it is. The Sessions list says the sentence instead of asking.
+- Settings that are open when the page learns of the account are closed, because a change there would not be saved. In
+  IDE mode no editor tab of an earlier visit is opened again, a saved Settings tab included.
 - What the page cannot read any more does not stay as if it were of now: the CPU, RAM and disk figures and the counts of
-  sessions are hidden, as the GPU group is, and the lists of sessions are greyed.
+  sessions are hidden, as the GPU group is, and the lists of sessions are greyed. The browser tab's title shows no number of
+  waiting sessions. The Git panel and the IDE's Source Control show the sentence instead of asking.
 - The flag stays until the page is loaded again and is stored nowhere. A reload brings everything back once the account
   is on again.
 - With company sign-in the server signs such a person out, and the page says that their sign-in has ended.

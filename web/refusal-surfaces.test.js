@@ -14,9 +14,10 @@ import ImageUpload from "./image-upload.js";
 const APP = readFileSync(join(import.meta.dir, "app.js"), "utf8");
 
 // The source of one class method of app.js ("  async name(...) {...}").
-function methodSource(name) {
-  const start = APP.search(new RegExp("\\n  (async )?" + name + "\\("));
-  if (start < 0) throw new Error("no method " + name);
+// `from`: where its class begins, for a name that several classes have.
+function methodSource(name, from = 0) {
+  const start = from + APP.slice(from).search(new RegExp("\\n  (async )?" + name + "\\("));
+  if (start < from) throw new Error("no method " + name);
   const open = APP.indexOf(") {\n", start) + 2;
   let depth = 0;
   for (let i = open; i < APP.length; i++) {
@@ -29,9 +30,9 @@ function methodSource(name) {
   throw new Error("unbalanced " + name);
 }
 
-function buildMethods(names, globals) {
+function buildMethods(names, globals, from = 0) {
   const keys = Object.keys(globals);
-  const body = "return ({\n" + names.map(methodSource).join(",\n") + "\n});";
+  const body = "return ({\n" + names.map((name) => methodSource(name, from)).join(",\n") + "\n});";
   return new Function(...keys, body)(...keys.map((k) => globals[k]));
 }
 
@@ -179,6 +180,7 @@ test("opening an operator and the Git status line use the shared sentences", () 
 import TaskSignals from "./task-signals.js";
 import WorkspaceLauncher from "./workspace-launcher.js";
 import * as ReconnectClassify from "./reconnect-classify";
+import PageTitle from "./page-title.js";
 
 const OFF_SENTENCE = AccessDenied.describeAccessDenied({ reason: "user_disabled" }).text;
 const USER_DISABLED = { error: "DeckTerm account disabled", reason: "user_disabled" };
@@ -237,6 +239,7 @@ function terminalStandIn() {
 function accountPage({ terminals = [], answers = [], companySignIn = false, extras = {} } = {}) {
   const asked = [];
   const focused = [];
+  const documentTitle = { title: "DeckTerm" };
   const body = { dataset: {} };
   // Further elements of the page, by id.
   const nodes = { "launcher-reload": { focus: () => focused.push("launcher-reload") } };
@@ -279,14 +282,15 @@ function accountPage({ terminals = [], answers = [], companySignIn = false, extr
       "showRefusalNotice",
       "updateOverlay",
       "notify",
+      "syncPageTitle",
     ],
     {
-      window: { AccessDenied, WorkspaceLauncher, ReconnectClassify, ToastService: toasts, ...extras },
-      document: {
+      window: { AccessDenied, WorkspaceLauncher, ReconnectClassify, PageTitle, ToastService: toasts, ...extras },
+      document: Object.assign(documentTitle, {
         body,
         activeElement: null,
         getElementById: (id) => (id === "workspace-launcher" ? root : (newButtons[id] ?? nodes[id] ?? null)),
-      },
+      }),
       console: { error() {} },
       fetch: async (url) => {
         asked.push(String(url));
@@ -310,7 +314,7 @@ function accountPage({ terminals = [], answers = [], companySignIn = false, extr
   page.estimateInitialTerminalSize = () => ({ cols: 80, rows: 24 });
   page.isIdeModeActive = () => false;
   page.closeSettings = async () => {};
-  return { page, asked, cards, toasts, newButtons, focused, body, nodes };
+  return { page, asked, cards, toasts, newButtons, focused, body, nodes, title: () => documentTitle.title };
 }
 
 test("with terminals open, a turned-off account gives one lasting notice, however many requests are refused", () =>
@@ -471,6 +475,49 @@ test("a page that loads for a turned-off account waits for its terminals, then s
     none.page.setBootstrapPending(false);
     expect(none.cards.at(-1)).toBe("account-off");
     expect(none.toasts.shown).toEqual([]);
+  }));
+
+test("the GPU group asks nothing while the account is turned off, and goes as after a refusal", () =>
+  withFreshFlag(async () => {
+    const { createSummaryPoll } = require("./host-monitor.js");
+    const from = APP.indexOf("function startHostMonitorStrip(");
+    const asked = [];
+    const ended = [];
+    let poll;
+    new Function("window", "document", "fetch", APP.slice(from, APP.indexOf("\n}\n", from) + 2) + "startHostMonitorStrip(null);")(
+      {
+        AccessDenied,
+        HostMonitor: {
+          createChipLinks: () => ({}),
+          createHostMonitorStrip: (options) =>
+            (poll = createSummaryPoll({ ...options, setTimer() {}, clearTimer() {}, onEnd: (answer) => ended.push(answer) })),
+        },
+      },
+      { getElementById: (id) => (id === "host-gpu-stats" ? {} : null), addEventListener() {} },
+      async (url) => {
+        asked.push(url);
+        return jsonAnswer(200, { enabled: true });
+      },
+    );
+    await Bun.sleep(1);
+    expect([asked, ended]).toEqual([["/api/host/summary"], []]);
+    AccessDenied.setCallerAccountOff(true);
+    poll.refresh();
+    await Bun.sleep(1);
+    expect([asked, ended]).toEqual([["/api/host/summary"], [null]]);
+  }));
+
+test("the browser tab's title counts nobody who waits while the account is turned off", () =>
+  withFreshFlag(async () => {
+    const { page, title } = accountPage({ terminals: [terminalStandIn()], answers: [personStatus()] });
+    page.instanceName = "dev";
+    page.syncPageTitle(2);
+    expect(title()).toBe("(2) dev · DeckTerm");
+    await page.noteAccountRefused();
+    expect(title()).toBe("dev · DeckTerm");
+    // The lists that stay on screen are drawn again with their old count.
+    page.syncPageTitle(2);
+    expect(title()).toBe("dev · DeckTerm");
   }));
 
 test("the page start reads no refused session list and opens no terminal for a turned-off account", () =>
@@ -743,8 +790,11 @@ test("nothing the person presses sends a request while the account is turned off
     let explained = 0;
     const SessionActions = require("./session-actions.js");
     const AgentOverview = require("./agent-overview.js");
+    const git = { show: async () => void asked.push("GET /api/git/status"), hide() {} };
     const page = buildMethods(
       [
+        "scheduleTerminalClose",
+        "openGitPanel",
         "createLinkedView",
         "openOperatorView",
         "handleSessionRowActivate",
@@ -756,11 +806,11 @@ test("nothing the person presses sends a request while the account is turned off
         "openFileExplorer",
       ],
       {
-        window: { AccessDenied, SessionActions, AgentOverview },
+        window: { AccessDenied, SessionActions, AgentOverview, gitManager: git },
         document: { activeElement: null, getElementById: () => null },
         HTMLElement: class {},
         requestAnimationFrame() {},
-        console: { error() {} },
+        console: { error() {}, warn() {} },
         fetch: async (url, options = {}) => {
           asked.push(`${options.method || "GET"} ${url}`);
           return jsonAnswer(200, url === "/api/terminals" ? page._sessionCatalog : { id: "new-1", cwd: "/x" });
@@ -768,6 +818,8 @@ test("nothing the person presses sends a request while the account is turned off
       },
     );
     for (const name of [
+      "showSessionCloseToast",
+      "syncWorkspaceLauncher",
       "closeToolsSheet",
       "closeSessionsPanel",
       "updateSessionsAvailableBadge",
@@ -815,6 +867,8 @@ test("nothing the person presses sends a request while the account is turned off
       },
       Settings: () => page.openSettings(),
       Files: () => page.openFileExplorer(),
+      Git: () => page.openGitPanel(),
+      "the close of a tab": () => page.scheduleTerminalClose("t1", { label: "proj", canUndo: true }),
     };
     for (const [name, press] of Object.entries(presses)) {
       for (const isOff of [false, true]) {
@@ -832,6 +886,99 @@ test("nothing the person presses sends a request while the account is turned off
     explained = 0;
     await page.openFileExplorer();
     expect(explained).toBe(1);
+  }));
+
+test("a press in an open Git panel sends nothing while the account is turned off, and the panel's own reads show the sentence", () =>
+  withFreshFlag(async () => {
+    const GitScm = require("./git-scm.js");
+    const { formatGitError } = require("./git-error.js");
+    const { GitStatusStore } = require("./git-status-store.js");
+    const asked = [];
+    let explained = 0;
+    const answer = async (url) => {
+      asked.push(url);
+      return jsonAnswer(200, { branches: [], commits: [], stashes: [], files: [], content: "", diff: "" });
+    };
+    const element = { innerHTML: "", classList: { add() {}, remove() {}, toggle() {}, contains: () => false } };
+    const gitClass = APP.indexOf("\nclass GitManager {");
+    const presses = {
+      loadBranches: [],
+      switchBranch: ["next"],
+      syncAction: ["pull"],
+      stashPush: [],
+      stashAction: ["pop", 0],
+      stagePaths: [["a.txt"], false],
+      discardFile: [{ path: "a.txt" }],
+      resolveConflict: ["a.txt", "ours"],
+      showDiff: ["a.txt"],
+      showTimeline: ["a.txt"],
+      showTimelineDiff: [0],
+      toggleStage: ["a.txt", false],
+      commitWith: [{ message: "one" }],
+    };
+    const git = buildMethods(
+      [...Object.keys(presses), "refresh", "showPatchDiff", "fetchDiffSource", "fetchRevisionContent", "statusAbsPath", "renderStatusFailure"],
+      {
+        ...GitScm,
+        formatGitError,
+        fetch: answer,
+        console: { error() {}, warn() {} },
+        window: {
+          AccessDenied,
+          GitTimeline: require("./git-timeline.js"),
+          prompt: () => "",
+          confirm: () => true,
+          terminalManager: {
+            gitStatusStore: new GitStatusStore({ fetchImpl: answer }),
+            explainAccountOff: () => void explained++,
+          },
+        },
+      },
+      gitClass,
+    );
+    for (const name of [
+      "renderBranches",
+      "showCommitStatus",
+      "renderMergeDiff",
+      "showDiffContent",
+      "renderTimeline",
+      "renderSyncState",
+      "renderStashes",
+      "renderHistory",
+      "closeOverflowMenu",
+    ]) {
+      git[name] = () => {};
+    }
+    git.escapeHtml = (text) => String(text);
+    git.getAllFiles = () => [{ path: "a.txt" }];
+    git.panel = { ...element, querySelector: () => element };
+    const reads = git.refresh;
+    git.refresh = async () => {};
+    for (const [name, args] of Object.entries(presses)) {
+      for (const isOff of [false, true]) {
+        AccessDenied.setCallerAccountOff(isOff);
+        git.state = {
+          cwd: "/x",
+          root: "/x",
+          historyCwd: "/x",
+          branches: {},
+          selectedPath: "a.txt",
+          timelineEntries: [{ hash: "abc", shortHash: "abc", isRoot: true }],
+        };
+        git._timelineRequest = 0;
+        asked.length = 0;
+        explained = 0;
+        const result = await git[name](...args);
+        expect([name, isOff, asked.length > 0, explained]).toEqual([name, isOff, !isOff, isOff ? 1 : 0]);
+        if (isOff && ["commitWith", "resolveConflict"].includes(name)) {
+          expect(result).toEqual({ ok: false, error: OFF_SENTENCE });
+        }
+      }
+    }
+    git._refreshGeneration = 0;
+    await reads.call(git);
+    expect(asked).toEqual([]);
+    expect(git.state.error).toBe(OFF_SENTENCE);
   }));
 
 test("a press while the account is turned off gives the card's button the focus, and adds no second notice", () =>

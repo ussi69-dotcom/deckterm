@@ -3341,9 +3341,12 @@ function startHostMonitorStrip(manager) {
     },
     onVolumes: (given) => diskLink.setLinked(given),
     // Given up before the next poll is due, so a request that hangs counts
-    // as missed instead of holding up the ones after it.
-    fetchSummary: () =>
-      fetch("/api/host/summary", { signal: AbortSignal.timeout?.(9000) }),
+    // as missed instead of holding up the ones after it. For a turned-off
+    // account it is the refusal the server would give, unasked.
+    fetchSummary: async () =>
+      window.AccessDenied?.callerAccountOff?.()
+        ? { ok: false, status: 403 }
+        : fetch("/api/host/summary", { signal: AbortSignal.timeout?.(9000) }),
     isHidden: () => document.hidden,
     onChange: () => manager?.scheduleDesktopToolbarDensitySync?.(),
   });
@@ -4497,7 +4500,12 @@ class GitManager {
     }
   }
 
+  // A press in the panel while the person's account is turned off sends
+  // nothing, here and in the methods below: the page's one card or notice says
+  // why. The panel's own reads (refresh) get the refusal from the status store.
   async loadBranches() {
+    if (window.AccessDenied?.callerAccountOff?.())
+      return window.terminalManager?.explainAccountOff?.();
     try {
       const cwd = this.state.cwd || this.currentCwd;
       const res = await fetch(
@@ -4546,6 +4554,8 @@ class GitManager {
 
   async switchBranch(branch) {
     if (branch === this.state.branches.current) return;
+    if (window.AccessDenied?.callerAccountOff?.())
+      return window.terminalManager?.explainAccountOff?.();
 
     let status = 0;
     try {
@@ -5205,6 +5215,8 @@ class GitManager {
   async syncAction(op) {
     const btn = this.panel.querySelector(`#git-${op}-btn`);
     if (btn?.disabled) return;
+    if (window.AccessDenied?.callerAccountOff?.())
+      return window.terminalManager?.explainAccountOff?.();
     if (op !== "stash") {
       const unavailable =
         window.AccessDenied?.describeUnavailableSurface?.("git")?.text;
@@ -5255,6 +5267,8 @@ class GitManager {
   }
 
   async stashPush() {
+    if (window.AccessDenied?.callerAccountOff?.())
+      return window.terminalManager?.explainAccountOff?.();
     const message = window.prompt("Stash message (optional):");
     if (message === null) return; // cancelled
     const cwd = this.state.cwd || this.currentCwd;
@@ -5281,6 +5295,8 @@ class GitManager {
   }
 
   async stashAction(action, index) {
+    if (window.AccessDenied?.callerAccountOff?.())
+      return window.terminalManager?.explainAccountOff?.();
     if (
       action === "drop" &&
       window.terminalManager?.confirmDestructive !== false &&
@@ -5345,6 +5361,8 @@ class GitManager {
     // The top folder of the status this path was listed by, read here before
     // any wait: a status that arrives meanwhile must not change it (gitTopBody).
     const seenTop = this.state.root;
+    if (window.AccessDenied?.callerAccountOff?.())
+      return window.terminalManager?.explainAccountOff?.();
     try {
       const cwd = this.state.cwd || this.currentCwd;
       const res = await fetch(unstage ? "/api/git/unstage" : "/api/git/stage", {
@@ -5372,6 +5390,8 @@ class GitManager {
     // The top folder of the status this path was listed by, read here before
     // any wait: a status that arrives meanwhile must not change it (gitTopBody).
     const seenTop = this.state.root;
+    if (window.AccessDenied?.callerAccountOff?.())
+      return window.terminalManager?.explainAccountOff?.();
     const untracked = statusLetter(file) === "U";
     const question = untracked
       ? `Delete untracked file ${file.path}?`
@@ -5424,6 +5444,10 @@ class GitManager {
     // The top folder of the status this path was listed by, read here before
     // any wait: a status that arrives meanwhile must not change it (gitTopBody).
     const seenTop = this.state.root;
+    if (window.AccessDenied?.callerAccountOff?.()) {
+      window.terminalManager?.explainAccountOff?.();
+      return { ok: false, error: window.AccessDenied.accountOffNotice().body };
+    }
     const cwd = this.state.cwd || this.currentCwd;
     const abs = this.statusAbsPath(path);
     if (!abs) {
@@ -5597,6 +5621,8 @@ class GitManager {
   }
 
   async showDiff(path) {
+    if (window.AccessDenied?.callerAccountOff?.())
+      return window.terminalManager?.explainAccountOff?.();
     const mode = this.state.diffMode || "working";
     this.state.selectedPath = path || this.state.selectedPath;
     const resolvedPath = path || this.state.selectedPath;
@@ -5815,6 +5841,8 @@ class GitManager {
     // The top folder of the status this path was listed by, read here before
     // any wait: a status that arrives meanwhile must not change it (gitTopBody).
     const seenTop = this.state.root;
+    if (window.AccessDenied?.callerAccountOff?.())
+      return window.terminalManager?.explainAccountOff?.();
     const container = this.panel.querySelector("#git-timeline");
     if (!container) return;
     const resolvedPath = path || this.state.selectedPath;
@@ -5900,6 +5928,8 @@ class GitManager {
   }
 
   async showTimelineDiff(index) {
+    if (window.AccessDenied?.callerAccountOff?.())
+      return window.terminalManager?.explainAccountOff?.();
     const entries = this.state.timelineEntries || [];
     const entry = entries[index];
     const path = this.state.timelinePath || this.state.selectedPath;
@@ -5965,6 +5995,8 @@ class GitManager {
     // The top folder of the status this path was listed by, read here before
     // any wait: a status that arrives meanwhile must not change it (gitTopBody).
     const seenTop = this.state.root;
+    if (window.AccessDenied?.callerAccountOff?.())
+      return window.terminalManager?.explainAccountOff?.();
     try {
       const cwd = this.state.cwd || this.currentCwd;
       const endpoint = isCurrentlyStaged
@@ -6026,6 +6058,10 @@ class GitManager {
   // { ok: true } | { ok: false, error } so any caller (legacy panel OR the IDE
   // SCM view) can reflect the outcome in its own UI without reading DOM nodes.
   async commitWith({ message, amend } = {}) {
+    if (window.AccessDenied?.callerAccountOff?.()) {
+      window.terminalManager?.explainAccountOff?.();
+      return { ok: false, error: window.AccessDenied.accountOffNotice().body };
+    }
     const trimmed = (message || "").trim();
     if (!trimmed) {
       this.showCommitStatus("Commit message required", "error");
@@ -7948,12 +7984,13 @@ class TerminalManager {
 
   // The browser tab title: "(2) dev · DeckTerm". `waiting` is the needs-you
   // count renderAgentsOverview reads for the Agents chip and panel (one
-  // source, no poll of its own); a call without it keeps the last count.
+  // source, no poll of its own); a call without it keeps the last count. While
+  // the person's account is turned off nobody can refresh it: no count.
   syncPageTitle(waiting = this.pageTitleWaiting) {
     this.pageTitleWaiting = waiting;
     const title = window.PageTitle?.pageTitle?.({
       instanceName: this.instanceName,
-      waiting,
+      waiting: window.AccessDenied?.callerAccountOff?.() ? 0 : waiting,
     });
     if (title && document.title !== title) document.title = title;
   }
@@ -8081,6 +8118,7 @@ class TerminalManager {
     this.syncNewTerminalButtons();
     // What nobody can refresh any more is hidden or greyed (styles.css).
     document.body.dataset.accountOff = "true";
+    this.syncPageTitle();
     this.closeOpenSettings();
     if (this.bootstrapPending) return null;
     // The refusal that led here may have put up a toast with the same words.
@@ -18057,6 +18095,9 @@ class TerminalManager {
     // then has nothing to do.
     const restore = (this.editorTabsRestore = {});
     if (!this.editorTabs || !this.isIdeModeActive()) return;
+    // The person's account is turned off: no file can be read, and Settings,
+    // which the page closed then (closeOpenSettings), must not come back.
+    if (window.AccessDenied?.callerAccountOff?.()) return;
     const raw = this.settingsStore?.get(
       window.EditorTabs.EDITOR_TABS_KEY,
       null,
@@ -18069,6 +18110,7 @@ class TerminalManager {
     );
     // A later restore has begun meanwhile: its settings count.
     if (this.editorTabsRestore !== restore) return;
+    if (window.AccessDenied?.callerAccountOff?.()) return; // since then
     // A tab opened while the server was asked stays, after the restored ones.
     const { tabKey } = window.EditorTabs;
     const keys = new Set(survived.tabs.map(tabKey));
@@ -18553,6 +18595,7 @@ class TerminalManager {
   }
 
   async openGitPanel() {
+    if (window.AccessDenied?.callerAccountOff?.()) return this.explainAccountOff();
     const { cwd } = this.getActiveWorkspaceContext();
     if (!cwd) return null;
 
@@ -22131,6 +22174,7 @@ class TerminalManager {
   // Asks the server to end a closed terminal's session later, and says what
   // came of it (session-actions.js: closeRequestOutcome, planCloseNotice).
   async scheduleTerminalClose(id, { label, canUndo }) {
+    if (window.AccessDenied?.callerAccountOff?.()) return this.explainAccountOff();
     let status = 0;
     let result = null;
     try {
