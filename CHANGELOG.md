@@ -7,6 +7,8 @@ release candidate.
 
 ## [Unreleased]
 
+## [1.0.0-rc.22] - 2026-12-27
+
 ### Fixed
 
 - Terminals: where the tmux server runs in a unit of its own (`TMUX_REQUIRE_EXTERNAL_SERVER=1`) and that unit is not running, opening a new terminal now says so and that an administrator has to start the unit. Before, the page said only "Internal server error". Starting a task's worker or judge says the same; it showed the server's raw error text. For API users the answer is 503 with the reason `tmux_server_not_running`.
