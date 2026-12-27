@@ -533,6 +533,11 @@ export type HostServiceAct = {
 A list older than three of its intervals counts as not known, by the rule of the other readers (`STALE_INTERVALS`).
 After a failed request the last list stays until then, with its time.
 
+Two questions can be under way side by side, and the later one may be answered first. Of two such answers the one that
+the helper gave later holds, by its own time. When both have the same time, the one that tells more of the operations
+holds: the end of one that goes on in the other, or a newer one that the other does not have yet. Else the answer to the
+later question holds.
+
 ### The routes
 
 They stand in a file of their own, `host-services-routes.ts`, which the server registers as it does the sign-in routes
@@ -661,7 +666,8 @@ Beside that an action needs an id that only an answer to this person had. The tw
    stop.
 2. With every sample `status` of that service is asked, but not while the host pauses.
 3. **An operation with this preview's id is there**: it began. From then on its state is told, and its end written down.
-   What a list told of it while the answer was still awaited counts too.
+   What a list told of it while the answer was still awaited counts too, and an end that was told stays the end when an
+   older answer comes after it.
 4. **There is none, `deciding` is false, and 70 seconds have passed since the request was sent**: it did not begin and
    cannot any more (promises 5 and 6). This holds for a helper that was started anew too: it knows the operations on
    record and no preview from before. `change_failed`, "not begun".
@@ -677,8 +683,9 @@ DeckTerm never sends the action a second time, although it could without harm: a
 The operation goes on: the helper has it. DeckTerm has forgotten its previews, so an old page's confirmation is refused
 with `preview_unknown` and the person looks again. Whatever has a row `change` of the last 24 hours without a second row
 is taken up as "outcome open" with the first list, and points 3 to 6 apply; the 70 seconds then count from the row's
-time or from the start, whichever is later. A stop of the service waits for requests in flight as today, 5 seconds; an
-answer that comes later is found by the same way.
+time or from the start, whichever is later. What was sent since the start is not taken up, also while its second row
+still waits to be written. A stop of the service waits for requests in flight as today, 5 seconds; an answer that comes
+later is found by the same way.
 
 ### What needs a look
 

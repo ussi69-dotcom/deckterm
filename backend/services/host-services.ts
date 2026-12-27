@@ -533,6 +533,8 @@ export function createHostServices({
   /** By the id of their preview, the oldest first. */
   const outcomes = new Map<string, Outcome>();
   let hasTakenUp = false;
+  /** The previews that were sent before that: they are open or have ended here, and are not taken up. */
+  const sentBefore = new Set<string>();
   /** Second rows that could not be written: tried again with every sample. */
   let unwritten: HostServiceAuditRow[] = [];
   /** The rows of a service, as they were read last. Forgotten with every row of this part that is written. */
@@ -618,13 +620,32 @@ export function createHostServices({
   });
 
   /**
-   * Is what is known newer than this answer? Two questions can be under way side by side, and the
-   * later one may be answered first. Then the helper's own time decides, else the order of the
-   * questions, so that a clock that is set back holds nothing up.
+   * Does the first tell less of the operations than the second? It has one as going on that ended
+   * there, or it does not have the newest one yet.
    */
-  function isNewer(known: KnownService, asked: Asked, atMs: number): boolean {
+  function tellsLess({ operations }: HelperService, { operations: others }: HelperService): boolean {
+    const [newest] = others;
+    if (newest === undefined) return false;
+    const isEndMissing = operations.some(
+      (operation) => isGoing(operation) && others.some((other) => other.id === operation.id && !isGoing(other)),
+    );
+    const isNewestMissing =
+      !operations.some(({ id }) => id === newest.id) &&
+      operations.every(({ beganAtMs }) => beganAtMs <= newest.beganAtMs);
+    return isEndMissing || isNewestMissing;
+  }
+
+  /**
+   * Is what is known newer than this answer? Two questions can be under way side by side, and the
+   * later one may be answered first. Then the helper's own time decides; at the same time, what
+   * tells more of the operations; else the order of the questions. So a clock that is set back
+   * holds nothing up.
+   */
+  function isNewer(known: KnownService, asked: Asked, atMs: number, service: HelperService): boolean {
     if (asked.turn > known.cameInTurn) return false;
-    return known.atMs === atMs ? known.turn > asked.turn : known.atMs > atMs;
+    if (known.atMs !== atMs) return known.atMs > atMs;
+    const isLess = tellsLess(service, known.service);
+    return isLess === tellsLess(known.service, service) ? known.turn > asked.turn : isLess;
   }
 
   /**
@@ -637,7 +658,7 @@ export function createHostServices({
     const known = told.services.get(service.name);
     if (known === undefined) return;
     const isBefore = begun !== null && !known.service.operations.some(({ id }) => id === begun);
-    if (isNewer(known, asked, atMs) && !isBefore) return;
+    if (isNewer(known, asked, atMs, service) && !isBefore) return;
     told.services.set(service.name, knownBy(service, asked, atMs));
   }
 
@@ -698,7 +719,7 @@ export function createHostServices({
       const services = new Map<string, KnownService>();
       for (const service of answer.services) {
         const known = told?.services.get(service.name);
-        const isKept = known !== undefined && isNewer(known, asked, answer.atMs);
+        const isKept = known !== undefined && isNewer(known, asked, answer.atMs, service);
         services.set(service.name, isKept ? known : knownBy(service, asked, answer.atMs));
       }
       told = { cameAtMs: now(), toldAtMs: answer.atMs, services };
@@ -837,8 +858,9 @@ export function createHostServices({
       if (outcome.name !== name) continue;
       const operation = operations.find(({ id, verb }) => id === outcome.preview && verb === outcome.verb);
       if (outcome.phase === "sent") {
-        // Its answer can still come and is waited for. What was seen meanwhile may not be told again.
-        if (operation !== undefined) outcome.seen = operation;
+        // Its answer can still come and is waited for. What was seen meanwhile may not be told
+        // again, and one that ended goes on no more, whatever an older answer says.
+        if (operation !== undefined && (outcome.seen === null || isGoing(outcome.seen))) outcome.seen = operation;
         continue;
       }
       if (operation !== undefined) {
@@ -884,7 +906,8 @@ export function createHostServices({
         const verb = verbOf(row.action);
         const preview = previewOfChange(row);
         if (name === null || verb === null || preview === null || outcomes.has(preview)) continue;
-        if (seconds.has(preview)) continue;
+        // Of what was sent since the start the second row may still wait to be written.
+        if (seconds.has(preview) || sentBefore.has(preview)) continue;
         outcomes.set(preview, {
           name,
           verb,
@@ -898,6 +921,7 @@ export function createHostServices({
         });
       }
       hasTakenUp = true;
+      sentBefore.clear();
     } catch {
       logFailure("the actions that a restart left open could not be read");
     }
@@ -1239,9 +1263,9 @@ export function createHostServices({
       whyNoService(name, atMs) ??
       whyNotOn() ??
       (look === null ? previewUnknown() : null) ??
-      whyNotTakenUp(verb) ??
       whyUnderWay(name, verb, preview) ??
-      pausedBy(pauseCause());
+      pausedBy(pauseCause()) ??
+      whyNotTakenUp(verb);
     if (refused !== null || look === null) {
       const reply = refused ?? previewUnknown();
       recordRefusal(HOST_SERVICE_ACTIONS[verb], name, person.auditActorId, reply.body.reason, { verb });
@@ -1278,6 +1302,7 @@ export function createHostServices({
     }
     look.usedFor = verb;
     outcomes.set(preview, outcome);
+    if (!hasTakenUp) sentBefore.add(preview);
     const asked = askedNow(atMs);
     return put("service-actions", { v: HELPER_VERSION, verb, name, preview }, HELPER_ACTION_LIMIT_MS, (exchange) =>
       takeResult(exchange, outcome, earlier, asked),
