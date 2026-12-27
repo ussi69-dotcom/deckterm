@@ -37,9 +37,11 @@ any git write):
   after a clean that worked, the answer is a failure that says so and names the removed paths in `discarded`.
 - A file with a merge conflict together with an untracked path is refused: git restores nothing then, and the untracked
   files would be gone already.
+- A file added with `git add -N` is refused: the index holds its name and no text, and `git restore` would write that
+  empty text over the only copy. Git shows such a file as added, renamed or copied on the side of the work tree.
 - Each of these cases refuses the **whole** request with 409, a reason (`path_in_the_way`, `nested_repository`,
-  `staged_deletion`, `unresolved_conflict`), the paths and one sentence for the person. Nothing is restored and nothing
-  is removed, also not the other paths of the same request. A look that fails refuses too.
+  `staged_deletion`, `unresolved_conflict`, `intent_to_add`), the paths and one sentence for the person. Nothing is
+  restored and nothing is removed, also not the other paths of the same request. A look that fails refuses too.
 - A requested path that is exactly an untracked file or link means "remove this one". The tracked entries that
   status lists below that name (`docs/guide.md` for the file `docs`) are neither restored nor looked at, unless
   another requested path names them or a folder above them.

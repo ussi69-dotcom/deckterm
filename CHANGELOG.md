@@ -46,6 +46,7 @@ release candidate.
 - Search and replace: a file given as the folder to replace in is answered with "… is a file, not a folder", in the preview and in the replace itself, instead of a server error.
 - Git panel and IDE Source Control: Discard on a file whose deletion is staged brings the file back. Before, it failed with a message from Git. When the file is still there, or something else is staged in its place, Discard is refused and says what to do.
 - Git panel: when the deletion of a file is staged and a new file is at the same path, the Space key and the diff act on the row that is selected. Before, they always took the staged one. A click on a row also shows the side that has its changes, staged or working tree.
+- Discard of a file that was added with `git add -N` is refused, and the message says what to do instead. Before, it emptied the file.
 
 ## [1.0.0-rc.22] - 2026-12-27
 

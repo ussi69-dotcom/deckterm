@@ -1437,6 +1437,57 @@ test("discard of an unmerged file together with an untracked one is refused befo
   expect(await readFile(join(top, "fresh.txt"), "utf8")).toBe("fresh\n");
 });
 
+// Of a file added with "git add -N" git knows the name only, and git restore
+// writes that back: an empty file.
+test("discard of a file added with git add -N is refused as a whole, so its text stays", async () => {
+  const { rename } = await import("node:fs/promises");
+  const top = await patternRepo("intent-to-add", ["a.txt", "old.txt", "again.txt"]);
+  await writeFile(join(top, "a.txt"), "changed\n");
+  await writeFile(join(top, "fresh.txt"), "fresh\n");
+  await writeFile(join(top, "new.txt"), "only copy\n");
+  await rename(join(top, "old.txt"), join(top, "moved.txt"));
+  await git(top, "rm", "-q", "--cached", "again.txt");
+  await writeFile(join(top, "again.txt"), "something else entirely\n");
+  await git(top, "add", "-N", "new.txt", "moved.txt", "again.txt");
+  const before = await git(top, "status", "--porcelain");
+  // Git shows such a file as added, as the new name of a moved one, or as
+  // added again beside its staged deletion.
+  expect(before).toContain(" A new.txt\n");
+  expect(before).toContain(" R old.txt -> moved.txt\n");
+  expect(before).toContain("DA again.txt\n");
+  for (const [paths, named] of [
+    [["new.txt"], ["new.txt"]],
+    [["a.txt", "fresh.txt", "new.txt"], ["new.txt"]],
+    [["moved.txt", "fresh.txt"], ["moved.txt"]],
+    [["again.txt"], ["again.txt"]],
+    [["."], ["again.txt", "moved.txt", "new.txt"]],
+  ]) {
+    const data = await refusedDiscard(top, paths);
+    expect({ paths, reason: data.reason, named: data.paths.sort() }).toEqual({
+      paths,
+      reason: "intent_to_add",
+      named,
+    });
+  }
+  const { message } = await refusedDiscard(top, ["new.txt"]);
+  expect(message).toBe(
+    'Git knows only the name of "new.txt" and not its text (it was added with "git add -N"), so nothing was discarded: delete the file yourself, or stage and unstage it and then discard again.',
+  );
+  expect(await readFile(join(top, "new.txt"), "utf8")).toBe("only copy\n");
+  expect(await readFile(join(top, "moved.txt"), "utf8")).toBe("committed\n");
+  expect(await readFile(join(top, "again.txt"), "utf8")).toBe("something else entirely\n");
+  expect(await readFile(join(top, "fresh.txt"), "utf8")).toBe("fresh\n");
+  expect(await readFile(join(top, "a.txt"), "utf8")).toBe("changed\n");
+  expect(await git(top, "status", "--porcelain")).toBe(before);
+
+  // What the sentence says works.
+  for (const action of ["stage", "unstage"]) {
+    expect((await post(`/api/git/${action}`, { cwd: top, paths: ["new.txt"] })).status).toBe(200);
+  }
+  expect((await post("/api/git/discard", { cwd: top, paths: ["new.txt"], confirm: true })).status).toBe(200);
+  expect(await kindAt(join(top, "new.txt"))).toBe("nothing");
+});
+
 test("foldersLeft names the folders that are still there, the same with and without per-user isolation, and lists a folder once", async () => {
   const { mkdir } = await import("node:fs/promises");
   const { foldersLeft } = await import("./git-discard-check");

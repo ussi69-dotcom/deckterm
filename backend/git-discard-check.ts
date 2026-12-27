@@ -19,7 +19,8 @@ export type DiscardRefusal = {
     | "path_in_the_way"
     | "nested_repository"
     | "staged_deletion"
-    | "unresolved_conflict";
+    | "unresolved_conflict"
+    | "intent_to_add";
   /** What the refusal is about, as git status writes it: a folder ends with a slash. */
   paths: string[];
   /** One sentence for the person; it names the first of the paths. */
@@ -31,6 +32,14 @@ type Kind = DirEntry["kind"];
 /** Git's status codes of a path with a merge conflict. */
 function isUnmerged(rawStatus: string): boolean {
   return rawStatus === "AA" || rawStatus === "DD" || rawStatus.includes("U");
+}
+
+/**
+ * A file added with `git add -N`: the index holds its name and no text. Only
+ * such a file is added, renamed or copied on the work tree's side of a status.
+ */
+function isIntentToAdd(rawStatus: string): boolean {
+  return /[ARC]/.test(rawStatus[1] ?? "") && !isUnmerged(rawStatus);
 }
 
 /**
@@ -120,6 +129,16 @@ export async function checkDiscard(
       reason: "staged_deletion",
       paths: replaced,
       message: `The deletion of "${replaced[0].replace(/\/$/, "")}" is staged, and something new is at the same path. Nothing was discarded. To delete the new one, use Discard in its row under Untracked. To get the old file back, unstage its deletion first.`,
+    };
+  }
+
+  // git restore would write the empty text of the index over the only copy.
+  const nameOnly = asked.tracked.filter(({ rawStatus }) => isIntentToAdd(rawStatus));
+  if (nameOnly.length > 0) {
+    return {
+      reason: "intent_to_add",
+      paths: nameOnly.map(({ path }) => path),
+      message: `Git knows only the name of "${nameOnly[0].path}" and not its text (it was added with "git add -N"), so nothing was discarded: delete the file yourself, or stage and unstage it and then discard again.`,
     };
   }
 
