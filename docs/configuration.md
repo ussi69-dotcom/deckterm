@@ -207,6 +207,12 @@ so once, without the path. The account the server runs as must be able to read t
 may read the Monitor. The pause of the card reader does not touch it; the host's pause stops this too. A reservation is only
 shown: it stops nobody, and it is no part of the runs or the history.
 
+The cards are read by one `nvidia-smi` that runs for as long as the monitor reads them. A stop or restart of DeckTerm ends
+it. So that it does not stay behind when DeckTerm is ended without a stop (killed, out of memory) under a service manager that
+ends only the main process, it is started through `setpriv` (util-linux) where the server has it: the kernel then ends it with
+DeckTerm. Without `setpriv`, or where it refuses, the reader is started directly, and one that was left behind has to be ended
+by hand; a refusal is said in the log once.
+
 The summary also says **who holds the cards**: each container or single process that holds memory on a card, with its
 account, age and program and, for a known inference engine, the model and a fixed list of start settings
 (`docs/plans/2026-12-22-host-monitor-holders-design.md`). No other argument of a command line is shown. The list is a

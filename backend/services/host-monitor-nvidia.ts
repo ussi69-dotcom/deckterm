@@ -14,6 +14,11 @@
 // stop() is a promise to the quiet switch: when it resolves, every child is
 // gone and nothing starts one again.
 //
+// Where DeckTerm itself is ended without a stop (killed, out of memory), nobody would end
+// the repeating child, and a service manager that ends only the main process leaves it
+// too. So it is started through setpriv where there is one: the kernel then ends it with
+// the process that started it.
+//
 // With a ledger (host-monitor-reads.ts) the samples, the short runs and the reads of the
 // processes are counted here. Of the repeating child only its samples are seen.
 
@@ -148,11 +153,21 @@ export function findNvidiaSmi(
   return ["/usr/bin/nvidia-smi", "/usr/local/bin/nvidia-smi"].find((path) => exists(path)) ?? null;
 }
 
+/** The program that ties a child's life to its parent's; Linux has it with util-linux. */
+export function findSetpriv(exists: (path: string) => boolean = existsSync): string | null {
+  return ["/usr/bin/setpriv", "/bin/setpriv"].find((path) => exists(path)) ?? null;
+}
+
+/** It becomes the program that follows, under the same process number. */
+const TIED_TO_PARENT: readonly string[] = ["--pdeathsig", "TERM", "--"];
+/** How setpriv ends when it cannot do it: an option it does not know, no right to, no start. None of them is an exit of nvidia-smi. */
+const NOT_TIED: readonly unknown[] = [1, 126, 127];
+
 export type NvidiaSmiChild = {
   /** Its number, where that is known. */
   pid?: number;
   stdout: ReadableStream<Uint8Array>;
-  /** Settles when the process is gone. */
+  /** Settles when the process is gone, with its exit code where that is known. */
   exited: Promise<unknown>;
   kill: (signal: "SIGTERM" | "SIGKILL") => void;
 };
@@ -306,6 +321,7 @@ export type NvidiaSmiProvider = GpuProvider & {
 
 export function createNvidiaSmiProvider({
   binary = findNvidiaSmi() ?? "/usr/bin/nvidia-smi",
+  setpriv = null,
   spawn = spawnChild,
   setTimer = (fn, ms) => {
     const timer = setTimeout(fn, ms);
@@ -318,6 +334,8 @@ export function createNvidiaSmiProvider({
   ledger,
 }: {
   binary?: string;
+  /** The path of setpriv, through which the repeating child is started; null: it is started directly. */
+  setpriv?: string | null;
   spawn?: SpawnFn;
   /** Where the facts about a card's processes are read. */
   system?: HolderSystem;
@@ -336,6 +354,8 @@ export function createNvidiaSmiProvider({
   let fields = NVIDIA_QUERY_FIELDS;
   let fullQueryWorked = false;
   let saidWithoutMargin = false;
+  // Given up for good after one refusal: figures without the tie are better than none.
+  let tie = setpriv === null ? [] : [setpriv, ...TIED_TO_PARENT];
   let run: { stop: () => Promise<unknown> } | null = null;
   // Set while a stopped child is still going away: the next one waits for it.
   let stopping: Promise<void> | null = null;
@@ -354,6 +374,7 @@ export function createNvidiaSmiProvider({
     onError,
   }: Parameters<GpuProvider["start"]>[0]) {
     const argv = () => [
+      ...tie,
       binary,
       `--query-gpu=${fields.join(",")}`,
       "--format=csv,noheader,nounits",
@@ -448,7 +469,8 @@ export function createNvidiaSmiProvider({
       ).then(heed, () => {
         // A broken pipe: the exit below says what happened.
       });
-      const onExit = () => {
+      const isTied = tie.length > 0;
+      const onExit = (code: unknown) => {
         ended = true;
         child = null;
         // Perhaps only some of the cards: half a sample is not delivered.
@@ -459,12 +481,17 @@ export function createNvidiaSmiProvider({
           letGo();
           return;
         }
+        if (isTied && firstSampleAtMs === null && NOT_TIED.includes(code)) {
+          tie = [];
+          failed("cannot be tied to DeckTerm's process; it is started without that");
+          return;
+        }
         failed("exited");
       };
       gone = new Promise((resolve) => {
         started.exited.then(
-          () => {
-            onExit();
+          (code) => {
+            onExit(code);
             resolve();
           },
           () => {
