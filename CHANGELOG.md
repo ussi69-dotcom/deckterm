@@ -18,6 +18,8 @@ release candidate.
 - While an account is turned off, the plus on the New buttons is greyed as well.
 - Opening the page in a browser that has no copy of the settings no longer sends a write for a person whose account is turned off. It was refused and left a row in the audit trail each time. After a refused first read of the settings, the page now holds writes back until the server says whose settings they are.
 - Search: a file given as the folder to search in is now answered with "… is a file, not a folder" instead of a server error.
+- Git history: a merge commit lists the files it changed against its first parent. Before, it said "No files".
+- Git: when git cannot read a file at a commit, the answer gives git's own reason. Before, every failure was answered as "File not found at commit".
 
 ## [1.0.0-rc.22] - 2026-12-27
 

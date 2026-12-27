@@ -7341,6 +7341,53 @@ export function classifyGitStatusFailure(exitCode: number, stderr: string) {
   };
 }
 
+// git's error output from its first line that is not a warning or a hint (the
+// message itself can hold line breaks: a file name in it can).
+function gitFatalMessage(stderr: string): string {
+  return stderr.replace(/^(?:(?:warning: |hint: )[^\n]*\n|\r?\n)+/, "");
+}
+
+// Whether git says that what it was asked for is not there: a commit or, for
+// `git show <commit>:<path> --`, the commit or the file (the same words).
+function gitRevisionMissing(stderr: string): boolean {
+  return /^fatal: (?:invalid object name|bad revision|ambiguous argument) '/.test(
+    gitFatalMessage(stderr),
+  );
+}
+
+// The answer of GET /api/git/show when git failed for another reason than a
+// file that is not there. A commit or a repository that is not there is 404
+// as well: the page shows such a side of a diff as empty.
+export function classifyGitShowFailure(exitCode: number, stderr: string) {
+  if (gitRevisionMissing(stderr)) {
+    return { status: 404 as const, body: { error: "Commit not found" } };
+  }
+  if (gitNoWorkTreeMessage(stderr) === "not_a_repository") {
+    return { status: 404 as const, body: { error: "Not a git repository" } };
+  }
+  const message = stderr.trim() || "git show failed";
+  if (message.startsWith(`${BROKER_LINK_UNTRUSTED_REASON}:`)) {
+    return {
+      status: 403 as const,
+      body: {
+        error: "Git show failed",
+        reason: BROKER_LINK_UNTRUSTED_REASON,
+        message: BROKER_LINK_UNTRUSTED_MESSAGE,
+      },
+    };
+  }
+  if (exitCode === 429) {
+    return {
+      status: 429 as const,
+      body: { error: "isolation_busy", message },
+    };
+  }
+  return {
+    status: 502 as const,
+    body: { error: "Git show failed", message },
+  };
+}
+
 // Canonicalize + containment-verify a single replace candidate. Legacy: real
 // fs.realpath (the service account can read its own root — same trust model
 // as resolveAllowedPath). Brokered: LEXICAL canonicalization only, same
@@ -21306,6 +21353,17 @@ export function createWebApp(
     return status.ok && status.output.startsWith("## No commits yet on ");
   }
 
+  // The files a commit changed, or a range of two commits, in the one form of
+  // diff-tree that the root helper allows. Fails when a commit is not there.
+  function gitChangedFiles(git: GitCwd, revision: string) {
+    return runGit(
+      git,
+      ["diff-tree", "--no-commit-id", "--name-status", "-r", "--root", revision],
+      undefined,
+      GIT_PROBE_ENV,
+    );
+  }
+
   // The optional top folder a path call names (`gitTop`, see gitCwdAtTop):
   // absent or null is "not given"; any other value but a string is refused.
   function readSeenGitTop(
@@ -22612,9 +22670,9 @@ export function createWebApp(
   });
 
   // GET /api/git/commit-files?cwd=...&commit=<sha> — the files changed in a
-  // single commit (vs its first parent; --root lets the initial commit list its
-  // files). Powers the SCM History repo-scope "expand a commit to its files"
-  // view, where each file opens a single-file commit diff. Returns
+  // single commit (vs its first parent, a merge too; --root lets the initial
+  // commit list its files). Powers the SCM History repo-scope "expand a commit
+  // to its files" view, where each file opens a single-file commit diff. Returns
   // { files: [{ status, path }], cwd, commit }.
   app.get("/api/git/commit-files", async (c) => {
     const cwd = c.req.query("cwd") || process.env.HOME;
@@ -22635,14 +22693,14 @@ export function createWebApp(
     // After the ref check, before the git call: it may outlast Bun's 10 s
     // idle rule (services/slow-answers.ts).
     allowSlowAnswer(c, "GET /api/git/commit-files");
-    const res = await runGit(g.git, [
-      "diff-tree",
-      "--no-commit-id",
-      "--name-status",
-      "-r",
-      "--root",
-      commit,
-    ]);
+    let res = await gitChangedFiles(g.git, commit);
+    if (res.ok && !res.output) {
+      // diff-tree prints nothing for a merge commit: ask for the difference
+      // to its first parent. A first commit without a file has no parent to
+      // name; its empty list stands.
+      const merged = await gitChangedFiles(g.git, `${commit}^1..${commit}`);
+      if (merged.ok || !gitRevisionMissing(merged.stderr)) res = merged;
+    }
     if (!res.ok) {
       return c.json(
         { error: "Git diff-tree failed", message: res.stderr.trim() },
@@ -23052,6 +23110,10 @@ export function createWebApp(
     if (!path) {
       return c.json({ error: "Path required" }, 400);
     }
+    // git gets the path as an argument, which cannot hold a NUL character.
+    if (path.includes("\0")) {
+      return c.json({ error: "Path holds a NUL character" }, 400);
+    }
     // After the input checks, before the git call: it may outlast Bun's 10 s
     // idle rule (services/slow-answers.ts).
     allowSlowAnswer(c, "GET /api/git/show");
@@ -23072,14 +23134,34 @@ export function createWebApp(
             : commit;
 
     try {
-      const { output: content, code: exitCode } = await runGit(g.git, [
-        "show",
-        `${ref}:${path}`,
-        "--",
-      ]);
+      const {
+        ok,
+        output: content,
+        stderr,
+        code: exitCode,
+      } = await runGit(
+        g.git,
+        ["show", `${ref}:${path}`, "--"],
+        undefined,
+        GIT_PROBE_ENV,
+      );
 
-      if (exitCode !== 0) {
-        return c.json({ error: "File not found at commit" }, 404);
+      if (!ok) {
+        let failed = { code: exitCode, stderr };
+        if (gitRevisionMissing(stderr)) {
+          // The file or the commit is not there. It is the file when the
+          // commit can be compared with itself; the index (":0") has no
+          // commit that could be missing.
+          const at = ref.startsWith(":")
+            ? null
+            : await gitChangedFiles(g.git, `${ref}..${ref}`);
+          if (!at || at.ok) {
+            return c.json({ error: "File not found at commit" }, 404);
+          }
+          failed = at;
+        }
+        const failure = classifyGitShowFailure(failed.code, failed.stderr);
+        return c.json(failure.body, failure.status);
       }
 
       return c.json({ content, commit, path });

@@ -24,6 +24,7 @@ let repo: string; // working repo inside allowedRoot
 let remote: string; // bare repo acting as origin (file:// remote, offline)
 let app: { fetch: (req: Request) => Response | Promise<Response> };
 let classifyGitStatusFailure: typeof import("./server").classifyGitStatusFailure;
+let classifyGitShowFailure: typeof import("./server").classifyGitShowFailure;
 let setGitCallSeamsForTests: typeof import("./server").setGitCallSeamsForTests;
 let readGitPrintedName: typeof import("./server").readGitPrintedName;
 let parseGitNameStatus: typeof import("./server").parseGitNameStatus;
@@ -100,6 +101,7 @@ beforeAll(async () => {
   const serverModule = await import("./server");
   const { createWebApp } = serverModule;
   classifyGitStatusFailure = serverModule.classifyGitStatusFailure;
+  classifyGitShowFailure = serverModule.classifyGitShowFailure;
   setGitCallSeamsForTests = serverModule.setGitCallSeamsForTests;
   readGitPrintedName = serverModule.readGitPrintedName;
   parseGitNameStatus = serverModule.parseGitNameStatus;
@@ -1346,6 +1348,47 @@ test("commit-files lists the files changed in a single commit", async () => {
   expect(entry.status).toBe("A");
 });
 
+test("commit-files lists what a merge commit changed against its first parent", async () => {
+  const top = join(allowedRoot, "merge-files");
+  await git(allowedRoot, "init", "-b", "main", "merge-files");
+  await git(top, "config", "user.email", "test@deckterm.local");
+  await git(top, "config", "user.name", "DeckTerm Test");
+  // A first commit without a file: nothing to list, and no parent to ask.
+  await git(top, "commit", "--allow-empty", "-m", "empty start");
+  await writeFile(join(top, "a.txt"), "one\n");
+  await git(top, "add", ".");
+  await git(top, "commit", "-m", "add a");
+  await git(top, "checkout", "-b", "side");
+  await writeFile(join(top, "a.txt"), "two\n");
+  await writeFile(join(top, "side.txt"), "side\n");
+  await git(top, "add", ".");
+  await git(top, "commit", "-m", "side work");
+  await git(top, "checkout", "main");
+  await writeFile(join(top, "main.txt"), "main\n");
+  await git(top, "add", ".");
+  await git(top, "commit", "-m", "main work");
+  await git(top, "merge", "--no-ff", "-m", "merge side", "side");
+  const merge = (await git(top, "rev-parse", "HEAD")).trim();
+  await git(top, "commit", "--allow-empty", "-m", "empty end");
+  const filesOf = async (commit: string) => {
+    const res = await app.fetch(
+      new Request(
+        `http://deckterm.test/api/git/commit-files?${new URLSearchParams({ cwd: top, commit })}`,
+      ),
+    );
+    expect(res.status).toBe(200);
+    return ((await res.json()) as any).files.map(
+      (f: any) => `${f.status} ${f.path}`,
+    );
+  };
+  // main.txt came from the first parent itself, so the merge did not change it.
+  expect(await filesOf(merge)).toEqual(["M a.txt", "A side.txt"]);
+  expect(await filesOf("HEAD~1")).toEqual(["M a.txt", "A side.txt"]);
+  // A commit that changed nothing still lists nothing.
+  expect(await filesOf("HEAD")).toEqual([]);
+  expect(await filesOf("HEAD~4")).toEqual([]);
+});
+
 test("commit-files returns the real names of files whose names git prints in quotes", async () => {
   const { writeFileSync } = await import("node:fs");
   const top = join(allowedRoot, "commit-names");
@@ -1647,6 +1690,77 @@ test("show resolves STAGE2 (ours) and STAGE3 (theirs) content for a conflicted p
     );
     await rm(join(repo, "stage-refs.txt"), { force: true });
   }
+});
+
+test("show says 'File not found at commit' only when git says so of the path", async () => {
+  const top = join(allowedRoot, "show-failures");
+  await git(allowedRoot, "init", "-b", "main", "show-failures");
+  await git(top, "config", "user.email", "test@deckterm.local");
+  await git(top, "config", "user.name", "DeckTerm Test");
+  await writeFile(join(top, "a.txt"), "one\n");
+  const show = async (commit: string, path: string, cwd = top) => {
+    const res = await app.fetch(
+      new Request(
+        `http://deckterm.test/api/git/show?${new URLSearchParams({ cwd, commit, path })}`,
+      ),
+    );
+    return [res.status, ((await res.json()) as any).error];
+  };
+  // No commit yet: the page shows the staged file against nothing (404).
+  expect(await show("HEAD", "a.txt")).toEqual([404, "Commit not found"]);
+  await git(top, "add", ".");
+  await git(top, "commit", "-m", "add a");
+  await writeFile(join(top, "untracked.txt"), "new\n");
+
+  const noFile = [404, "File not found at commit"];
+  expect(await show("HEAD", "gone.txt")).toEqual(noFile);
+  expect(await show("HEAD", "two\nlines.txt")).toEqual(noFile);
+  expect(await show("HEAD", "untracked.txt")).toEqual(noFile);
+  expect(await show("INDEX", "gone.txt")).toEqual(noFile);
+  expect(await show("INDEX", "untracked.txt")).toEqual(noFile);
+  expect(await show("STAGE2", "a.txt")).toEqual(noFile);
+
+  expect(await show("HEAD", "a\0.txt")).toEqual([400, "Path holds a NUL character"]);
+
+  // The side before the first commit, and a commit that is not there.
+  expect(await show("HEAD~1", "a.txt")).toEqual([404, "Commit not found"]);
+  expect(await show("no-such-branch", "a.txt")).toEqual([404, "Commit not found"]);
+
+  const { mkdir } = await import("node:fs/promises");
+  const plain = join(allowedRoot, "show-no-repository");
+  await mkdir(plain);
+  expect(await show("HEAD", "a.txt", plain)).toEqual([404, "Not a git repository"]);
+});
+
+test("a git show that failed for another reason is not answered as a missing file", () => {
+  const dubious = "fatal: detected dubious ownership in repository at '/x'";
+  expect(classifyGitShowFailure(128, `${dubious}\n`)).toEqual({
+    status: 502,
+    body: { error: "Git show failed", message: dubious },
+  });
+  expect(classifyGitShowFailure(143, "")).toEqual({
+    status: 502,
+    body: { error: "Git show failed", message: "git show failed" },
+  });
+  expect(
+    classifyGitShowFailure(429, "isolation_busy: too many concurrent isolated operations"),
+  ).toEqual({
+    status: 429,
+    body: {
+      error: "isolation_busy",
+      message: "isolation_busy: too many concurrent isolated operations",
+    },
+  });
+  // The words inside another message do not count; a warning before git's
+  // own line does not hide it.
+  const missing = "fatal: bad revision 'gone'";
+  expect(
+    classifyGitShowFailure(128, `fatal: cannot read '/x\n${missing}'\n`).status,
+  ).toBe(502);
+  expect(classifyGitShowFailure(128, `warning: odd\n${missing}\n`)).toEqual({
+    status: 404,
+    body: { error: "Commit not found" },
+  });
 });
 
 test("show still rejects a dash-led ref even though STAGE2/STAGE3 sentinels are now accepted", async () => {

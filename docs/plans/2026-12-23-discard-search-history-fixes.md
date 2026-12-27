@@ -73,6 +73,9 @@ quote, a backslash or a control character in quotes with escapes, and the page t
 name. The server now reads such a name back exactly (`readGitPrintedName()`); a name that cannot be read back
 (bytes that are not valid UTF-8) is left out rather than returned as a wrong path.
 
+That form prints nothing for a merge commit. The server then asks for the range from the commit's first parent to the
+commit, in the same form, so a merge lists what it changed against its first parent.
+
 ## 5. Git history: a failure is shown as a failure
 
 `GET /api/git/log` ignored git's failure and answered an empty list, which the page showed as "No commits". It now

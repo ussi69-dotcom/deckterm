@@ -89,6 +89,20 @@ const ACCEPT: Case[] = [
     "git",
     ["diff-tree", "--no-commit-id", "--name-status", "-r", "--root", "abc123"],
   ],
+  // The files of a merge commit: the same form, against its first parent
+  // (and a commit against itself, to tell whether it is there).
+  [
+    "diff_tree_first_parent",
+    "git",
+    [
+      "diff-tree",
+      "--no-commit-id",
+      "--name-status",
+      "-r",
+      "--root",
+      `${"a".repeat(40)}^1..${"a".repeat(40)}`,
+    ],
+  ],
   ["add", "git", ["add", "--", "a.txt", "b/c.ts"]],
   ["restore_staged", "git", ["restore", "--staged", "--", "a.txt"]],
   ["restore_worktree", "git", ["restore", "--worktree", "--", "a.txt"]],
