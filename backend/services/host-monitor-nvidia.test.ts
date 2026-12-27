@@ -126,8 +126,16 @@ function harness({
   ignoreTerm = false,
   failStarts = 0,
   setpriv,
+  tiedStartFails,
   ledger,
-}: { ignoreTerm?: boolean; failStarts?: number; setpriv?: string; ledger?: HostReadsLedger } = {}) {
+}: {
+  ignoreTerm?: boolean;
+  failStarts?: number;
+  setpriv?: string;
+  /** The code with which every start through setpriv throws. */
+  tiedStartFails?: string;
+  ledger?: HostReadsLedger;
+} = {}) {
   let now = 1_000_000;
   let nextId = 1;
   let startsToFail = failStarts;
@@ -146,6 +154,7 @@ function harness({
       startsToFail--;
       throw new Error("no such file");
     }
+    if (tiedStartFails && argv[0] === setpriv) throw Object.assign(new Error("not started"), { code: tiedStartFails });
     let controller!: ReadableStreamDefaultController<Uint8Array>;
     const stdout = new ReadableStream<Uint8Array>({
       start(c) {
@@ -260,6 +269,26 @@ describe("the card reader process", () => {
     await h.advance(2_000);
     expect(h.children[2]!.argv[0]).toBe("/opt/example/reader");
     expect(h.errors).toEqual(["cannot be tied to DeckTerm's process; it is started without that", "exited"]);
+  });
+
+  test.each(["EACCES", "ENOENT", "ENOEXEC", "EPERM", "ELOOP"])("a setpriv whose start throws %s is left out from then on, and is told once", async (code) => {
+    const h = harness({ setpriv: "/opt/example/setpriv", tiedStartFails: code });
+    h.start();
+    expect(h.children).toHaveLength(0);
+    await h.advance(1_000);
+    expect(h.children.map(({ argv }) => argv[0])).toEqual(["/opt/example/reader"]);
+    h.children[0]!.exit(9);
+    await h.advance(2_000);
+    expect(h.children[1]!.argv[0]).toBe("/opt/example/reader");
+    expect(h.errors).toEqual(["cannot be tied to DeckTerm's process; it is started without that", "exited"]);
+  });
+
+  test.each(["EAGAIN", "EMFILE", "ENFILE", "ENOMEM"])("a start that throws %s is tried again through setpriv", async (code) => {
+    const h = harness({ setpriv: "/opt/example/setpriv", tiedStartFails: code });
+    h.start();
+    await h.advance(1_000);
+    expect(h.children).toHaveLength(0);
+    expect(h.errors).toEqual(["cannot start", "cannot start"]);
   });
 
   test("a child that has delivered was tied, whatever it ends with", async () => {
@@ -1573,7 +1602,37 @@ esac
     expect(await holdersOnce({ enginePorts: true })).toMatchObject([{ engine: "vLLM", enginePort: 8000 }]);
   });
 
-  test.skipIf(findSetpriv() === null)("a real child ends with its parent, also when the parent is killed", async () => {
+  test("a real setpriv that may not be run does not keep the reader from starting", async () => {
+    const startedFile = join(folder, "started");
+    const script = join(folder, "reader");
+    writeFileSync(script, `#!/bin/sh\n: > "${startedFile}"\nexec sleep 60\n`);
+    chmodSync(script, 0o755);
+    const setpriv = join(folder, "setpriv");
+    writeFileSync(setpriv, "#!/bin/sh\n");
+    chmodSync(setpriv, 0o644);
+    const errors: string[] = [];
+    const provider = createNvidiaSmiProvider({ binary: script, setpriv });
+    try {
+      provider.start({ intervalMs: 5_000, onReading: () => {}, onError: (reason) => errors.push(reason) });
+      for (let i = 0; i < 100 && !existsSync(startedFile); i++) await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(existsSync(startedFile)).toBe(true);
+      expect(errors).toEqual(["cannot be tied to DeckTerm's process; it is started without that"]);
+    } finally {
+      await provider.stop();
+    }
+  }, 15_000);
+
+  /** Whether this machine's setpriv can do it: an old one does not know the option. */
+  const canTie = () => {
+    const setpriv = findSetpriv();
+    try {
+      return setpriv !== null && Bun.spawnSync([setpriv, "--pdeathsig", "TERM", "--", "/bin/true"]).exitCode === 0;
+    } catch {
+      return false;
+    }
+  };
+
+  test.skipIf(!canTie())("a real child ends with its parent, also when the parent is killed", async () => {
     const pidFile = join(folder, "reader.pid");
     const script = join(folder, "reader");
     writeFileSync(script, `#!/bin/sh\necho $$ > "${pidFile}.new" && mv "${pidFile}.new" "${pidFile}"\nexec sleep 60\n`);

@@ -210,7 +210,8 @@ shown: it stops nobody, and it is no part of the runs or the history.
 The cards are read by one `nvidia-smi` that runs for as long as the monitor reads them. A stop or restart of DeckTerm ends
 it. So that it does not stay behind when DeckTerm is ended without a stop (killed, out of memory) under a service manager that
 ends only the main process, it is started through `setpriv` (util-linux) where the server has it: the kernel then ends it with
-DeckTerm. Without `setpriv`, or where it refuses, the reader is started directly, and one that was left behind has to be ended
+DeckTerm. Only a kill within the few milliseconds in which the reader is being started can still leave it behind. Without
+`setpriv`, or where it refuses or cannot be run, the reader is started directly, and one that was left behind has to be ended
 by hand; a refusal is said in the log once.
 
 The summary also says **who holds the cards**: each container or single process that holds memory on a card, with its
