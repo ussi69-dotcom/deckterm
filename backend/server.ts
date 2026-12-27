@@ -446,6 +446,7 @@ import {
   type TmuxSessionListing,
   type TmuxSessionLiveness,
   TmuxNoAnswerError,
+  tmuxServerUnavailableResponse,
 } from "./services/tmux-terminal-backend";
 import type {
   TerminalBackend,
@@ -13947,6 +13948,11 @@ export function createWebApp(
     if (environmentError) {
       logTerminalEnvironmentRefusal(err);
       return c.json(environmentError.body, environmentError.status);
+    }
+    const tmuxServerError = tmuxServerUnavailableResponse(err);
+    if (tmuxServerError) {
+      console.error(`[tmux] refused a new terminal: ${err.message}`);
+      return c.json(tmuxServerError.body, tmuxServerError.status);
     }
     console.error("[Hono] Route error:", err);
     const response: { error: string; message?: string } = {

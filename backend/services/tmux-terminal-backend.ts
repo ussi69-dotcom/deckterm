@@ -335,6 +335,27 @@ export class TmuxServerUnavailableError extends Error {
   }
 }
 
+/**
+ * HTTP answer for a new terminal refused by TmuxServerUnavailableError, or
+ * null for other errors. The error's own message names the socket and is for
+ * the server's log only.
+ */
+export function tmuxServerUnavailableResponse(
+  err: unknown,
+): { status: 503; body: { error: string; reason: string } } | null {
+  if (!(err instanceof TmuxServerUnavailableError)) return null;
+  return {
+    status: 503,
+    body: {
+      error:
+        "A new terminal cannot be opened: the tmux server of this DeckTerm " +
+        "is not running. An administrator has to start its unit " +
+        "(deckterm-tmux.service).",
+      reason: "tmux_server_not_running",
+    },
+  };
+}
+
 // tmux's own default is 2,000 lines (reasons on ensureServerOptions below).
 // createSession also sets it in front of new-session, see there.
 const TMUX_HISTORY_LIMIT_COMMAND: readonly string[] = Object.freeze([

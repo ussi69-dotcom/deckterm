@@ -180,10 +180,13 @@ Then add to the settings file (`shared/.env`):
 TMUX_REQUIRE_EXTERNAL_SERVER=1
 ```
 
-With that set, the backend refuses to start a tmux server itself: if the unit is
-not running it fails terminal creation with a message naming the unit, instead of
-silently recreating the original problem. Leave it unset for local checkouts,
-where no unit is installed and the implicit start is what you want.
+With that set, the backend refuses to start a tmux server itself, instead of
+silently recreating the original problem. While the unit is not running, opening
+a new terminal is answered with HTTP 503, the reason `tmux_server_not_running`
+and the sentence "A new terminal cannot be opened: the tmux server of this
+DeckTerm is not running. An administrator has to start its unit
+(deckterm-tmux.service)."; the page shows that sentence. Leave it unset for local
+checkouts, where no unit is installed and the implicit start is what you want.
 
 The drop-in uses `Wants=` rather than `Requires=` so a broken tmux server does
 not take the web UI down with it.
