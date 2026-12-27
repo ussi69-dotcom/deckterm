@@ -654,6 +654,10 @@ import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { refusalText, knownRefusalReasons } from "./access-denied";
 import { formatGitError } from "./git-error";
+import {
+  TmuxServerUnavailableError,
+  tmuxServerUnavailableResponse,
+} from "../backend/services/tmux-terminal-backend";
 
 const BACKEND = join(import.meta.dir, "..", "backend");
 const DENY_STATUS = "(401|403|409|423|429|503)";
@@ -767,6 +771,9 @@ const PINNED_VARIABLE_REASONS = [
   // services/broker-client.ts BROKER_START_FOLDER_REASON, answered by the
   // terminal create path.
   "terminal_folder_unavailable",
+  // services/tmux-terminal-backend.ts tmuxServerUnavailableResponse(),
+  // answered by every route that opens a new terminal.
+  "tmux_server_not_running",
   // git-readonly.ts GIT_TOP_*_REASON, answered by gitTopRefusal().
   "git_top_unavailable",
   "git_top_unknown",
@@ -823,6 +830,9 @@ const NOT_EXPLAINED_HERE = {
   // enter as the person: the New terminal toast shows the answer's own
   // sentence (planRefusalNotice, refusalServerWords). Checked below.
   terminal_folder_unavailable: "server sentence",
+  // The same for a new terminal while the tmux unit is not running, also in
+  // the Tasks panel's status line (refusalText). Checked below.
+  tmux_server_not_running: "server sentence",
   // The host monitor while the host pauses reading. A refused resume: the
   // Monitor takes the pause from the answer itself and shows it where the
   // switch is. The list of operator sessions: the page keeps its last rows
@@ -902,6 +912,22 @@ test("New terminal shows the server's sentence for a folder the root helper coul
   });
   expect(plan.body).toContain(m[1]);
   expect(plan.kind).toBe("error");
+});
+
+test("a new terminal while the tmux unit is not running shows the server's sentence", () => {
+  const { status, body } = tmuxServerUnavailableResponse(new TmuxServerUnavailableError("/x/t.sock"));
+  expect(body.reason).toBe("tmux_server_not_running");
+  expect(body.error).toMatch(/^[A-Z].+\.$/);
+  const plan = planRefusalNotice({
+    title: "Couldn't open a terminal",
+    status,
+    payload: body,
+    scope: "terminal-create",
+  });
+  expect(plan.body).toBe(body.error);
+  expect(plan.kind).toBe("error");
+  // The Tasks panel's status line.
+  expect(refusalText(body, { status, fallback: "Task request failed" })).toBe(body.error);
 });
 
 test("the Git panel's top-folder refusals carry a server sentence", () => {

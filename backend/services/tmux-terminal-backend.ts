@@ -328,7 +328,7 @@ export class TmuxServerUnavailableError extends Error {
         `unit so that sessions survive a backend restart; starting it here ` +
         `would put it back inside deckterm.service's control group, where the ` +
         `next restart destroys every session. Start it with: ` +
-        `systemctl start deckterm-tmux.service`,
+        `systemctl --user start deckterm-tmux.service`,
     );
     this.name = "TmuxServerUnavailableError";
     this.socketPath = socketPath;

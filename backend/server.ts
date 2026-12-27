@@ -16573,6 +16573,11 @@ export function createWebApp(
       logTerminalEnvironmentRefusal(err);
       return c.json(environmentError.body, environmentError.status);
     }
+    const tmuxServerError = tmuxServerUnavailableResponse(err);
+    if (tmuxServerError) {
+      console.error(`[tmux] refused a new terminal for a task: ${String(err)}`);
+      return c.json(tmuxServerError.body, tmuxServerError.status);
+    }
     if (err instanceof TaskRunnerError) {
       return c.json({ error: err.message }, err.status as never);
     }

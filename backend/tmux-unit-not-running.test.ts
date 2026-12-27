@@ -160,3 +160,41 @@ test.skipIf(!Bun.which("tmux"))(
   },
   20_000,
 );
+
+test.skipIf(!Bun.which("tmux"))(
+  "no tmux server where the unit has to supply it: starting a task's worker or judge answers the same, and the task stays as it was",
+  async () => {
+    const created = await post("/api/tasks", {
+      title: "Unit off",
+      description: "The tmux unit is not running.",
+      projectRoot: workRoot,
+      workerProvider: "claude",
+      judgeProvider: "claude",
+      useWorktree: false,
+      checks: [],
+    });
+    expect(created.status).toBe(200);
+    const task = (await created.json()) as { id: string; status: string };
+
+    const log = spyOn(console, "error").mockImplementation(() => {});
+    const answers: Record<string, unknown> = {};
+    let logged: string[] = [];
+    try {
+      for (const action of ["start", "judge"]) {
+        const res = await post(`/api/tasks/${task.id}/${action}`, {});
+        answers[action] = [res.status, await res.json()];
+      }
+      logged = log.mock.calls.map((call) => call.map(String).join(" "));
+    } finally {
+      log.mockRestore();
+    }
+    expect(answers).toEqual({ start: [503, NOT_RUNNING], judge: [503, NOT_RUNNING] });
+    // The answer has no socket path any more, so the log has to name it.
+    const named = logged.filter((line) => line.includes(`no tmux server on ${join(stateDir, "tmux")}`));
+    expect(named).toHaveLength(2);
+
+    const after = await app.fetch(new Request(`http://deckterm.test/api/tasks/${task.id}`));
+    expect(((await after.json()) as { status: string }).status).toBe(task.status);
+  },
+  20_000,
+);
