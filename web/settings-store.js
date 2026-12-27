@@ -39,6 +39,10 @@
 // tries); a try that succeeds checks the owner and takes the two lists (only
 // them) into the cache, a refused try stops the retries.
 //
+// A first load that is refused (401 or 403, a turned-off account for example)
+// holds every write back as well: nothing is sent until an answer names an
+// owner, and a flush meanwhile rejects without a request.
+//
 // Lists from several tabs or devices: setRebased(key, value, rebase) queues
 // `rebase(serverValue)`, a pure function that applies just this change. A
 // flush that carries steps first reads the server, applies the steps to its
@@ -160,6 +164,8 @@ function createSettingsStore({
   let flushInFlight = null;
   let loaded = false;
   let owner = null;
+  // The first load was refused, and no answer has named an owner since.
+  let loadRefused = false;
   let ownerChanged = false;
   // Raised by every drop of list changes and by an owner change.
   let generation = 0;
@@ -286,6 +292,7 @@ function createSettingsStore({
     if (typeof answerOwner !== "string" || !answerOwner) return true;
     if (owner === null) {
       owner = answerOwner;
+      loadRefused = false;
       return true;
     }
     if (answerOwner === owner) return true;
@@ -384,6 +391,7 @@ function createSettingsStore({
     // A refused load: nobody is signed in, so this tab's list changes have
     // nobody to go to.
     if (refused) {
+      loadRefused = owner === null;
       dropListChanges();
       stopRetries();
     }
@@ -614,6 +622,7 @@ function createSettingsStore({
       return Promise.resolve();
     }
     if (ownerChanged) return Promise.reject(settingsOwnerChangedError());
+    if (loadRefused) return Promise.reject(new Error("Settings sync refused: whose settings is not known"));
     // Server merges are not revisioned. Serialize every PUT so an earlier
     // request cannot complete after a newer write and restore stale values.
     if (flushInFlight) {
@@ -757,6 +766,7 @@ function createSettingsStore({
     queue = {};
     for (const key of PERSON_PRIVATE_SETTINGS_KEYS) delete cache[key];
     owner = null;
+    loadRefused = false;
     ownerChanged = false;
     if (retryHandle !== null) {
       cancel(retryHandle);

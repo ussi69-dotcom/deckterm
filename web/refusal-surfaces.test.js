@@ -923,34 +923,42 @@ test("the page start writes no setting for a turned-off account", () =>
   withFreshFlag(async () => {
     const { createSettingsStore } = require("./settings-store.js");
     const { createSettingsRuntime } = require("./settings-runtime.js");
-    const { SETTINGS_SCHEMA } = require("./settings-schema.js");
-    const { migrateLegacySettings, migrateDeprecatedStoreSettings } = require("./settings-migration.js");
+    const SettingsSchema = require("./settings-schema.js");
+    const SettingsMigration = require("./settings-migration.js");
     const { migrateLayoutState } = require("./ide-shell.js");
-    const start = async ({ accountOff }) => {
+    const { SETTINGS_SCHEMA } = SettingsSchema;
+    // This browser's copy of an earlier visit.
+    const COPY = JSON.stringify({
+      "settings.migratedV1": true,
+      "settings.effectiveControlsV1": true,
+      "layout.schemaVersion": 4,
+      "files.defaultCwd": "/work",
+    });
+    // refused: the server refuses the first read already, as it does when the
+    // account was off before the page was opened.
+    const start = async ({ accountOff = false, refused = false, copy = COPY }) => {
+      AccessDenied.setCallerAccountOff(false);
       const sent = [];
       const jobs = [];
-      // This browser's copy of an earlier visit.
-      const copy = JSON.stringify({
-        "settings.migratedV1": true,
-        "settings.effectiveControlsV1": true,
-        "layout.schemaVersion": 4,
-        "files.defaultCwd": "/work",
-      });
-      const storage = { getItem: () => copy, setItem() {}, removeItem() {} };
+      const storage = { getItem: (key) => (key === "deckterm.settings.cache.v1" ? copy : null), setItem() {}, removeItem() {} };
       const store = createSettingsStore({
         fetchImpl: async (url, options = {}) => {
-          if (options.method === "PUT") sent.push(JSON.parse(options.body).settings);
-          return jsonAnswer(403, USER_DISABLED);
+          if (options.method === "PUT") sent.push(Object.keys(JSON.parse(options.body).settings).sort());
+          return refused
+            ? jsonAnswer(403, USER_DISABLED)
+            : jsonAnswer(200, { settings: JSON.parse(copy ?? "{}"), owner: "o1", versions: {} });
         },
         storage,
         scheduler: { schedule: (fn) => jobs.push(fn), cancel() {} },
       });
-      const page = buildMethods(["applyDefaultCwd", "setDirectoryValue"], {});
+      const page = buildMethods(["applyDefaultCwd", "setDirectoryValue", "runSettingsMigration"], {
+        window: { SettingsSchema, SettingsMigration },
+        localStorage: storage,
+      });
       page.settingsStore = store;
       page.shouldPreserveDirectoryDraft = () => false;
       await store.load();
-      migrateDeprecatedStoreSettings(store, SETTINGS_SCHEMA);
-      migrateLegacySettings({ getItem: () => null }, store, SETTINGS_SCHEMA);
+      await page.runSettingsMigration();
       createSettingsRuntime({
         store,
         schema: SETTINGS_SCHEMA,
@@ -963,6 +971,12 @@ test("the page start writes no setting for a turned-off account", () =>
       await Bun.sleep(0);
       return sent;
     };
-    expect(await start({ accountOff: false })).toEqual([{ "files.defaultCwd": "/work" }]);
+    expect(await start({})).toEqual([["files.defaultCwd"]]);
     expect(await start({ accountOff: true })).toEqual([]);
+    // The status has not arrived yet; the refused read is enough.
+    expect(await start({ refused: true })).toEqual([]);
+    // A browser without a copy marks its old values as moved, but not for
+    // somebody whom the server refused.
+    expect((await start({ copy: null }))[0]).toContain("settings.migratedV1");
+    expect(await start({ refused: true, copy: null })).toEqual([]);
   }));

@@ -820,6 +820,30 @@ test("a turned-off account: no setting is sent, none is kept, and no caller sees
   expect(notices).toEqual([]);
 });
 
+test("a refused first load (401 or 403): writes wait until an answer names whose settings they are", async () => {
+  for (const status of [401, 403]) {
+    let refuse = true;
+    const { store, calls, notices, scheduler } = accountStore({
+      answer: () =>
+        refuse
+          ? new Response("{}", { status })
+          : new Response(JSON.stringify({ settings: {}, owner: "o1", versions: {} }), { status: 200 }),
+    });
+    await store.load();
+    calls.length = 0;
+    expect(store.set("dock.height", 40)).toBe(true);
+    await scheduler.runAll();
+    await expect(store.flush()).rejects.toThrow("refused");
+    expect([status, calls, notices]).toEqual([status, [], []]);
+    expect(store.get("dock.height")).toBe(40);
+    // The page reads again when it comes back into view, and is let in.
+    refuse = false;
+    await store.refresh("attention.seen");
+    await store.flush();
+    expect(calls).toEqual(["GET", "PUT"]);
+  }
+});
+
 test("a turned-off account: a flush that is reading the lists sends no PUT after it", async () => {
   const { store, calls } = accountStore({ lists: true });
   await store.load();
