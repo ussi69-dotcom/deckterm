@@ -89,7 +89,7 @@ import {
   type EngineReader,
   type FetchEnginePage,
 } from "./host-monitor-engines";
-import { HOLDERS_LIMIT_MS, createNvidiaSmiProvider, findNvidiaSmi } from "./host-monitor-nvidia";
+import { HOLDERS_LIMIT_MS, createNvidiaSmiProvider, findNvidiaSmi, findSetpriv } from "./host-monitor-nvidia";
 import {
   PAUSE_FILE_WAIT_MS,
   createHostReaderStateFile,
@@ -1115,7 +1115,7 @@ export function createHostMonitor({
   createCardReader = ({ enginePorts }) => {
     const binary = findNvidiaSmi();
     return binary
-      ? createNvidiaSmiProvider({ binary, now, setTimer, clearTimer, system: { enginePorts }, ledger })
+      ? createNvidiaSmiProvider({ binary, setpriv: findSetpriv(), now, setTimer, clearTimer, system: { enginePorts }, ledger })
       : null;
   },
   fetchEnginePage,
