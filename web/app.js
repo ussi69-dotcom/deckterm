@@ -7594,7 +7594,6 @@ class TerminalManager {
         directories: api.planRecentDirectories({
           currentCwd: this.getCurrentDirectoryValue(),
           catalog,
-          registry: this.sessionRegistry?.sessions,
         }),
         shortcuts: api.planLauncherShortcuts(
           window.KeyboardShortcuts?.KEYBOARD_SHORTCUTS,
@@ -18791,6 +18790,9 @@ class TerminalManager {
         }
         return;
       }
+      // Nothing to reconnect: the registry keeps only what the server lists
+      // for this person (nothing, for an empty list).
+      if (res.ok) this.sessionRegistry.cleanup(serverTerminals.map((t) => t?.id));
     } catch (err) {
       console.error("Failed to check existing terminals:", err);
     }

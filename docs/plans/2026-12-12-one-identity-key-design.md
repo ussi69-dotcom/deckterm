@@ -69,8 +69,11 @@ Both live only in the browser's local storage, shared by everyone who uses that 
 - Recent folders (palette "Workspaces" rows): key `deckterm.recentWorkspaces.v1`
   (`web/navigation-surface.js` 6, 278-306), read and written through `window.localStorage` in
   `web/app.js` 11531-11573, shown by the provider at `web/app.js` 12244-12270. At most 10 entries.
-- The launcher's "Recent directories" (`web/workspace-launcher.js` 127-140) is built from the
-  server's session list, which is already per person; it does not read local storage.
+- The launcher's "Recent directories" (`web/workspace-launcher.js`, `planRecentDirectories()`) is
+  built from the page's current directory and the server's session list, which is already per
+  person. The browser's own record of sessions (local storage `deckterm-session-registry`) is no
+  source for it; a page start removes from that record what the server does not list for the
+  person who is signed in.
 
 The settings client keeps a copy of all settings in local storage
 (`deckterm.settings.cache.v1`, `web/settings-store.js` 10, 38-59) and falls back to it whenever
