@@ -33,8 +33,11 @@ any git write):
   may be nowhere else.
 - `git clean` runs first and `git restore` after it. An ignore file that is written back (a `.gitignore` at any depth, or
   a tracked file that `core.excludesFile` names) would change what `git clean` removes or keeps, so the rules on the
-  disk, by which the person's list was made, decide. When the clean fails, nothing is restored. When the restore fails
-  after a clean that worked, the answer is a failure that says so and names the removed paths in `discarded`.
+  disk, by which the person's list was made, decide. When the clean fails, nothing is restored, and the answer
+  says that some of the untracked files may already have been removed. When the restore fails, the answer says that some
+  of the changed files may already have been restored: git goes on after a file it cannot write, and a hook can fail
+  after all of them. After a clean that worked it names the removed paths in `discarded.untracked`; there is no
+  `discarded.tracked` in a failure. Files left because all their changes are staged are named in `staged` there too.
 - A file with a merge conflict together with an untracked path is refused: git restores nothing then, and the untracked
   files would be gone already.
 - A file added with `git add -N` is refused: the index holds its name and no text, and `git restore` would write that

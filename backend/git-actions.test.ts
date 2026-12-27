@@ -820,7 +820,9 @@ test("discard of a staged deletion whose file cannot be written back says that t
     const res = await post("/api/git/discard", { cwd: top, paths: ["docs/guide.md"], confirm: true });
     const data = (await res.json()) as any;
     expect({ status: res.status, error: data.error }).toEqual({ status: 400, error: "Git restore failed" });
-    expect(data.message).toStartWith("Only a part was done (the deletion is no longer staged): ");
+    expect(data.message).toStartWith(
+      "The deletion is no longer staged, and some of the changed files may already have been restored: ",
+    );
   } finally {
     await chmod(join(top, "docs"), 0o700);
   }
@@ -1390,12 +1392,74 @@ test("discard whose restore fails after the clean says what was removed", async 
   expect({ status, error: answer.error, discarded: answer.discarded }).toEqual({
     status: 400,
     error: "Git restore failed",
-    discarded: { tracked: [], untracked: ["fresh.txt"] },
+    discarded: { untracked: ["fresh.txt"] },
   });
-  expect(answer.message).toStartWith("Only a part was done (the untracked files were removed): ");
+  expect(answer.message).toStartWith(
+    "The untracked files were removed, and some of the changed files may already have been restored: ",
+  );
   expect(answer.message).toContain("index.lock");
   expect(await kindAt(join(top, "fresh.txt"))).toBe("nothing");
   expect(await readFile(join(top, "a.txt"), "utf8")).toBe("changed\n");
+});
+
+test("discard whose restore fails on one of two files does not say that nothing was restored", async () => {
+  if (process.getuid?.() === 0) return; // root may write everywhere
+  const { chmod, mkdir } = await import("node:fs/promises");
+  const top = await patternRepo("half-restore-one", ["a.txt", "shut/b.txt"]);
+  await changeFiles(top, ["a.txt", "shut/b.txt"]);
+  await writeFile(join(top, "staged.txt"), "staged\n");
+  await git(top, "add", "staged.txt");
+  await writeFile(join(top, ".git/info/exclude"), "*.log\n");
+  await mkdir(join(top, "fresh"));
+  await writeFile(join(top, "fresh/file.txt"), "fresh\n");
+  await writeFile(join(top, "fresh/keep.log"), "ignored\n");
+  await chmod(join(top, "shut"), 0o500);
+  try {
+    const paths = ["a.txt", "shut/b.txt", "staged.txt"];
+    const { status, answer } = await discardOf(top, paths);
+    expect(answer.message).toStartWith("Some of the changed files may already have been restored: ");
+    expect(answer.message).toContain("shut/b.txt");
+    expect({ status, ...answer, message: "" }).toEqual({
+      status: 400,
+      error: "Git restore failed",
+      message: "",
+      staged: ["staged.txt"],
+    });
+    // git went on with the other file.
+    expect(await readFile(join(top, "a.txt"), "utf8")).toBe("committed\n");
+    expect(await readFile(join(top, "shut/b.txt"), "utf8")).toBe("changed\n");
+
+    // After a clean that kept an ignored file.
+    const both = await discardOf(top, ["shut/b.txt", "fresh/", "staged.txt"]);
+    expect(both.answer.message).toStartWith(
+      "The untracked files that Git does not ignore were removed, and some of the changed files may already have been restored: ",
+    );
+    expect({ status: both.status, ...both.answer, message: "" }).toEqual({
+      status: 400,
+      error: "Git restore failed",
+      message: "",
+      discarded: { untracked: [] },
+      kept: ["fresh/"],
+      staged: ["staged.txt"],
+    });
+  } finally {
+    await chmod(join(top, "shut"), 0o700);
+  }
+});
+
+test("discard whose post-checkout hook fails says that files may have been restored", async () => {
+  const top = await patternRepo("half-restore-hook", ["a.txt"]);
+  await writeFile(join(top, "a.txt"), "changed\n");
+  await writeFile(join(top, ".git/hooks/post-checkout"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  const { status, answer } = await discardOf(top, ["a.txt"]);
+  expect({ status, error: answer.error, discarded: answer.discarded }).toEqual({
+    status: 400,
+    error: "Git restore failed",
+    discarded: undefined,
+  });
+  // Git and this hook give no reason of their own.
+  expect(answer.message).toBe("Some of the changed files may already have been restored");
+  expect(await readFile(join(top, "a.txt"), "utf8")).toBe("committed\n");
 });
 
 test("discard whose clean fails restores nothing and says so", async () => {
@@ -1405,15 +1469,30 @@ test("discard whose clean fails restores nothing and says so", async () => {
   await writeFile(join(top, "a.txt"), "changed\n");
   await mkdir(join(top, "shut"), { recursive: true });
   await writeFile(join(top, "shut/fresh.txt"), "fresh\n");
+  await writeFile(join(top, "fresh.txt"), "fresh\n");
+  await writeFile(join(top, "staged.txt"), "staged\n");
+  await git(top, "add", "staged.txt");
   await chmod(join(top, "shut"), 0o500);
   try {
-    const { status, answer } = await discardOf(top, ["a.txt", "shut/fresh.txt"]);
-    expect({ status, error: answer.error }).toEqual({ status: 400, error: "Git clean failed" });
+    const paths = ["a.txt", "staged.txt", "fresh.txt", "shut/fresh.txt"];
+    const { status, answer } = await discardOf(top, paths);
+    expect({ status, error: answer.error, discarded: answer.discarded, staged: answer.staged }).toEqual({
+      status: 400,
+      error: "Git clean failed",
+      discarded: undefined,
+      staged: ["staged.txt"],
+    });
     expect(answer.message).toStartWith(
-      "Not every untracked file was removed, and the changes of the other files were left as they are: ",
+      "Some of the untracked files may already have been removed, and the changes of the other files were left as they are: ",
     );
     expect(await readFile(join(top, "a.txt"), "utf8")).toBe("changed\n");
+    // git went on after the one it could not remove.
+    expect(await kindAt(join(top, "fresh.txt"))).toBe("nothing");
     expect(await kindAt(join(top, "shut/fresh.txt"))).toBe("file");
+    // The same for a request that names untracked paths only.
+    const only = await discardOf(top, ["shut/fresh.txt"]);
+    expect({ status: only.status, staged: only.answer.staged }).toEqual({ status: 400, staged: undefined });
+    expect(only.answer.message).toStartWith("Some of the untracked files may already have been removed: ");
   } finally {
     await chmod(join(top, "shut"), 0o700);
   }

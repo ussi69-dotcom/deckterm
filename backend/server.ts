@@ -22913,8 +22913,9 @@ export function createWebApp(
   // Destructive: confirm is required by contract; untracked files are removed
   // via `git clean` (restore can't touch them), tracked via `git restore`
   // after it; a staged deletion is unstaged first and so comes back.
-  // When a later step fails, `discarded` in the answer says
-  // what the clean removed.
+  // Git goes on after a path that it cannot remove or restore, so a failure
+  // answer says what may already be done. When the restore fails after a clean
+  // that worked, its `discarded` holds `untracked` only.
   // untracked: true means the untracked files at the paths and nothing else,
   // which is what the panel's Untracked rows ask for: a staged deletion and a
   // new file at its path are two rows with one path.
@@ -23077,10 +23078,13 @@ export function createWebApp(
           return c.json(
             {
               error: "Git clean failed",
-              message:
+              // git clean goes on after a file that it cannot remove.
+              message: `Some of the untracked files may already have been removed${
                 tracked.length > 0
-                  ? `Not every untracked file was removed, and the changes of the other files were left as they are: ${reason}`
-                  : reason,
+                  ? ", and the changes of the other files were left as they are"
+                  : ""
+              }: ${reason}`,
+              ...(staged.length > 0 ? { staged } : {}),
             },
             400,
           );
@@ -23089,7 +23093,14 @@ export function createWebApp(
         kept = await foldersLeft(fx, g.git.root, g.git.reldir, folders);
       }
       const removed = untracked.filter((path) => !kept.includes(path));
-      const done = untracked.length > 0 ? ["the untracked files were removed"] : [];
+      const done: string[] = [];
+      if (untracked.length > 0) {
+        done.push(
+          kept.length > 0
+            ? "the untracked files that Git does not ignore were removed"
+            : "the untracked files were removed",
+        );
+      }
       // A staged deletion is unstaged first; its file is then written back
       // like any other one that is missing.
       for (const [side, files] of [
@@ -23108,18 +23119,20 @@ export function createWebApp(
         });
         if (!res.ok) {
           await discardChange.failed();
+          // git restore goes on after a file that it cannot write, and a hook
+          // can fail after all of them: what was restored is not known.
+          const told = [
+            ...done,
+            "some of the changed files may already have been restored",
+          ].join(", and ");
           const reason = res.stderr.trim();
           return c.json(
             {
               error: "Git restore failed",
-              message:
-                done.length > 0
-                  ? `Only a part was done (${done.join(", ")}): ${reason}`
-                  : reason,
-              ...(untracked.length > 0
-                ? { discarded: { tracked: [], untracked: removed } }
-                : {}),
+              message: `${told[0].toUpperCase()}${told.slice(1)}${reason ? `: ${reason}` : ""}`,
+              ...(untracked.length > 0 ? { discarded: { untracked: removed } } : {}),
               ...(kept.length > 0 ? { kept } : {}),
+              ...(staged.length > 0 ? { staged } : {}),
             },
             400,
           );
