@@ -256,15 +256,17 @@ async function fixServerStats(context: BrowserContext) {
   );
 }
 
-// One settings store per browser context, as in tests/fixtures.ts.
+// One settings store per browser context, as in tests/fixtures.ts; every
+// answer names the owner, as the server's does.
 async function keepSettingsInContext(context: BrowserContext) {
   const settings: Record<string, unknown> = {};
+  const answer = () => ({ settings, owner: "e2e-context" });
   await context.route(
     (url) => url.pathname === "/api/settings",
     async (route) => {
       const method = route.request().method();
       if (method === "GET") {
-        await route.fulfill({ json: { settings } });
+        await route.fulfill({ json: answer() });
         return;
       }
       if (method === "PUT") {
@@ -275,7 +277,7 @@ async function keepSettingsInContext(context: BrowserContext) {
           if (value === null) delete settings[key];
           else settings[key] = value;
         }
-        await route.fulfill({ json: { settings } });
+        await route.fulfill({ json: answer() });
         return;
       }
       await route.fallback();

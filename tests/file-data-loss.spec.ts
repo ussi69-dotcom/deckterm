@@ -35,13 +35,16 @@ test.beforeAll(() => {
     throw new Error(`this spec runs against a private instance, not ${url.origin}`);
 });
 
+// Every answer names the owner, as the server's does: the page saves nothing
+// before it knows whose settings these are.
 async function keepSettingsInContext(context: BrowserContext) {
   const settings: Record<string, unknown> = {};
+  const answer = () => ({ settings, owner: "e2e-context" });
   await context.route(
     (url) => url.pathname === "/api/settings",
     async (route) => {
       const method = route.request().method();
-      if (method === "GET") return route.fulfill({ json: { settings } });
+      if (method === "GET") return route.fulfill({ json: answer() });
       if (method === "PUT") {
         const body = (route.request().postDataJSON() ?? {}) as {
           settings?: Record<string, unknown>;
@@ -50,7 +53,7 @@ async function keepSettingsInContext(context: BrowserContext) {
           if (value === null) delete settings[key];
           else settings[key] = value;
         }
-        return route.fulfill({ json: { settings } });
+        return route.fulfill({ json: answer() });
       }
       return route.fallback();
     },

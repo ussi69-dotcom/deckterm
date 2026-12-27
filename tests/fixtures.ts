@@ -179,18 +179,24 @@ async function trackTerminalResponse(
   rememberCreatedTerminal(context, payload?.id);
 }
 
+// The server says in every answer whose settings they are, and the page
+// saves nothing before it knows (web/settings-store.js): the stand-in names
+// one owner for the whole context.
+const VIRTUAL_SETTINGS_OWNER = "e2e-context";
+
 async function installVirtualSettings(
   context: BrowserContext,
   state: ServerGuardState,
 ) {
   const settings: Record<string, unknown> = {};
+  const answer = () => ({ settings, owner: VIRTUAL_SETTINGS_OWNER });
   await context.route(
     (url) => url.pathname === "/api/settings",
     async (route) => {
       try {
         const method = route.request().method();
         if (method === "GET") {
-          await route.fulfill({ json: { settings } });
+          await route.fulfill({ json: answer() });
           return;
         }
         if (method === "PUT") {
@@ -214,7 +220,7 @@ async function installVirtualSettings(
             if (value === null) delete settings[key];
             else settings[key] = value;
           }
-          await route.fulfill({ json: { settings } });
+          await route.fulfill({ json: answer() });
           return;
         }
         await route.fallback();
