@@ -441,6 +441,7 @@ describe("PushNotificationManager", () => {
     const { COMPOSE_HISTORY_STORAGE_KEY } = require("./compose-sheet.js");
     const { SETTINGS_CACHE_STORAGE_KEY } = require("./settings-store.js");
     const { PALETTE_MRU_KEY } = require("./palette-providers.js");
+    const { TAB_ORDER_STORAGE_KEY } = require("./toolbar-layout.js");
     const app = await Bun.file(new URL("./app.js", import.meta.url)).text();
     const start = app.indexOf("  async signOut() {");
     const source = app.slice(start, app.indexOf("\n  signOutDestination(", start));
@@ -468,6 +469,7 @@ describe("PushNotificationManager", () => {
         ComposeSheet: { COMPOSE_HISTORY_STORAGE_KEY },
         SettingsStore: { SETTINGS_CACHE_STORAGE_KEY },
         PaletteProviders: { PALETTE_MRU_KEY },
+        ToolbarLayout: { TAB_ORDER_STORAGE_KEY },
       },
     );
     page.pushNotifications = {
@@ -491,9 +493,8 @@ describe("PushNotificationManager", () => {
       const { steps, local, session } = await signOutPage(answer);
       expect(steps).toEqual(["push off", "/api/auth/logout", "registry cleared", "/auth/signed-out"]);
       expect(session).toEqual([]);
-      // Kept: the only copy of what is not in the person's settings yet, and
-      // what says nothing about the person.
-      expect(local).toEqual(["deckterm-saved-commands", "deckterm-tab-order"]);
+      // Kept: the only copy of what is not in the person's settings yet.
+      expect(local).toEqual(["deckterm-saved-commands"]);
     }
   });
 
