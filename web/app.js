@@ -7595,6 +7595,7 @@ class TerminalManager {
         directories: api.planRecentDirectories({
           currentCwd: this.getCurrentDirectoryValue(),
           catalog,
+          recentFolders: this.loadRecentWorkspaceEntries(),
         }),
         shortcuts: api.planLauncherShortcuts(
           window.KeyboardShortcuts?.KEYBOARD_SHORTCUTS,
@@ -10639,6 +10640,8 @@ class TerminalManager {
     this.notificationSettingsInitialized = true;
     const cwd = this.terminals.get(this.activeId)?.cwd;
     if (cwd) this.setDirectoryValue(cwd, { force: true, persist: false });
+    // It shows the current and the recent folders (nothing while it is hidden).
+    void this.refreshWorkspaceLauncher();
     this.settingsManager?.renderList?.();
     if (this.editorTabs) {
       const unsaved = this.editorTabs.model.state.tabs.filter((tab) =>

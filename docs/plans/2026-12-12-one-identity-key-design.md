@@ -70,8 +70,8 @@ Both live only in the browser's local storage, shared by everyone who uses that 
   (`web/navigation-surface.js` 6, 278-306), read and written through `window.localStorage` in
   `web/app.js` 11531-11573, shown by the provider at `web/app.js` 12244-12270. At most 10 entries.
 - The launcher's "Recent directories" (`web/workspace-launcher.js`, `planRecentDirectories()`) is
-  built from the page's current directory and the server's session list, which is already per
-  person. The browser's own record of sessions (local storage `deckterm-session-registry`) is no
+  built from the page's current directory, the server's session list, which is already per
+  person, and the recent folders of the person's settings. The browser's own record of sessions (local storage `deckterm-session-registry`) is no
   source for it; a page start removes from that record what the server does not list for the
   person who is signed in.
 

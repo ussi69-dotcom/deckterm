@@ -1245,7 +1245,7 @@ test("a replaced copy: the page takes the person's folder, tabs and seen marks, 
   await late;
   await Bun.sleep(0);
   expect(page.editorTabs.model.state.tabs.map((tab) => tab.ref)).toEqual(["/work/ben/notes.md", "/work/shared/draft.md"]);
-  expect(page.steps).toEqual([["folder", ""], "settings applied, quiet", "settings list", "layout"]);
+  expect(page.steps).toEqual([["folder", ""], "settings applied, quiet", "launcher", "settings list", "layout"]);
   expect(page._attentionSeen).toBeNull();
   expect(page.notificationSettingsInitialized).toBe(true);
   expect(sets).toEqual([]);
@@ -1298,6 +1298,7 @@ async function editorTabsPage(EditorTabs, settings) {
   page.settingsRuntime = {
     applyAll: () => page.steps.push(`settings applied, ${page.notificationSettingsInitialized ? "with sounds" : "quiet"}`),
   };
+  page.refreshWorkspaceLauncher = async () => page.steps.push("launcher");
   page.settingsManager = { renderList: () => page.steps.push("settings list") };
   page.ideShell = { applyMode: () => page.steps.push("layout") };
   page.initEditorTabs();

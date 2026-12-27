@@ -139,6 +139,33 @@ test("the launcher's directories come from the server's list for this person, ne
   expect(call.slice(0, call.indexOf("})"))).not.toContain("egistry");
 });
 
+test("the person's own recent folders follow the server's sessions, unique and within the limit", async () => {
+  const recentFolders = [
+    { cwd: "/home/u/web/", label: "web", lastUsedAt: 9 },
+    { cwd: "/srv/one", label: "one", lastUsedAt: 8 },
+    { cwd: "/srv/two", label: "two", lastUsedAt: 7 },
+    { cwd: "/srv/three", label: "three", lastUsedAt: 6 },
+  ];
+  const paths = (input) => planRecentDirectories(input).map((d) => d.path);
+  expect(paths({ currentCwd: "/home/u", catalog: [live("a", "/home/u/web", 1)], recentFolders })).toEqual([
+    "/home/u",
+    "/home/u/web",
+    "/srv/one",
+    "/srv/two",
+    "/srv/three",
+  ]);
+  const many = Array.from({ length: 4 }, (_, i) => live(`s${i}`, `/d${i}`, 9 - i));
+  expect(paths({ currentCwd: "/home/u", catalog: many, recentFolders })).toEqual(["/home/u", "/d0", "/d1", "/d2", "/d3"]);
+  // No session listed: the launcher still offers more than the current folder.
+  expect(paths({ currentCwd: "/home/u", recentFolders })).toHaveLength(5);
+  expect(paths({ recentFolders: "junk" })).toEqual([]);
+  expect(paths({ recentFolders: [null, {}] })).toEqual([]);
+  // The page hands over the list the palette's Workspaces rows use.
+  const app = await Bun.file(new URL("./app.js", import.meta.url)).text();
+  const call = app.slice(app.indexOf("api.planRecentDirectories({"));
+  expect(call.slice(0, call.indexOf("}),"))).toContain("recentFolders: this.loadRecentWorkspaceEntries()");
+});
+
 test("a page start drops the browser's record of sessions the server does not list for this person", async () => {
   const app = await Bun.file(new URL("./app.js", import.meta.url)).text();
   const cut = (from, to) => app.slice(app.indexOf(from), app.indexOf(to, app.indexOf(from)));

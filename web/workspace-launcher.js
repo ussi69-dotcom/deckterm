@@ -141,11 +141,13 @@
   }
 
   // Recent directories: the current directory first, then the sessions the
-  // server lists for this person, by activity. Unique. Nothing the browser
-  // keeps by itself goes in: it can be another person's.
+  // server lists for this person, by activity, then the recent folders of
+  // their settings (newest first, as given). Unique. Nothing the browser keeps
+  // by itself goes in: it can be another person's.
   function planRecentDirectories({
     currentCwd = "",
     catalog = [],
+    recentFolders = [],
     limit = LAUNCHER_LIMIT,
   } = {}) {
     const ordered = [];
@@ -154,6 +156,9 @@
       .filter(Boolean)
       .sort((a, b) => activityOf(b) - activityOf(a))
       .forEach((session) => ordered.push(session.cwd));
+    for (const entry of Array.isArray(recentFolders) ? recentFolders : []) {
+      ordered.push(entry?.cwd);
+    }
 
     const seen = new Set();
     const dirs = [];
