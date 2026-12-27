@@ -5051,7 +5051,14 @@ class GitManager {
     // Add event listeners
     container.querySelectorAll(".git-file").forEach((el) => {
       el.addEventListener("click", (e) => {
-        const file = this.findFile(el.dataset.path);
+        // By path and kind: a staged deletion and a new file at its path are
+        // two rows with one path.
+        const file =
+          this.getAllFiles().find(
+            (f) =>
+              f.path === el.dataset.path &&
+              (statusLetter(f) === "U") === (el.dataset.untracked === "true"),
+          ) || null;
 
         // Action buttons hold lucide SVGs: match the button, not the target.
         const action = e.target.closest?.(
@@ -5346,6 +5353,9 @@ class GitManager {
           cwd,
           paths: [file.path],
           confirm: true,
+          // A staged deletion and a new file at its path are two rows with one
+          // path; this says that the untracked one is meant.
+          ...(untracked ? { untracked: true } : {}),
           ...gitTopBody(seenTop),
         }),
       });
@@ -5517,7 +5527,7 @@ class GitManager {
       const stageTitle = file.staged ? "Unstage" : "Stage";
       const pathAttr = this.escapeHtml(file.path);
       html += `
-        <div class="git-file ${isSelected ? "selected" : ""}" role="listitem" tabindex="0" aria-label="${this.escapeHtml(fileName)}, ${statusWord(letter)}${dir ? `, in ${this.escapeHtml(dir)}` : ""}" data-path="${pathAttr}" data-index="${index}" style="--tree-depth:${depth}">
+        <div class="git-file ${isSelected ? "selected" : ""}" role="listitem" tabindex="0" aria-label="${this.escapeHtml(fileName)}, ${statusWord(letter)}${dir ? `, in ${this.escapeHtml(dir)}` : ""}" data-path="${pathAttr}" data-untracked="${letter === "U"}" data-index="${index}" style="--tree-depth:${depth}">
           <span class="git-file-label" title="${pathAttr}">
             <span class="git-file-path ${colorClass}">${this.escapeHtml(fileName || file.path)}</span>
             ${dir ? `<span class="git-file-dir">${this.escapeHtml(dir)}</span>` : ""}

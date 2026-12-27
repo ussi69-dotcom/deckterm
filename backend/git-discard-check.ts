@@ -10,10 +10,12 @@ import { FsExecError, type DirEntry, type FsExecutor } from "./services/fs-execu
  * is a folder with all its files (ignored ones too) in the place of a tracked
  * file. `git clean -f` is the opposite: it leaves an untracked folder that is
  * a repository of its own where it is and exits 0, as if it had removed it.
- * So the route asks here first and refuses the whole request.
+ * And neither can tell which one is meant when a deletion is staged and
+ * something new is at the same path. So the route asks here first and refuses
+ * the whole request.
  */
 export type DiscardRefusal = {
-  reason: "path_in_the_way" | "nested_repository";
+  reason: "path_in_the_way" | "nested_repository" | "staged_deletion";
   /** What the refusal is about, as git status writes it: a folder ends with a slash. */
   paths: string[];
   /** One sentence for the person; it names the first of the paths. */
@@ -96,6 +98,21 @@ export async function checkDiscard(
     untracked?: string[];
   },
 ): Promise<DiscardRefusal | null> {
+  // A staged deletion has nothing to write back, and git restore fails on its
+  // path. The panel lists the new file at that path in a row of its own; a
+  // request from there names untracked files only and brings no tracked entry.
+  const fresh = new Set(asked.untracked);
+  const replaced = asked.tracked
+    .filter(({ rawStatus }) => rawStatus === "D ")
+    .flatMap(({ path }) => [path, `${path}/`].filter((place) => fresh.has(place)));
+  if (replaced.length > 0) {
+    return {
+      reason: "staged_deletion",
+      paths: replaced,
+      message: `The deletion of "${replaced[0].replace(/\/$/, "")}" is staged, and something new is at the same path. Nothing was discarded. To delete the new one, use Discard in its row under Untracked. To get the old file back, unstage its deletion first.`,
+    };
+  }
+
   const fromRoot = (place: string) => [top, place].filter(Boolean).join("/");
   const listed = new Map<string, Map<string, Kind>>();
   // The entries of a folder below `top`; none when it is not there.

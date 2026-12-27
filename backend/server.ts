@@ -22880,9 +22880,14 @@ export function createWebApp(
     return c.json({ ok: true, output: result.output });
   });
 
-  // POST /api/git/discard { cwd, paths: string[], confirm: true }
+  // POST /api/git/discard { cwd, paths: string[], confirm: true, untracked? }
   // Destructive: confirm is required by contract; untracked files are removed
   // via `git clean` (restore can't touch them), tracked via `git restore`.
+  // untracked: true means the untracked files at the paths and nothing else,
+  // which is what the panel's Untracked rows ask for: a staged deletion and a
+  // new file at its path are two rows with one path.
+  // `kept` in the answer: untracked folders of which something stayed
+  // (ignored files); they are not among the discarded ones.
   app.post("/api/git/discard", async (c) => {
     const body = await readJsonObjectBody(c.req);
     const { cwd, paths, confirm } = body;
@@ -22934,7 +22939,7 @@ export function createWebApp(
     const entries = entriesToDiscard(
       paths,
       parseGitStatusPorcelainZ(status.output).entries,
-    );
+    ).filter(({ rawStatus }) => body.untracked !== true || rawStatus === "??");
     for (const { rawStatus, path } of entries) {
       (rawStatus === "??" ? untracked : tracked).push(path);
     }

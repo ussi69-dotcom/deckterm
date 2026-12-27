@@ -696,6 +696,78 @@ test("entriesToDiscard leaves out only what lies below an untracked file asked f
   expect(kept(["notes.txt"], same)).toEqual(["notes.txt", "notes.txt"]);
 });
 
+// A deletion that is staged and a new file at the same path are two rows of
+// the panel with one path. git restore knows no such path any more.
+test("discard of the untracked row removes the new file at the path of a staged deletion", async () => {
+  const top = await patternRepo("staged-deletion", ["notes.txt", "a.txt"]);
+  await git(top, "rm", "-q", "notes.txt");
+  await writeFile(join(top, "notes.txt"), "new\n");
+  const status = await getGit("/api/git/status", { cwd: top });
+  const rows = ((await status.json()) as any).files;
+  expect(rows.map((f: any) => [f.path, f.status, f.section])).toEqual([
+    ["notes.txt", "D", "staged"],
+    ["notes.txt", "??", "changes"],
+  ]);
+  const res = await post("/api/git/discard", {
+    cwd: top,
+    paths: ["notes.txt"],
+    untracked: true,
+    confirm: true,
+  });
+  expect(res.status).toBe(200);
+  expect(await res.json()).toEqual({
+    ok: true,
+    discarded: { tracked: [], untracked: ["notes.txt"] },
+  });
+  expect(await kindAt(join(top, "notes.txt"))).toBe("nothing");
+  // The deletion itself is still staged.
+  expect(await git(top, "status", "--porcelain")).toBe("D  notes.txt\n");
+});
+
+test("discard is refused at the path of a staged deletion when the request does not say that it means the new file", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  const top = await patternRepo("staged-deletion-which", ["notes.txt", "place", "a.txt"]);
+  await git(top, "rm", "-q", "notes.txt", "place");
+  await writeFile(join(top, "notes.txt"), "new\n");
+  await mkdir(join(top, "place"));
+  await writeFile(join(top, "place/mine.txt"), "mine\n");
+  await writeFile(join(top, "a.txt"), "changed\n");
+  const file = await refusedDiscard(top, ["a.txt", "notes.txt"]);
+  expect({ reason: file.reason, paths: file.paths, message: file.message }).toEqual({
+    reason: "staged_deletion",
+    paths: ["notes.txt"],
+    message:
+      'The deletion of "notes.txt" is staged, and something new is at the same path. Nothing was discarded. To delete the new one, use Discard in its row under Untracked. To get the old file back, unstage its deletion first.',
+  });
+  const folder = await refusedDiscard(top, ["place"]);
+  expect({ reason: folder.reason, paths: folder.paths }).toEqual({
+    reason: "staged_deletion",
+    paths: ["place/"],
+  });
+  expect(await readFile(join(top, "notes.txt"), "utf8")).toBe("new\n");
+  expect(await readFile(join(top, "place/mine.txt"), "utf8")).toBe("mine\n");
+  expect(await readFile(join(top, "a.txt"), "utf8")).toBe("changed\n");
+});
+
+test("a discard that names untracked files only leaves the changes of tracked files alone", async () => {
+  const top = await patternRepo("untracked-only", ["a.txt"]);
+  await writeFile(join(top, "a.txt"), "changed\n");
+  await writeFile(join(top, "fresh.txt"), "fresh\n");
+  const res = await post("/api/git/discard", {
+    cwd: top,
+    paths: ["a.txt", "fresh.txt"],
+    untracked: true,
+    confirm: true,
+  });
+  expect(res.status).toBe(200);
+  expect(((await res.json()) as any).discarded).toEqual({
+    tracked: [],
+    untracked: ["fresh.txt"],
+  });
+  expect(await readFile(join(top, "a.txt"), "utf8")).toBe("changed\n");
+  expect(await kindAt(join(top, "fresh.txt"))).toBe("nothing");
+});
+
 // The rule itself, through the direct executor and through the one of per-user
 // isolation. The latter's requests are answered here by the real file helper,
 // run as the test's own account in place of the root helper.

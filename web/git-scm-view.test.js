@@ -719,6 +719,33 @@ test("onTreeClick dispatches accept-current/incoming/both to gm.resolveConflict 
   ]);
 });
 
+test("onTreeClick discards the file of the pressed row when two rows have one path", async () => {
+  // A staged deletion with a new file at the same path.
+  const staged = { path: "a.txt", status: "D", stagedStatus: "D", staged: true };
+  const untracked = { path: "a.txt", status: "??", untracked: true };
+  const gm = makeFakeGm({ files: { staged: [staged], changes: [], untracked: [untracked] } });
+  const { ctl } = makeScmController({ gm });
+  ctl.render = () => {};
+  const discarded = [];
+  gm.discardFile = async (file) => {
+    discarded.push(file);
+  };
+  for (const section of ["untracked", "staged", "changes"]) {
+    ctl.onTreeClick({
+      target: {
+        closest(sel) {
+          if (sel === ".ide-scm-file") return { dataset: { path: "a.txt", section } };
+          if (sel === ".ide-scm-file-action") return { dataset: { fileAction: "discard" } };
+          return null;
+        },
+      },
+      stopPropagation() {},
+    });
+  }
+  await new Promise((r) => setTimeout(r, 0));
+  expect(discarded).toEqual([untracked, staged]);
+});
+
 // ── Git UX pass: rows, keyboard, not-a-repository state ──────────────────────
 
 const scmHelpers = require("./git-scm.js");

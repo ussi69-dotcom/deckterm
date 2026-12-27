@@ -785,6 +785,57 @@ test("app.js: discard sends gitTop and refreshes after the refusal", () => {
   expect(m).toContain("if (isGitTopChanged(data)) await this.refresh();");
 });
 
+// A staged deletion and a new file at its path are two rows with one path:
+// the request says which of them was pressed.
+test("app.js: discard of an untracked row says that it means the untracked file, and no other row does", async () => {
+  const text = appMethod("  async discardFile(file) {") + "\n  }";
+  const asked = [];
+  const bodies = [];
+  const make = new Function(
+    "fetch",
+    "window",
+    "statusLetter",
+    "formatGitError",
+    "gitTopBody",
+    "isGitTopChanged",
+    `return ({ ${text} }).discardFile;`,
+  );
+  const discardFile = make(
+    async (_url, init) => {
+      bodies.push(JSON.parse(init.body));
+      return { json: async () => ({ ok: true }) };
+    },
+    {
+      confirm: (question) => {
+        asked.push(question);
+        return true;
+      },
+    },
+    statusLetter,
+    (data, fallback) => fallback,
+    gitTopBody,
+    isGitTopChanged,
+  );
+  const panel = { state: { cwd: "/repo", root: "/repo" }, async refresh() {} };
+  await discardFile.call(panel, { path: "a.txt", status: "??", untracked: true });
+  await discardFile.call(panel, { path: "a.txt", status: "D", stagedStatus: "D", staged: true });
+  const body = { cwd: "/repo", paths: ["a.txt"], confirm: true, gitTop: "/repo" };
+  expect(bodies).toEqual([{ ...body, untracked: true }, body]);
+  expect(asked).toEqual([
+    "Delete untracked file a.txt?",
+    "Discard changes to a.txt? This cannot be undone.",
+  ]);
+});
+
+test("app.js: a row's buttons act on the row's own file when two rows have one path", () => {
+  expect(appMethod("  renderTreeNode(node, sectionKey, depth, startIndex) {")).toContain(
+    'data-untracked="${letter === "U"}"',
+  );
+  expect(appMethod("  renderFiles() {")).toContain(
+    'f.path === el.dataset.path &&\n              (statusLetter(f) === "U") === (el.dataset.untracked === "true"),',
+  );
+});
+
 test("app.js: the resolve's stage step sends gitTop and refreshes after the refusal", () => {
   const m = appMethod("  async resolveConflict(path, mode) {");
   expect(m).toContain('fetch("/api/git/resolve-stage"');

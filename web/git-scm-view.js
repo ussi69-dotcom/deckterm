@@ -1048,7 +1048,7 @@ class GitScmViewController {
         // Discard the resolved file object (it carries the status letter so
         // discardFile picks delete-vs-revert correctly). If the file is no
         // longer in the model, no-op rather than mis-classify a bare path.
-        const file = this.findFile(gm, path);
+        const file = this.findFile(gm, path, sectionKey);
         if (file) void gm.discardFile?.(file).then(() => this.render());
       } else if (action === "open") {
         this.openFile(path);
@@ -1128,13 +1128,12 @@ class GitScmViewController {
     }
   }
 
-  findFile(gm, path) {
-    const all = [
-      ...(gm.state?.files?.staged || []),
-      ...(gm.state?.files?.changes || []),
-      ...(gm.state?.files?.untracked || []),
-    ];
-    return all.find((f) => f.path === path) || null;
+  // By section too: a staged deletion and a new file at its path are two rows
+  // with one path.
+  findFile(gm, path, section) {
+    if (!["staged", "changes", "untracked"].includes(section)) return null;
+    const files = gm.state?.files?.[section] || [];
+    return files.find((f) => f.path === path) || null;
   }
 
   // ── Editor-tab integration ───────────────────────────────────────────────────
