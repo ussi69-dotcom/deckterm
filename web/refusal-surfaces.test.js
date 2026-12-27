@@ -234,8 +234,12 @@ function terminalStandIn() {
 }
 
 // The part of the page that learns of the account and says so.
-function accountPage({ terminals = [], answers = [], companySignIn = false } = {}) {
+function accountPage({ terminals = [], answers = [], companySignIn = false, extras = {} } = {}) {
   const asked = [];
+  const focused = [];
+  const body = { dataset: {} };
+  // Further elements of the page, by id.
+  const nodes = { "launcher-reload": { focus: () => focused.push("launcher-reload") } };
   // The page's two New buttons: the toolbar's and the Sessions list's.
   const newButtons = Object.fromEntries(
     ["new-terminal", "sessions-new-btn"].map((id) => [
@@ -265,6 +269,8 @@ function accountPage({ terminals = [], answers = [], companySignIn = false } = {
       "showAccountDisabled",
       "stopForDisabledAccount",
       "syncNewTerminalButtons",
+      "explainAccountOff",
+      "closeOpenSettings",
       "createTerminal",
       "setBootstrapPending",
       "syncWorkspaceLauncher",
@@ -275,11 +281,11 @@ function accountPage({ terminals = [], answers = [], companySignIn = false } = {
       "notify",
     ],
     {
-      window: { AccessDenied, WorkspaceLauncher, ReconnectClassify, ToastService: toasts },
+      window: { AccessDenied, WorkspaceLauncher, ReconnectClassify, ToastService: toasts, ...extras },
       document: {
-        body: { dataset: {} },
+        body,
         activeElement: null,
-        getElementById: (id) => (id === "workspace-launcher" ? root : (newButtons[id] ?? null)),
+        getElementById: (id) => (id === "workspace-launcher" ? root : (newButtons[id] ?? nodes[id] ?? null)),
       },
       console: { error() {} },
       fetch: async (url) => {
@@ -302,7 +308,9 @@ function accountPage({ terminals = [], answers = [], companySignIn = false } = {
   page.waitForFontMetrics = async () => {};
   page.getCurrentDirectoryValue = () => "/x";
   page.estimateInitialTerminalSize = () => ({ cols: 80, rows: 24 });
-  return { page, asked, cards, toasts, newButtons };
+  page.isIdeModeActive = () => false;
+  page.closeSettings = async () => {};
+  return { page, asked, cards, toasts, newButtons, focused, body, nodes };
 }
 
 test("with terminals open, a turned-off account gives one lasting notice, however many requests are refused", () =>
@@ -688,6 +696,180 @@ test("the one function that starts a terminal sends nothing while the account is
     page.waitForBootstrap = async () => AccessDenied.setCallerAccountOff(true);
     expect(await page.createTerminal()).toBe(null);
     expect(asked).toEqual([]);
+  }));
+
+// What a person presses while their account is off, apart from New.
+test("nothing the person presses sends a request while the account is turned off, and each press leads to the one card or notice", () =>
+  withFreshFlag(async () => {
+    const asked = [];
+    let explained = 0;
+    const SessionActions = require("./session-actions.js");
+    const AgentOverview = require("./agent-overview.js");
+    const page = buildMethods(
+      [
+        "createLinkedView",
+        "openOperatorView",
+        "handleSessionRowActivate",
+        "cancelScheduledTerminalClose",
+        "activateAgentSession",
+        "openSessionFromDeepLink",
+        "undoRecentSessionClose",
+        "openSettings",
+        "openFileExplorer",
+      ],
+      {
+        window: { AccessDenied, SessionActions, AgentOverview },
+        document: { activeElement: null, getElementById: () => null },
+        HTMLElement: class {},
+        requestAnimationFrame() {},
+        console: { error() {} },
+        fetch: async (url, options = {}) => {
+          asked.push(`${options.method || "GET"} ${url}`);
+          return jsonAnswer(200, url === "/api/terminals" ? page._sessionCatalog : { id: "new-1", cwd: "/x" });
+        },
+      },
+    );
+    for (const name of [
+      "closeToolsSheet",
+      "closeSessionsPanel",
+      "updateSessionsAvailableBadge",
+      "queueTelemetryRefresh",
+      "syncSurfaceButtonState",
+      "switchTo",
+      "showRefusalNotice",
+      "notify",
+      "releaseSurfaceWindowContent",
+    ]) {
+      page[name] = () => {};
+    }
+    page.explainAccountOff = () => {
+      explained++;
+      return null;
+    };
+    page.activeId = "t1";
+    page.terminals = new Map([["t1", {}]]);
+    page.getActiveTerminal = () => ({});
+    page.canCreateLinkedView = () => true;
+    page.clientInstanceId = "c1";
+    page.sessionRegistry = { get: () => null };
+    page.reconnectToTerminal = async (id) => void asked.push("open " + id);
+    page.createTerminal = async () => void asked.push("create");
+    page.estimateInitialTerminalSize = () => ({ cols: 80, rows: 24 });
+    page.isIdeModeActive = () => true;
+    page.editorTabs = { openSettings: () => asked.push("Settings") };
+    page.getActiveWorkspaceContext = () => ({ workspaceId: "ws-1", cwd: "/x" });
+    page.isWindowedSurfaces = () => false;
+    page.ensureAllowedRoots = async () => void asked.push("GET /api/foundation/status");
+    page.fileExplorer = {
+      openForWorkspace: () => "/x",
+      loadDir: async () => void asked.push("GET /api/browse"),
+    };
+    const SESSION = "4f0f8a52-7f0b-4d0e-9f7d-2d1c0b9a8e77";
+    const presses = {
+      "a linked view": () => page.createLinkedView(),
+      "an operator": () => page.openOperatorView("night-run"),
+      "a row of the Sessions list": () => page.handleSessionRowActivate(SESSION),
+      "a row of the Agents panel": () => page.activateAgentSession(SESSION),
+      "a push message": () => page.openSessionFromDeepLink(SESSION),
+      Undo: () => {
+        page.closeUndoBatch = { entries: [{ id: SESSION, cwd: "/x" }] };
+        return page.undoRecentSessionClose();
+      },
+      Settings: () => page.openSettings(),
+      Files: () => page.openFileExplorer(),
+    };
+    for (const [name, press] of Object.entries(presses)) {
+      for (const isOff of [false, true]) {
+        AccessDenied.setCallerAccountOff(isOff);
+        page._sessionCatalog = [{ id: SESSION, cwd: "/x", status: "detached", sessionStatus: "active" }];
+        page._operatorCatalog = [{ name: "night-run", cwd: "/x" }];
+        asked.length = 0;
+        explained = 0;
+        await press();
+        expect([name, isOff, asked.length > 0, explained]).toEqual([name, isOff, !isOff, isOff ? 1 : 0]);
+      }
+    }
+    // Files with no terminal open is answered in the same way.
+    page.getActiveWorkspaceContext = () => ({ workspaceId: null, cwd: "/x" });
+    explained = 0;
+    await page.openFileExplorer();
+    expect(explained).toBe(1);
+  }));
+
+test("a press while the account is turned off gives the card's button the focus, and adds no second notice", () =>
+  withFreshFlag(async () => {
+    const none = accountPage({ answers: [personStatus()] });
+    await none.page.noteAccountRefused();
+    expect(none.focused).toEqual([]);
+    none.page.explainAccountOff();
+    expect(none.focused).toEqual(["launcher-reload"]);
+    expect(none.toasts.shown).toEqual([]);
+
+    AccessDenied.setCallerAccountOff(false);
+    const some = accountPage({ terminals: [terminalStandIn()], answers: [personStatus()] });
+    await some.page.noteAccountRefused();
+    some.page.explainAccountOff();
+    expect(some.toasts.shown.map((toast) => toast.key)).toEqual(["account-off"]);
+    expect([...none.asked, ...some.asked]).toEqual(["/api/foundation/status", "/api/foundation/status"]);
+  }));
+
+test("Settings that are open when the page learns of the account are closed: a change there would not be saved", () =>
+  withFreshFlag(async () => {
+    const { tabKey } = require("./editor-tabs.js");
+    const places = {
+      window: (page) => (page.surfaceWindowManager = { isOpen: (id) => id === "settings" }),
+      sheet: (page, nodes) => (nodes["settings-sheet"] = { classList: { contains: () => false } }),
+      "editor tab": (page) => {
+        page.isIdeModeActive = () => true;
+        page.editorTabs = { model: { state: { tabs: [{ type: "settings" }] } } };
+      },
+      nowhere: (page, nodes) => (nodes["settings-sheet"] = { classList: { contains: () => true } }),
+    };
+    for (const [place, open] of Object.entries(places)) {
+      AccessDenied.setCallerAccountOff(false);
+      const { page, nodes } = accountPage({ answers: [personStatus()], extras: { EditorTabs: { tabKey } } });
+      let closed = 0;
+      page.closeSettings = async () => void closed++;
+      open(page, nodes);
+      await page.noteAccountRefused();
+      expect([place, closed > 0]).toEqual([place, place !== "nowhere"]);
+    }
+  }));
+
+test("the Sessions list of a turned-off account says so and asks nothing", () =>
+  withFreshFlag(async () => {
+    AccessDenied.setCallerAccountOff(true);
+    const asked = [];
+    const list = { innerHTML: "" };
+    const page = buildMethods(["refreshSessionsPanel"], {
+      fetch: async (url) => {
+        asked.push(url);
+        return jsonAnswer(403, USER_DISABLED);
+      },
+      window: pageWindow,
+      document: { getElementById: (id) => (id === "sessions-list" ? list : null) },
+    });
+    page.fetchOperatorCatalog = async () => void asked.push("/api/operators");
+    page.escapeHtml = (text) => String(text);
+    expect(await page.refreshSessionsPanel()).toBe("error");
+    expect(list.innerHTML).toContain(OFF_SENTENCE);
+    expect(asked).toEqual([]);
+  }));
+
+// The figures and lists that the page cannot refresh any more.
+test("from the moment the page knows of the account the load figures and the counts are hidden, and the lists of sessions are greyed", () =>
+  withFreshFlag(async () => {
+    const { page, body } = accountPage({ answers: [personStatus()] });
+    page.setBootstrapPending(true);
+    expect(body.dataset.accountOff).toBe(undefined);
+    await page.loadSetupStatus();
+    expect(body.dataset.accountOff).toBe("true");
+
+    const css = readFileSync(join(import.meta.dir, "styles.css"), "utf8");
+    const rule = (declaration) =>
+      css.match(new RegExp(`body\\[data-account-off\\] :is\\(([^)]*)\\) \\{\\s*${declaration};\\s*\\}`))?.[1].split(/,\s*/);
+    expect(rule("display: none")).toEqual([".server-stats", ".agents-summary-chip", ".sessions-available-badge"]);
+    expect(rule("opacity: 0\\.45")).toEqual([".agents-panel-body", ".agents-ide-view", "#sessions-agents-bar", ".session-row"]);
   }));
 
 test("the New buttons are off from the moment the page knows of the account, and stay off", () =>

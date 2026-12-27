@@ -8000,6 +8000,9 @@ class TerminalManager {
   showAccountDisabled() {
     this.stopForDisabledAccount();
     this.syncNewTerminalButtons();
+    // What nobody can refresh any more is hidden or greyed (styles.css).
+    document.body.dataset.accountOff = "true";
+    this.closeOpenSettings();
     if (this.bootstrapPending) return null;
     // The refusal that led here may have put up a toast with the same words.
     window.ToastService?.dismiss?.("refusal:user_disabled");
@@ -8024,6 +8027,29 @@ class TerminalManager {
         },
       ],
     });
+  }
+
+  // The person pressed something that needs the server while their account is
+  // turned off: nothing is sent, and the one card or notice says why. The
+  // card's button takes the focus, so that the press is seen to be answered.
+  explainAccountOff() {
+    this.showAccountDisabled();
+    document.getElementById("launcher-reload")?.focus({ preventScroll: true });
+    return null;
+  }
+
+  // Settings on screen (a window, the phone sheet or an editor tab) would take
+  // changes that are not saved any more, and lie over the card that says why.
+  closeOpenSettings() {
+    const sheet = document.getElementById("settings-sheet");
+    const isOpen =
+      this.surfaceWindowManager?.isOpen?.("settings") ||
+      (sheet && !sheet.classList.contains("hidden")) ||
+      (this.isIdeModeActive() &&
+        this.editorTabs?.model.state.tabs.some(
+          (tab) => window.EditorTabs.tabKey(tab) === "settings:global",
+        ));
+    if (isOpen) void this.closeSettings();
   }
 
   stopForDisabledAccount() {
@@ -9840,6 +9866,10 @@ class TerminalManager {
         this.switchTo(sessionId);
         break;
       case "attach":
+        if (window.AccessDenied?.callerAccountOff?.()) {
+          this.explainAccountOff();
+          break;
+        }
         // A double click must not mount the session twice (the Agents
         // panel shares this guard).
         this.sessionAttachesInFlight ||= new Set();
@@ -10081,6 +10111,10 @@ class TerminalManager {
     if (!list) return;
     list.innerHTML = "<div class='task-item'>Loading sessions…</div>";
     try {
+      if (window.AccessDenied?.callerAccountOff?.()) {
+        // The refusal the server would give, unasked.
+        throw new Error(window.AccessDenied.accountOffNotice().body);
+      }
       const operatorsPromise = this.fetchOperatorCatalog();
       const res = await fetch("/api/terminals", {
         headers: { "x-deckterm-client-id": this.clientInstanceId },
@@ -10871,6 +10905,7 @@ class TerminalManager {
         ? document.activeElement
         : null;
     this.closeToolsSheet();
+    if (window.AccessDenied?.callerAccountOff?.()) return this.explainAccountOff();
     // IDE mode: open as an editor tab (singleton, pinned). SurfaceWindow is NOT
     // used — the tab IS the settings UI. (Codex fix 7: single UI per mode.)
     if (this.isIdeModeActive() && this.editorTabs) {
@@ -16795,6 +16830,10 @@ class TerminalManager {
       // an already-open view is known here.
       await this.waitForBootstrap?.();
       await this.waitForFontMetrics?.();
+      if (window.AccessDenied?.callerAccountOff?.()) {
+        this.explainAccountOff();
+        return false;
+      }
       const { cols, rows } = this.estimateInitialTerminalSize(false);
       let res;
       let body = {};
@@ -17016,6 +17055,10 @@ class TerminalManager {
       isLocallyOpen: false,
     });
     if (action?.kind !== "attach") return false;
+    if (window.AccessDenied?.callerAccountOff?.()) {
+      this.explainAccountOff();
+      return false;
+    }
     // A double click must not mount the session twice (the Sessions sheet
     // shares this guard).
     this.sessionAttachesInFlight ||= new Set();
@@ -17071,6 +17114,10 @@ class TerminalManager {
   async openSessionFromDeepLink(rawId) {
     const id = window.AgentOverview?.sessionIdFromDeepLink?.(rawId);
     if (!id) return false;
+    if (window.AccessDenied?.callerAccountOff?.()) {
+      this.explainAccountOff();
+      return false;
+    }
     try {
       const res = await fetch("/api/terminals", {
         headers: { "x-deckterm-client-id": this.clientInstanceId },
@@ -18258,6 +18305,7 @@ class TerminalManager {
 
   async openFileExplorer() {
     if (!this.fileExplorer) return null;
+    if (window.AccessDenied?.callerAccountOff?.()) return this.explainAccountOff();
 
     const { workspaceId, cwd } = this.getActiveWorkspaceContext();
     if (!workspaceId) return null;
@@ -21221,6 +21269,10 @@ class TerminalManager {
     if (!this.activeId) return;
     const active = this.getActiveTerminal();
     if (!this.canCreateLinkedView(active)) return;
+    if (window.AccessDenied?.callerAccountOff?.()) {
+      this.explainAccountOff();
+      return;
+    }
 
     let status = 0;
     let payload = null;
@@ -21962,6 +22014,10 @@ class TerminalManager {
     this.closeUndoBatch = null;
     window.ToastService?.dismiss?.("session-close");
     if (!batch?.entries?.length) return;
+    if (window.AccessDenied?.callerAccountOff?.()) {
+      this.explainAccountOff();
+      return;
+    }
     let focusId = null;
     for (const entry of batch.entries) {
       if (this.terminals.has(entry.id)) continue;

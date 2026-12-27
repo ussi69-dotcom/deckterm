@@ -1501,6 +1501,16 @@ body {
   cursor: not-allowed;
 }
 
+/* The account is turned off, so nothing below is read any more: figures and
+   counts go, as the GPU group does, and the lists of sessions are greyed. */
+body[data-account-off] :is(.server-stats, .agents-summary-chip, .sessions-available-badge) {
+  display: none;
+}
+
+body[data-account-off] :is(.agents-panel-body, .agents-ide-view, #sessions-agents-bar, .session-row) {
+  opacity: 0.45;
+}
+
 /* Phones: the setup card starts right under the toolbar instead of floating
    in the middle, so its heading is the first thing a person sees. */
 @media (max-width: 600px) {
