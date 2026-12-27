@@ -39,6 +39,7 @@ release candidate.
 - Editor tabs that could not be opened again while the server was away are no longer saved as closed.
 - Settings: opening or reloading the page no longer saves the folders of the terminals it opens by itself, neither as the default folder nor as recent folders. A folder is saved when you open a terminal there, go to one, or choose the folder.
 - Settings: when the first load of the settings got no answer and the page takes over the settings from the server later, a notice says that changes made before that were not saved. Before, they went back without a word.
+- Terminals: when the server closes a terminal's connection because the account may be turned off, the page waits at most 8 seconds for the answer to its question and then connects again as usual. Before, an answer that never ended left the terminal disconnected.
 
 ## [1.0.0-rc.22] - 2026-12-27
 

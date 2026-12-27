@@ -137,7 +137,7 @@ the account is not looked up a second time.
 - The notice cannot be closed. The terminals' last output stays readable, without an overlay.
 - When the account is turned off, the server closes the person's terminal sockets with the code 4403 and the reason
   `user_disabled`. The code says why; nothing is written into the terminal. The page then reads the status before it
-  connects again.
+  connects again. When the answer has not ended after 8 seconds, it connects again as after any other close.
 - A refusal alone never closes a working page: on 403 `user_disabled` the page reads the status, and only that answer
   decides.
 - From then on the page stops asking the server and reconnecting. Every poll asks one flag first, `callerAccountOff()` in

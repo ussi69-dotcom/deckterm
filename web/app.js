@@ -879,7 +879,8 @@ class ReconnectingWebSocket {
 
   // The server closed the socket because the person's account is turned off.
   // The page reads the status first: an account that is off stops this
-  // terminal (stopForAccountOff), any other answer is the normal reconnect.
+  // terminal (stopForAccountOff), any other answer is the normal reconnect,
+  // and so is none within the read's time limit (loadSetupStatus).
   async askAboutAccount(socket) {
     await this.callbacks.onAccountOff?.();
     this.scheduleReconnect(socket);
@@ -7628,12 +7629,16 @@ class TerminalManager {
 
   // GET /api/foundation/status for the launcher's setup card. A 401 is kept
   // as { httpStatus, reason } (its body is usually plain text); any other
-  // failure leaves the status unknown, which keeps the normal launcher.
+  // failure leaves the status unknown, which keeps the normal launcher. So
+  // does an answer that has not ended after 8 s: a terminal that waits for it
+  // (ReconnectingWebSocket.askAboutAccount) must not wait for ever.
   loadSetupStatus() {
     if (this.setupStatusPromise) return this.setupStatusPromise;
     this.setupStatusPromise = (async () => {
       try {
-        const res = await fetch("/api/foundation/status");
+        const res = await fetch("/api/foundation/status", {
+          signal: AbortSignal.timeout?.(8000),
+        });
         if (res.status === 401) {
           // The sign-in ended on this open page: the one notice says it, so
           // the last known status stays and the launcher does not turn into

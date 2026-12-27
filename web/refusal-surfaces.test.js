@@ -368,6 +368,44 @@ test("the card takes the notice's place once the last terminal is closed", () =>
     expect(toasts.has("account-off")).toBe(false);
   }));
 
+test("a status read without an end is given up: the terminal goes on as with an unknown answer, and a later close asks again", () =>
+  withFreshFlag(async () => {
+    const limits = [];
+    const asked = [];
+    let end = "no answer";
+    const page = buildMethods(["noteAccountRefused", "loadSetupStatus"], {
+      window: { AccessDenied },
+      AbortSignal: {
+        timeout(ms) {
+          const limit = new AbortController();
+          limits.push({ ms, pass: () => limit.abort(new DOMException("too late", "TimeoutError")) });
+          return limit.signal;
+        },
+      },
+      fetch: async (url, { signal } = {}) => {
+        asked.push(url);
+        const never = () =>
+          new Promise((_resolve, reject) => signal?.addEventListener("abort", () => reject(signal.reason)));
+        return end === "no answer" ? never() : { ok: true, status: 200, json: never };
+      },
+    });
+    for (end of ["no answer", "no end of the answer"]) {
+      asked.length = limits.length = 0;
+      let wentOn = 0;
+      // Two terminals that close together share one read.
+      const closes = [page.noteAccountRefused(), page.noteAccountRefused()].map((close) => close.then(() => wentOn++));
+      await Bun.sleep(1);
+      expect([asked, limits.map(({ ms }) => ms), wentOn]).toEqual([["/api/foundation/status"], [8000], 0]);
+      limits[0].pass();
+      await Promise.race([Promise.all(closes), Bun.sleep(200)]);
+      expect([end, wentOn, AccessDenied.callerAccountOff()]).toEqual([end, 2, false]);
+      void page.noteAccountRefused();
+      expect(asked).toHaveLength(2);
+      limits[1].pass();
+      await Bun.sleep(1);
+    }
+  }));
+
 test("a refused request alone closes nothing: the status answer decides", () =>
   withFreshFlag(async () => {
     const failing = () => {
