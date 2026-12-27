@@ -785,7 +785,7 @@ const PINNED_VARIABLE_REASONS = [
   "path_in_the_way",
   "nested_repository",
   "staged_deletion",
-  "ignore_file_changed",
+  "unresolved_conflict",
   // The Unix account link routes: reactivate (drift, ineligible:<rule>) and
   // unlink (`reason: failure`).
   "drift",
@@ -814,7 +814,7 @@ const NOT_EXPLAINED_HERE = {
   path_in_the_way: "server sentence",
   nested_repository: "server sentence",
   staged_deletion: "server sentence",
-  ignore_file_changed: "server sentence",
+  unresolved_conflict: "server sentence",
   // Test runs only (the Playwright actor namespace).
   e2e_run_actor: "tests only",
   e2e_run_cookie_invalid: "tests only",

@@ -22898,7 +22898,9 @@ export function createWebApp(
 
   // POST /api/git/discard { cwd, paths: string[], confirm: true, untracked? }
   // Destructive: confirm is required by contract; untracked files are removed
-  // via `git clean` (restore can't touch them), tracked via `git restore`.
+  // via `git clean` (restore can't touch them), tracked via `git restore`
+  // after it. When the second step fails, `discarded` in the refusal says what
+  // the first one removed.
   // untracked: true means the untracked files at the paths and nothing else,
   // which is what the panel's Untracked rows ask for: a staged deletion and a
   // new file at its path are two rows with one path.
@@ -23011,22 +23013,11 @@ export function createWebApp(
       brokered: g.git.ctx.kind === "brokered",
     });
     if (!discardChange.ok) return discardChange.response;
+    // git clean first: the ignore rules on the disk, by which the person's list
+    // was made, decide what it removes. An ignore file that git restore writes
+    // back (a .gitignore, or the file core.excludesFile names) changes them.
+    let kept: string[] = [];
     try {
-      if (tracked.length > 0) {
-        const res = await runGit(g.git, [
-          "restore",
-          "--worktree",
-          "--",
-          ...gitPathspecs(g.git.ctx.kind, tracked),
-        ]);
-        if (!res.ok) {
-          await discardChange.failed();
-          return c.json(
-            { error: "Git restore failed", message: res.stderr.trim() },
-            400,
-          );
-        }
-      }
       if (untracked.length > 0) {
         const res = await runGit(g.git, [
           "clean",
@@ -23036,25 +23027,58 @@ export function createWebApp(
         ]);
         if (!res.ok) {
           await discardChange.failed();
+          const reason = res.stderr.trim();
           return c.json(
-            { error: "Git clean failed", message: res.stderr.trim() },
+            {
+              error: "Git clean failed",
+              message:
+                tracked.length > 0
+                  ? `Not every untracked file was removed, and the changes of the other files were left as they are: ${reason}`
+                  : reason,
+            },
+            400,
+          );
+        }
+        // Looked at before the restore, so that a failure there can tell too.
+        kept = await foldersLeft(fx, g.git.root, g.git.reldir, folders);
+      }
+      const removed = untracked.filter((path) => !kept.includes(path));
+      if (tracked.length > 0) {
+        const res = await runGit(g.git, [
+          "restore",
+          "--worktree",
+          "--",
+          ...gitPathspecs(g.git.ctx.kind, tracked),
+        ]).catch((err) => {
+          if (untracked.length === 0) throw err;
+          return { ok: false, stderr: "git could not be run again" };
+        });
+        if (!res.ok) {
+          await discardChange.failed();
+          const reason = res.stderr.trim();
+          if (untracked.length === 0) {
+            return c.json({ error: "Git restore failed", message: reason }, 400);
+          }
+          return c.json(
+            {
+              error: "Git restore failed",
+              message: `Only a part was done (the untracked files were removed): ${reason}`,
+              discarded: { tracked: [], untracked: removed },
+              ...(kept.length > 0 ? { kept } : {}),
+            },
             400,
           );
         }
       }
+      return c.json({
+        ok: true,
+        discarded: { tracked, untracked: removed },
+        ...(kept.length > 0 ? { kept } : {}),
+      });
     } catch (err) {
       await discardChange.failed();
       throw err;
     }
-    const kept = await foldersLeft(fx, g.git.root, g.git.reldir, folders);
-    return c.json({
-      ok: true,
-      discarded: {
-        tracked,
-        untracked: untracked.filter((path) => !kept.includes(path)),
-      },
-      ...(kept.length > 0 ? { kept } : {}),
-    });
   });
 
   // POST /api/git/push { cwd, remote?, branch?, setUpstream? }

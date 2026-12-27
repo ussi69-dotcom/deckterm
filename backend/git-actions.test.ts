@@ -1232,63 +1232,124 @@ test("discard looks into untracked folders whatever the repository's own status.
   }
 });
 
-// Restoring an ignore file changes what git clean removes after it.
-test("discard is refused when a changed ignore file and an untracked path are in one request", async () => {
+// git clean runs before git restore, so the ignore rules on the disk, which the
+// panel's list was made with, decide what is removed.
+async function discardOf(top: string, paths: string[]): Promise<{ status: number; answer: any }> {
+  const res = await post("/api/git/discard", { cwd: top, paths, confirm: true });
+  return { status: res.status, answer: await res.json() };
+}
+
+test("discard of a changed ignore file and an untracked path removes by the rules that were shown", async () => {
   const { mkdir } = await import("node:fs/promises");
-  // The change ignores keep.log: restored first, git clean would remove it.
+  // The change ignores keep.log, which the restored file does not.
   const more = await patternRepo("ignore-more", ["a.txt", "sub/.gitignore"]);
   await writeFile(join(more, "sub/.gitignore"), "*.log\n");
   await mkdir(join(more, "sub/fresh"));
   await writeFile(join(more, "sub/fresh/file.txt"), "fresh\n");
   await writeFile(join(more, "sub/fresh/keep.log"), "ignored\n");
-  const kept = await refusedDiscard(more, ["sub/.gitignore", "sub/fresh/"]);
-  expect({ reason: kept.reason, paths: kept.paths, message: kept.message }).toEqual({
-    reason: "ignore_file_changed",
-    paths: ["sub/.gitignore"],
-    message:
-      '"sub/.gitignore" has changes and decides which untracked files Git leaves alone. Nothing was discarded. Discard the change of "sub/.gitignore" on its own first, then look at the list again and discard the rest.',
+  expect(await discardOf(more, ["sub/.gitignore", "sub/fresh/"])).toEqual({
+    status: 200,
+    answer: {
+      ok: true,
+      discarded: { tracked: ["sub/.gitignore"], untracked: [] },
+      kept: ["sub/fresh/"],
+    },
   });
-  expect(await readFile(join(more, "sub/.gitignore"), "utf8")).toBe("*.log\n");
-  expect(await readFile(join(more, "sub/fresh/file.txt"), "utf8")).toBe("fresh\n");
+  expect(await readFile(join(more, "sub/.gitignore"), "utf8")).toBe("committed\n");
+  expect(await kindAt(join(more, "sub/fresh/file.txt"))).toBe("nothing");
   expect(await readFile(join(more, "sub/fresh/keep.log"), "utf8")).toBe("ignored\n");
 
-  // The change no longer ignores x.log: restored first, git clean would keep it.
+  // The change no longer ignores x.log, which the restored file does.
   const less = await patternRepo("ignore-less", ["a.txt"]);
   await writeFile(join(less, ".gitignore"), "*.log\n");
   await git(less, "add", ".gitignore");
   await git(less, "commit", "-q", "-m", "ignore");
   await rm(join(less, ".gitignore"));
-  await writeFile(join(less, "x.log"), "mine\n");
-  await writeFile(join(less, "a.txt"), "changed\n");
-  for (const paths of [[".gitignore", "x.log"], ["."]]) {
-    const data = await refusedDiscard(less, paths);
-    expect({ reason: data.reason, paths: data.paths }).toEqual({
-      reason: "ignore_file_changed",
-      paths: [".gitignore"],
-    });
-  }
-  expect(await kindAt(join(less, ".gitignore"))).toBe("nothing");
-  expect(await readFile(join(less, "x.log"), "utf8")).toBe("mine\n");
-
-  // On its own, or with other tracked files, it is restored. An ignore file
-  // whose changes are all staged is not written, so it refuses nothing.
-  const alone = await post("/api/git/discard", {
-    cwd: less,
-    paths: [".gitignore", "a.txt"],
-    confirm: true,
+  await writeFile(join(less, "x.log"), "listed\n");
+  expect(await discardOf(less, [".gitignore", "x.log"])).toEqual({
+    status: 200,
+    answer: { ok: true, discarded: { tracked: [".gitignore"], untracked: ["x.log"] } },
   });
-  expect(alone.status).toBe(200);
   expect(await readFile(join(less, ".gitignore"), "utf8")).toBe("*.log\n");
-  await writeFile(join(less, ".gitignore"), "*.tmp\n");
-  await git(less, "add", ".gitignore");
-  const staged = await post("/api/git/discard", {
-    cwd: less,
-    paths: [".gitignore", "x.log"],
-    confirm: true,
-  });
-  expect(staged.status).toBe(200);
-  expect(await readFile(join(less, ".gitignore"), "utf8")).toBe("*.tmp\n");
   expect(await kindAt(join(less, "x.log"))).toBe("nothing");
+});
+
+test("discard of a changed tracked file that core.excludesFile names keeps what was ignored when the list was made", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  const top = await patternRepo("ignore-excludes-file", ["my-rules"]);
+  await git(top, "config", "core.excludesFile", join(top, "my-rules"));
+  await writeFile(join(top, "my-rules"), "*.log\n");
+  await mkdir(join(top, "fresh"));
+  await writeFile(join(top, "fresh/file.txt"), "fresh\n");
+  await writeFile(join(top, "fresh/keep.log"), "ignored\n");
+  expect(await discardOf(top, ["my-rules", "fresh/"])).toEqual({
+    status: 200,
+    answer: {
+      ok: true,
+      discarded: { tracked: ["my-rules"], untracked: [] },
+      kept: ["fresh/"],
+    },
+  });
+  expect(await readFile(join(top, "my-rules"), "utf8")).toBe("committed\n");
+  expect(await kindAt(join(top, "fresh/file.txt"))).toBe("nothing");
+  expect(await readFile(join(top, "fresh/keep.log"), "utf8")).toBe("ignored\n");
+});
+
+test("discard whose restore fails after the clean says what was removed", async () => {
+  const top = await patternRepo("half-restore", ["a.txt"]);
+  await writeFile(join(top, "a.txt"), "changed\n");
+  await writeFile(join(top, "fresh.txt"), "fresh\n");
+  // git clean needs no lock of the index, git restore does.
+  await writeFile(join(top, ".git/index.lock"), "");
+  const { status, answer } = await discardOf(top, ["a.txt", "fresh.txt"]);
+  expect({ status, error: answer.error, discarded: answer.discarded }).toEqual({
+    status: 400,
+    error: "Git restore failed",
+    discarded: { tracked: [], untracked: ["fresh.txt"] },
+  });
+  expect(answer.message).toStartWith("Only a part was done (the untracked files were removed): ");
+  expect(answer.message).toContain("index.lock");
+  expect(await kindAt(join(top, "fresh.txt"))).toBe("nothing");
+  expect(await readFile(join(top, "a.txt"), "utf8")).toBe("changed\n");
+});
+
+test("discard whose clean fails restores nothing and says so", async () => {
+  if (process.getuid?.() === 0) return; // root may remove everywhere
+  const { chmod, mkdir } = await import("node:fs/promises");
+  const top = await patternRepo("half-clean", ["a.txt", "shut/b.txt"]);
+  await writeFile(join(top, "a.txt"), "changed\n");
+  await mkdir(join(top, "shut"), { recursive: true });
+  await writeFile(join(top, "shut/fresh.txt"), "fresh\n");
+  await chmod(join(top, "shut"), 0o500);
+  try {
+    const { status, answer } = await discardOf(top, ["a.txt", "shut/fresh.txt"]);
+    expect({ status, error: answer.error }).toEqual({ status: 400, error: "Git clean failed" });
+    expect(answer.message).toStartWith(
+      "Not every untracked file was removed, and the changes of the other files were left as they are: ",
+    );
+    expect(await readFile(join(top, "a.txt"), "utf8")).toBe("changed\n");
+    expect(await kindAt(join(top, "shut/fresh.txt"))).toBe("file");
+  } finally {
+    await chmod(join(top, "shut"), 0o700);
+  }
+});
+
+test("discard of an unmerged file together with an untracked one is refused before anything is removed", async () => {
+  const top = await patternRepo("unmerged-and-fresh", ["a.txt"]);
+  await setIndexStages(top, "a.txt", [
+    { stage: 1, content: "base\n" },
+    { stage: 2, content: "ours\n" },
+    { stage: 3, content: "theirs\n" },
+  ]);
+  await writeFile(join(top, "fresh.txt"), "fresh\n");
+  const data = await refusedDiscard(top, ["a.txt", "fresh.txt"]);
+  expect({ reason: data.reason, paths: data.paths, message: data.message }).toEqual({
+    reason: "unresolved_conflict",
+    paths: ["a.txt"],
+    message:
+      '"a.txt" has a merge conflict, so nothing was discarded: resolve the conflict first, or discard the other files without it.',
+  });
+  expect(await readFile(join(top, "fresh.txt"), "utf8")).toBe("fresh\n");
 });
 
 test("foldersLeft names the folders that are still there, the same with and without per-user isolation, and lists a folder once", async () => {

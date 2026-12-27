@@ -19,7 +19,7 @@ export type DiscardRefusal = {
     | "path_in_the_way"
     | "nested_repository"
     | "staged_deletion"
-    | "ignore_file_changed";
+    | "unresolved_conflict";
   /** What the refusal is about, as git status writes it: a folder ends with a slash. */
   paths: string[];
   /** One sentence for the person; it names the first of the paths. */
@@ -28,13 +28,18 @@ export type DiscardRefusal = {
 
 type Kind = DirEntry["kind"];
 
+/** Git's status codes of a path with a merge conflict. */
+function isUnmerged(rawStatus: string): boolean {
+  return rawStatus === "AA" || rawStatus === "DD" || rawStatus.includes("U");
+}
+
 /**
  * Whether git has something to write back for this status entry. An entry
  * that is gone from the index has no content there, and an unmerged one is
  * refused by git itself before it restores anything.
  */
 function canBeRestored(rawStatus: string): boolean {
-  return rawStatus[0] !== "D" && rawStatus !== "AA" && !rawStatus.includes("U");
+  return rawStatus[0] !== "D" && !isUnmerged(rawStatus);
 }
 
 /**
@@ -117,20 +122,15 @@ export async function checkDiscard(
     };
   }
 
-  // git restore runs before git clean. An ignore file it writes back changes
-  // which files git clean removes: one that was ignored when the person asked
-  // would go, or an untracked one would stay.
-  const ignoreFiles = asked.tracked
-    .filter(
-      ({ rawStatus, path }) =>
-        rawStatus[1] !== " " && foldName(posix.basename(path)) === foldName(".gitignore"),
-    )
-    .map(({ path }) => path);
-  if (ignoreFiles.length > 0 && fresh.size > 0) {
+  // git clean runs before git restore, and git restore stops at an unmerged
+  // file before it restores anything: the untracked paths would be gone and
+  // nothing else done.
+  const unmerged = asked.tracked.filter(({ rawStatus }) => isUnmerged(rawStatus));
+  if (unmerged.length > 0 && fresh.size > 0) {
     return {
-      reason: "ignore_file_changed",
-      paths: ignoreFiles,
-      message: `"${ignoreFiles[0]}" has changes and decides which untracked files Git leaves alone. Nothing was discarded. Discard the change of "${ignoreFiles[0]}" on its own first, then look at the list again and discard the rest.`,
+      reason: "unresolved_conflict",
+      paths: unmerged.map(({ path }) => path),
+      message: `"${unmerged[0].path}" has a merge conflict, so nothing was discarded: resolve the conflict first, or discard the other files without it.`,
     };
   }
 

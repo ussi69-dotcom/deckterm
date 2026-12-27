@@ -26,7 +26,6 @@ release candidate.
 - Discard of an untracked folder that has a Git repository deeper inside is refused, with the repository's name, before anything is removed. Before, everything around the repository was deleted and the answer said that the folder was gone. When ignored files stay in a folder, the answer of `POST /api/git/discard` names it in `kept`, not among the discarded paths.
 - Discard on a disk that takes upper and lower case, or two forms of an accented letter, for the same name: a symbolic link that leads nowhere is now found in the way under its other spelling too, and Discard is refused as for any other link there.
 - Discard with several paths finds untracked folders also where the repository's own setting `status.showUntrackedFiles` hides them; before, it restored the changed files and said nothing about the folder. With per-user isolation that setting still counts.
-- Discard of a changed `.gitignore` together with untracked files is refused before anything is changed, with the advice to discard the change of the ignore file first. Before, the restored file changed which files were removed: an ignored one could go, or an untracked one stay.
 - Settings: opening the page no longer saves the default folder again each time. A folder that you type or pick is saved as before.
 - Terminals: after a restart of the server, a terminal whose session cannot be opened yet says so at once and waits for it. Before, it said "Reconnecting" for a minute first. While the server is still bringing the session back, the page tries again after 3 seconds, at most twice, and only then every 30 seconds.
 - Terminals: after a restart of the server, or when the connection comes back, the scrollback no longer holds the old lines twice. Somebody who had scrolled back with a mouse stays about where they were reading. What the terminal shows after a reconnect is what tmux keeps of the session (10,000 lines unless set otherwise), as after a reload of the page; older lines that only the page still held are gone then.
@@ -43,6 +42,7 @@ release candidate.
 - While an account is turned off, the page no longer sends requests that the server refuses for the GPU figures, for the close of a terminal's tab, from the Git panel and the IDE's Source Control, and for the editor tabs of an earlier visit. A saved Settings tab no longer comes back in IDE mode, and the number of waiting sessions leaves the browser tab's title.
 - Sessions list: a refusal that says why, for example that your account is turned off, is shown as that sentence alone, without "Failed to load sessions" before it.
 - Signing out also forgets the order of the terminal tabs that the browser kept.
+- Discard of a changed ignore file together with untracked files removes the files that the list showed and leaves the ignored ones alone, also when the ignore file is one that the Git setting `core.excludesFile` names. Before, the ignore file was restored first and changed which files were removed. When the second half of a Discard fails, the message says what was already removed.
 
 ## [1.0.0-rc.22] - 2026-12-27
 
