@@ -20,7 +20,8 @@ export type DiscardRefusal = {
     | "nested_repository"
     | "staged_deletion"
     | "unresolved_conflict"
-    | "intent_to_add";
+    | "intent_to_add"
+    | "only_staged";
   /** What the refusal is about, as git status writes it: a folder ends with a slash. */
   paths: string[];
   /** One sentence for the person; it names the first of the paths. */
@@ -40,6 +41,24 @@ function isUnmerged(rawStatus: string): boolean {
  */
 function isIntentToAdd(rawStatus: string): boolean {
   return /[ARC]/.test(rawStatus[1] ?? "") && !isUnmerged(rawStatus);
+}
+
+/**
+ * Whether all changes of a tracked entry are staged: the file on the disk is
+ * the one in the index, and git restore has nothing to do. A staged deletion
+ * is not one of them, because the route brings its file back.
+ */
+export function isOnlyStaged(rawStatus: string): boolean {
+  return rawStatus[1] === " " && rawStatus !== "D ";
+}
+
+/** The refusal when a request names nothing but such entries. */
+export function onlyStagedRefusal(paths: string[]): DiscardRefusal {
+  return {
+    reason: "only_staged",
+    paths,
+    message: `The changes of "${paths[0]}" are staged, so nothing was discarded: unstage them first, then discard.`,
+  };
 }
 
 /**

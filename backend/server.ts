@@ -742,6 +742,8 @@ import {
   checkDiscard,
   entriesToDiscard,
   foldersLeft,
+  isOnlyStaged,
+  onlyStagedRefusal,
   placesOf,
   repositoryInside,
   stagedInPlaceOf,
@@ -22917,7 +22919,8 @@ export function createWebApp(
   // which is what the panel's Untracked rows ask for: a staged deletion and a
   // new file at its path are two rows with one path.
   // `kept` in the answer: untracked folders of which something stayed
-  // (ignored files); they are not among the discarded ones.
+  // (ignored files); they are not among the discarded ones. `staged`: files
+  // that were left because all their changes are staged.
   app.post("/api/git/discard", async (c) => {
     const body = await readJsonObjectBody(c.req);
     const { cwd, paths, confirm } = body;
@@ -22967,10 +22970,18 @@ export function createWebApp(
     // from the index, so `restore --worktree` would reject it.
     // An untracked file asked for by its own path is only removed: the
     // tracked files that status lists below its name are not touched.
-    const entries = entriesToDiscard(
+    const named = entriesToDiscard(
       paths,
       parseGitStatusPorcelainZ(status.output).entries,
     ).filter(({ rawStatus }) => body.untracked !== true || rawStatus === "??");
+    // Changes that are all staged stay as they are, and the answer says so.
+    const staged = named
+      .filter(({ rawStatus }) => isOnlyStaged(rawStatus))
+      .map(({ path }) => path);
+    const entries = named.filter(({ rawStatus }) => !isOnlyStaged(rawStatus));
+    if (staged.length > 0 && entries.length === 0) {
+      return c.json({ error: "Discard refused", ...onlyStagedRefusal(staged) }, 409);
+    }
     for (const { rawStatus, path } of entries) {
       (rawStatus === "??" ? untracked : tracked).push(path);
     }
@@ -23119,6 +23130,7 @@ export function createWebApp(
         ok: true,
         discarded: { tracked, untracked: removed },
         ...(kept.length > 0 ? { kept } : {}),
+        ...(staged.length > 0 ? { staged } : {}),
       });
     } catch (err) {
       await discardChange.failed();

@@ -1488,6 +1488,42 @@ test("discard of a file added with git add -N is refused as a whole, so its text
   expect(await kindAt(join(top, "new.txt"))).toBe("nothing");
 });
 
+// Of a file whose changes are all staged the disk and the index are the same,
+// so git restore has nothing to do there.
+test("discard of changes that are all staged is refused, and beside other paths they are named as left", async () => {
+  const { rename } = await import("node:fs/promises");
+  const top = await patternRepo("all-staged", ["a.txt", "b.txt", "both.txt", "old.txt"]);
+  await changeFiles(top, ["a.txt", "both.txt"]);
+  await writeFile(join(top, "new.txt"), "new\n");
+  await rename(join(top, "old.txt"), join(top, "moved.txt"));
+  await git(top, "add", "-A");
+  await writeFile(join(top, "both.txt"), "changed again\n");
+  await writeFile(join(top, "b.txt"), "changed\n");
+  await writeFile(join(top, "fresh.txt"), "fresh\n");
+  for (const path of ["a.txt", "new.txt", "moved.txt"]) {
+    const data = await refusedDiscard(top, [path]);
+    expect({ reason: data.reason, paths: data.paths, message: data.message }).toEqual({
+      reason: "only_staged",
+      paths: [path],
+      message: `The changes of "${path}" are staged, so nothing was discarded: unstage them first, then discard.`,
+    });
+  }
+  const res = await post("/api/git/discard", { cwd: top, paths: ["."], confirm: true });
+  expect({ status: res.status, answer: await res.json() }).toEqual({
+    status: 200,
+    answer: {
+      ok: true,
+      // Of both.txt the change that is not staged is gone.
+      discarded: { tracked: ["b.txt", "both.txt"], untracked: ["fresh.txt"] },
+      staged: ["a.txt", "moved.txt", "new.txt"],
+    },
+  });
+  expect(await readFile(join(top, "both.txt"), "utf8")).toBe("changed\n");
+  expect(await git(top, "status", "--porcelain")).toBe(
+    "M  a.txt\nM  both.txt\nR  old.txt -> moved.txt\nA  new.txt\n",
+  );
+});
+
 test("foldersLeft names the folders that are still there, the same with and without per-user isolation, and lists a folder once", async () => {
   const { mkdir } = await import("node:fs/promises");
   const { foldersLeft } = await import("./git-discard-check");
