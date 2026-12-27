@@ -598,6 +598,20 @@ test("discard restores beside a file whose name differs only in case, where the 
   expect(await readFile(join(top, "DOCS"), "utf8")).toBe("text of its own\n");
 });
 
+test("discard restores beside a link that leads nowhere and differs only in case, where the disk tells them apart", async () => {
+  const { symlink } = await import("node:fs/promises");
+  const top = await movedDocsRepo("way-case-link");
+  await symlink("nowhere", join(top, "DOCS"));
+  const res = await post("/api/git/discard", {
+    cwd: top,
+    paths: ["docs/guide.md"],
+    confirm: true,
+  });
+  expect(res.status).toBe(200);
+  expect(await readFile(join(top, "docs/guide.md"), "utf8")).toBe("committed\n");
+  expect(await kindAt(join(top, "DOCS"))).toBe("link");
+});
+
 test("discard of an untracked link in the place of a tracked folder removes only the link", async () => {
   const { symlink } = await import("node:fs/promises");
   const top = await movedDocsRepo("way-remove-link");
@@ -808,9 +822,21 @@ async function fakeVolume(tree: FakeFolder, tellsApart: boolean) {
         ...about(entry),
       }));
     },
+    // Follows a link, and the made-up links lead nowhere.
     statPath: async (_root: string, path: string) => {
       asked.push(path);
-      return about(find(path));
+      const entry = find(path);
+      if (entry === "symlink") throw new FsExecError("not_found", "no such entry");
+      return about(entry);
+    },
+    // Looks at the entry itself and refuses to describe a link.
+    identity: async (_root: string, path: string) => {
+      asked.push(path);
+      const entry = find(path);
+      if (entry === "symlink") {
+        throw new FsExecError("escape_denied", "final component is a symlink");
+      }
+      return { ...about(entry), dev: "1", ino: "1", uid: 1, gid: 1, size: "0", mtimeNs: "0" };
     },
   };
   const check = (...tracked: Array<[rawStatus: string, path: string]>) =>
@@ -852,6 +878,20 @@ test("checkDiscard finds what is in the way under another spelling, where the di
   expect((await check([" D", "p\u0159\u00edloha/a"]))?.paths).toEqual([
     "p\u0159\u00edloha".normalize("NFD"),
   ]);
+});
+
+test("checkDiscard sees that a link to nowhere under another spelling is not the tracked name, the same with and without per-user isolation", async () => {
+  const { mkdir, symlink } = await import("node:fs/promises");
+  const { checkDiscard, executors } = await discardChecks();
+  await mkdir(join(allowedRoot, "way-dead-link"));
+  await symlink("nowhere", join(allowedRoot, "way-dead-link/DOCS"));
+  for (const fx of executors) {
+    expect(
+      await checkDiscard(fx, allowedRoot, "way-dead-link", {
+        tracked: [{ rawStatus: " D", path: "docs/guide.md" }],
+      }),
+    ).toBeNull();
+  }
 });
 
 test("checkDiscard walks on into a real folder under another spelling", async () => {

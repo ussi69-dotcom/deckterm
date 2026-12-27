@@ -82,13 +82,13 @@ export function entriesToDiscard<Entry extends { rawStatus: string; path: string
  * Some disks keep the spelling of a name but find it under another one too
  * (upper and lower case, or two Unicode forms of a letter). There a file
  * "DOCS" is in the way of docs/guide.md although no "docs" is listed. So when
- * only another spelling is listed, statPath is asked once whether the tracked
- * one is there. One case is missed: without per-user isolation statPath says
- * "not there" for a link that leads nowhere, so on such a disk a dead link
- * under another spelling counts as free.
+ * only another spelling is listed, the disk is asked once whether the tracked
+ * one is there: through statPath, or through identity when a link is among
+ * the listed ones, because statPath may follow a link and says "not there"
+ * for one that leads nowhere.
  */
 export async function checkDiscard(
-  fx: Pick<FsExecutor, "list" | "statPath">,
+  fx: Pick<FsExecutor, "list" | "statPath" | "identity">,
   root: string,
   top: string,
   asked: {
@@ -145,11 +145,17 @@ export async function checkDiscard(
     if (!names) {
       names = await spellingsOf(folder, part);
       if (names.length > 0) {
+        const link = names.some((name) => entries.get(name) === "symlink");
         try {
-          await fx.statPath(root, fromRoot(place));
+          if (link) await fx.identity(root, fromRoot(place));
+          else await fx.statPath(root, fromRoot(place));
         } catch (err) {
-          throwUnlessMissing(err);
-          names = []; // this disk tells the spellings apart
+          // identity refuses to describe a link or a special file: it is there.
+          const code = (err as { code?: string } | null)?.code;
+          if (!link || (code !== "escape_denied" && code !== "not_regular")) {
+            throwUnlessMissing(err);
+            names = []; // this disk tells the spellings apart
+          }
         }
       }
       found.set(place, names);
