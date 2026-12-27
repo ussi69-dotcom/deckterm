@@ -1567,6 +1567,28 @@ test("commit-files lists what a merge commit changed against its first parent", 
   // A commit that changed nothing still lists nothing.
   expect(await filesOf("HEAD")).toEqual([]);
   expect(await filesOf("HEAD~4")).toEqual([]);
+
+  // Where git cannot read the range to the first parent, the answer is git's
+  // reason, not an empty list.
+  const failureOf = async () => {
+    const res = await app.fetch(
+      new Request(
+        `http://deckterm.test/api/git/commit-files?${new URLSearchParams({ cwd: top, commit: merge })}`,
+      ),
+    );
+    expect(res.status).toBe(400);
+    return ((await res.json()) as any).message;
+  };
+  // A file with the name of the range.
+  const sameName = join(top, `${merge}^1..${merge}`);
+  await writeFile(sameName, "");
+  expect(await failureOf()).toContain("both revision and filename");
+  await rm(sameName);
+  expect(await filesOf(merge)).toEqual(["M a.txt", "A side.txt"]);
+  // A first parent whose object is gone.
+  const parent = (await git(top, "rev-parse", `${merge}^1`)).trim();
+  await rm(join(top, ".git", "objects", parent.slice(0, 2), parent.slice(2)));
+  expect(await failureOf()).toContain("Invalid revision range");
 });
 
 test("commit-files returns the real names of files whose names git prints in quotes", async () => {
@@ -1905,6 +1927,10 @@ test("show says 'File not found at commit' only when git says so of the path", a
   // The side before the first commit, and a commit that is not there.
   expect(await show("HEAD~1", "a.txt")).toEqual([404, "Commit not found"]);
   expect(await show("no-such-branch", "a.txt")).toEqual([404, "Commit not found"]);
+  // git has other words for a full id than for a short one.
+  for (const id of ["1234567890".repeat(4), "12345678"]) {
+    expect(await show(id, "a.txt")).toEqual([404, "Commit not found"]);
+  }
 
   const { mkdir } = await import("node:fs/promises");
   const plain = join(allowedRoot, "show-no-repository");

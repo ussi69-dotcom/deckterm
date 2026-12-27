@@ -7349,11 +7349,22 @@ function gitFatalMessage(stderr: string): string {
   return stderr.replace(/^(?:(?:warning: |hint: )[^\n]*\n|\r?\n)+/, "");
 }
 
-// Whether git says that what it was asked for is not there: a commit or, for
-// `git show <commit>:<path> --`, the commit or the file (the same words).
-function gitRevisionMissing(stderr: string): boolean {
-  return /^fatal: (?:invalid object name|bad revision|ambiguous argument) '/.test(
+// Whether git says that a name it was asked for leads to nothing: a commit or,
+// for `git show <commit>:<path> --`, the commit or the file (the same words).
+// "ambiguous argument" alone is not that: git also says it of a revision that
+// is the name of a file in the work tree.
+function gitRevisionUnknown(stderr: string): boolean {
+  return /^fatal: (?:(?:invalid object name|bad revision) '|ambiguous argument '[\s\S]*': unknown revision )/.test(
     gitFatalMessage(stderr),
+  );
+}
+
+// The same, or a range whose full commit id is not there: git takes any full
+// id as a name and fails only when it reads the commit.
+function gitRevisionMissing(stderr: string): boolean {
+  return (
+    gitRevisionUnknown(stderr) ||
+    gitFatalMessage(stderr).startsWith("fatal: Invalid revision range ")
   );
 }
 
@@ -22699,9 +22710,10 @@ export function createWebApp(
     if (res.ok && !res.output) {
       // diff-tree prints nothing for a merge commit: ask for the difference
       // to its first parent. A first commit without a file has no parent to
-      // name; its empty list stands.
+      // name; its empty list stands. (The root helper allows no "--" after the
+      // range, so a file of that very name makes git refuse: a failure.)
       const merged = await gitChangedFiles(g.git, `${commit}^1..${commit}`);
-      if (merged.ok || !gitRevisionMissing(merged.stderr)) res = merged;
+      if (merged.ok || !gitRevisionUnknown(merged.stderr)) res = merged;
     }
     if (!res.ok) {
       return c.json(
