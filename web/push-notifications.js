@@ -25,6 +25,9 @@ function subscriptionKeyMismatch(subscription, publicKey) {
 // yet renewed, so a renewal that failed is retried on the next load.
 const RENEW_PENDING_KEY = "deckterm.push.renewPending";
 
+// How long a sign-out waits for push to be switched off on this device.
+const SIGN_OUT_LIMIT_MS = 2000;
+
 class PushNotificationManager {
   constructor({ windowRef, navigatorRef, fetchImpl, onChange } = {}) {
     this.windowRef =
@@ -164,7 +167,11 @@ class PushNotificationManager {
     });
     if (!response.ok) {
       const body = await response.json().catch(() => ({}));
-      throw new Error(body?.error || "Could not save this push subscription.");
+      const error = new Error(
+        body?.error || "Could not save this push subscription.",
+      );
+      error.reason = body?.reason;
+      throw error;
     }
   }
 
@@ -211,12 +218,18 @@ class PushNotificationManager {
       }
       if (this.subscription) {
         // Heal a server row lost to a restore or database rollback.
-        await this.persistSubscription(this.subscription);
+        try {
+          await this.persistSubscription(this.subscription);
+        } catch (error) {
+          if (error?.reason !== "endpoint_conflict") throw error;
+          // The subscription is another account's: this browser gives it up,
+          // and the person signed in now switches push on with a press.
+          await this.subscription.unsubscribe().catch(() => false);
+          this.subscription = null;
+        }
         this.setRenewPending(false);
-        this.setState("enabled");
-      } else {
-        this.setState("ready");
       }
+      this.setState(this.subscription ? "enabled" : "ready");
     } catch (error) {
       this.setState(
         "error",
@@ -303,6 +316,20 @@ class PushNotificationManager {
       );
       return false;
     }
+  }
+
+  // Signing out: this device stops showing the person's notifications, and
+  // they switch push on again after signing back in. Never rejects, and never
+  // takes longer than `limitMs`.
+  async disableForSignOut(limitMs = SIGN_OUT_LIMIT_MS) {
+    this.setRenewPending(false);
+    if (!this.supported() || this.state === "unavailable") return;
+    let timer = null;
+    const limit = new Promise((resolve) => {
+      timer = setTimeout(resolve, limitMs);
+    });
+    await Promise.race([this.disable(), limit]);
+    clearTimeout(timer);
   }
 
   async setEnabled(enabled) {

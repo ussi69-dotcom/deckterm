@@ -8146,10 +8146,12 @@ class TerminalManager {
   // the address the answer names: the issuer's sign-out page, which brings the
   // browser back to /auth/signed-out. Only an http(s) address is followed;
   // without one the browser goes to /auth/signed-out itself. A 401 means the
-  // session had already ended, which is signed out too.
+  // session had already ended, which is signed out too. Push goes off on this
+  // device first, while the server still knows whose it is.
   async signOut() {
     if (this.signingOut) return;
     this.signingOut = true;
+    await this.pushNotifications?.disableForSignOut?.();
     let res = null;
     try {
       res = await fetch("/api/auth/logout", {

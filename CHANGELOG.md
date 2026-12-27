@@ -31,6 +31,7 @@ release candidate.
 - Terminals: after a restart of the server, a terminal whose session cannot be opened yet says so at once and waits for it. Before, it said "Reconnecting" for a minute first. While the server is still bringing the session back, the page tries again after 3 seconds, at most twice, and only then every 30 seconds.
 - Terminals: after a restart of the server, or when the connection comes back, the scrollback no longer holds the old lines twice. Somebody who had scrolled back with a mouse stays about where they were reading. What the terminal shows after a reconnect is what tmux keeps of the session (10,000 lines unless set otherwise), as after a reload of the page; older lines that only the page still held are gone then.
 - Compose: the recent messages of the sheet belong to the person who wrote them. They are shown again only while the same person is signed in.
+- Push notifications: signing out switches them off on this device, so the next person on the browser does not get them; switch them on again after signing back in. A browser whose push registration belongs to another account shows the switch as off, ready to be switched on, instead of an error.
 
 ## [1.0.0-rc.22] - 2026-12-27
 
