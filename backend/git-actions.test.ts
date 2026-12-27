@@ -749,6 +749,84 @@ test("discard is refused at the path of a staged deletion when the request does 
   expect(await readFile(join(top, "a.txt"), "utf8")).toBe("changed\n");
 });
 
+test("discard of a staged deletion brings the file back", async () => {
+  const top = await patternRepo("staged-deletion-back", ["docs/deep/guide.md", "notes.txt", "a.txt"]);
+  await git(top, "rm", "-q", "docs/deep/guide.md", "notes.txt");
+  await writeFile(join(top, "a.txt"), "changed\n");
+  await writeFile(join(top, "fresh.txt"), "fresh\n");
+  const one = await post("/api/git/discard", { cwd: top, paths: ["notes.txt"], confirm: true });
+  expect({ status: one.status, answer: await one.json() }).toEqual({
+    status: 200,
+    answer: { ok: true, discarded: { tracked: ["notes.txt"], untracked: [] } },
+  });
+  expect(await readFile(join(top, "notes.txt"), "utf8")).toBe("committed\n");
+  expect(await git(top, "status", "--porcelain")).toBe(
+    " M a.txt\nD  docs/deep/guide.md\n?? fresh.txt\n",
+  );
+  // Together with other paths, also untracked ones.
+  const all = await post("/api/git/discard", { cwd: top, paths: ["."], confirm: true });
+  expect(all.status).toBe(200);
+  expect(await readFile(join(top, "docs/deep/guide.md"), "utf8")).toBe("committed\n");
+  expect(await git(top, "status", "--porcelain")).toBe("");
+});
+
+test("discard of a staged deletion is refused while the file is still there, also when git ignores it", async () => {
+  const top = await patternRepo("staged-deletion-kept", ["local.cfg", "a.txt"]);
+  await writeFile(join(top, "local.cfg"), "of its own\n");
+  await git(top, "rm", "-q", "--cached", "local.cfg");
+  await writeFile(join(top, ".git/info/exclude"), "local.cfg\n");
+  const data = await refusedDiscard(top, ["local.cfg"]);
+  expect({ reason: data.reason, paths: data.paths, message: data.message }).toEqual({
+    reason: "path_in_the_way",
+    paths: ["local.cfg"],
+    message:
+      '"local.cfg" is still there although its deletion is staged, so nothing was discarded: unstage the deletion to have Git track the file again.',
+  });
+  expect(await readFile(join(top, "local.cfg"), "utf8")).toBe("of its own\n");
+  expect(await git(top, "status", "--porcelain")).toBe("D  local.cfg\n");
+});
+
+test("discard of a staged deletion is refused when something else is staged in its place", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  // git would take the other one out of the index to make room, and its text
+  // is nowhere else once its file is gone.
+  const top = await patternRepo("staged-deletion-replaced", ["docs/guide.md", "place"]);
+  await git(top, "rm", "-q", "docs/guide.md", "place");
+  await writeFile(join(top, "docs"), "staged one\n");
+  await mkdir(join(top, "place"));
+  await writeFile(join(top, "place/new.txt"), "staged two\n");
+  await git(top, "add", "docs", "place/new.txt");
+  await rm(join(top, "docs"));
+  await rm(join(top, "place"), { recursive: true });
+  for (const [path, other] of [["docs/guide.md", "docs"], ["place", "place/new.txt"]]) {
+    const data = await refusedDiscard(top, [path]);
+    expect({ reason: data.reason, paths: data.paths, message: data.message }).toEqual({
+      reason: "path_in_the_way",
+      paths: [other],
+      message: `"${other}" is staged in the place of "${path}", so nothing was discarded: commit or unstage "${other}" first.`,
+    });
+  }
+  expect(await git(top, "show", ":docs")).toBe("staged one\n");
+  expect(await git(top, "show", ":place/new.txt")).toBe("staged two\n");
+});
+
+test("discard of a staged deletion whose file cannot be written back says that the deletion is no longer staged", async () => {
+  if (process.getuid?.() === 0) return; // root may write everywhere
+  const { chmod } = await import("node:fs/promises");
+  const top = await patternRepo("staged-deletion-shut", ["docs/guide.md", "docs/other.md"]);
+  await git(top, "rm", "-q", "docs/guide.md");
+  await chmod(join(top, "docs"), 0o500);
+  try {
+    const res = await post("/api/git/discard", { cwd: top, paths: ["docs/guide.md"], confirm: true });
+    const data = (await res.json()) as any;
+    expect({ status: res.status, error: data.error }).toEqual({ status: 400, error: "Git restore failed" });
+    expect(data.message).toStartWith("Only a part was done (the deletion is no longer staged): ");
+  } finally {
+    await chmod(join(top, "docs"), 0o700);
+  }
+  expect(await git(top, "status", "--porcelain")).toBe(" D docs/guide.md\n");
+});
+
 test("discard of an untracked folder named as a folder removes it beside the staged deletion of a file of that name", async () => {
   const { mkdir } = await import("node:fs/promises");
   const top = await patternRepo("staged-deletion-folder", ["place", "a.txt"]);
@@ -845,8 +923,15 @@ test("checkDiscard finds what is in the way, the same with and without per-user 
     [" M", "real/below", []],
     // A link at the path itself is the change being discarded.
     [" T", "link", []],
+    // A staged deletion is brought back only to a free place.
+    ["D ", "real/a", []],
+    ["D ", "real/empty", []],
+    ["D ", "real/file", ["real/file"]],
+    ["D ", "link", ["link"]],
+    ["D ", "real/below", ["real/below/"]],
+    ["D ", "real/file/a", ["real/file"]],
     // Nothing git would write back: gone from the index, or unmerged.
-    ["D ", "real/below", []],
+    ["DU", "real/file/a", []],
     ["UD", "real/file/a", []],
     ["DD", "real/file/a", []],
     ["AA", "real/file/a", []],

@@ -742,7 +742,9 @@ import {
   checkDiscard,
   entriesToDiscard,
   foldersLeft,
+  placesOf,
   repositoryInside,
+  stagedInPlaceOf,
   untrackedMode,
   type DiscardRefusal,
 } from "./git-discard-check";
@@ -22908,8 +22910,9 @@ export function createWebApp(
   // POST /api/git/discard { cwd, paths: string[], confirm: true, untracked? }
   // Destructive: confirm is required by contract; untracked files are removed
   // via `git clean` (restore can't touch them), tracked via `git restore`
-  // after it. When the second step fails, `discarded` in the refusal says what
-  // the first one removed.
+  // after it; a staged deletion is unstaged first and so comes back.
+  // When a later step fails, `discarded` in the answer says
+  // what the clean removed.
   // untracked: true means the untracked files at the paths and nothing else,
   // which is what the panel's Untracked rows ask for: a staged deletion and a
   // new file at its path are two rows with one path.
@@ -23014,6 +23017,29 @@ export function createWebApp(
         parseGitStatusPorcelainZ(inside.output).entries.map(({ path }) => path),
       );
     }
+    // The last look at a staged deletion that is to be brought back.
+    const deleted = entries
+      .filter(({ rawStatus }) => rawStatus === "D ")
+      .map(({ path }) => path);
+    if (!refusal && deleted.length > 0) {
+      const around = await runGit(g.git, [
+        "status",
+        "--porcelain",
+        "-z",
+        "--",
+        ...gitPathspecs(g.git.ctx.kind, placesOf(deleted)),
+      ]);
+      if (!around.ok) {
+        return c.json(
+          { error: "Git status failed", message: around.stderr.trim() },
+          400,
+        );
+      }
+      refusal = stagedInPlaceOf(
+        deleted,
+        parseGitStatusPorcelainZ(around.output).entries,
+      );
+    }
     if (refusal) return c.json({ error: "Discard refused", ...refusal }, 409);
     // The counts come from the status read above, before anything changes.
     const discardChange = await beginPanelChange(c, "git.discard", g.rootId, {
@@ -23052,32 +23078,42 @@ export function createWebApp(
         kept = await foldersLeft(fx, g.git.root, g.git.reldir, folders);
       }
       const removed = untracked.filter((path) => !kept.includes(path));
-      if (tracked.length > 0) {
+      const done = untracked.length > 0 ? ["the untracked files were removed"] : [];
+      // A staged deletion is unstaged first; its file is then written back
+      // like any other one that is missing.
+      for (const [side, files] of [
+        ["--staged", deleted],
+        ["--worktree", tracked],
+      ] as const) {
+        if (files.length === 0) continue;
         const res = await runGit(g.git, [
           "restore",
-          "--worktree",
+          side,
           "--",
-          ...gitPathspecs(g.git.ctx.kind, tracked),
+          ...gitPathspecs(g.git.ctx.kind, files),
         ]).catch((err) => {
-          if (untracked.length === 0) throw err;
+          if (done.length === 0) throw err;
           return { ok: false, stderr: "git could not be run again" };
         });
         if (!res.ok) {
           await discardChange.failed();
           const reason = res.stderr.trim();
-          if (untracked.length === 0) {
-            return c.json({ error: "Git restore failed", message: reason }, 400);
-          }
           return c.json(
             {
               error: "Git restore failed",
-              message: `Only a part was done (the untracked files were removed): ${reason}`,
-              discarded: { tracked: [], untracked: removed },
+              message:
+                done.length > 0
+                  ? `Only a part was done (${done.join(", ")}): ${reason}`
+                  : reason,
+              ...(untracked.length > 0
+                ? { discarded: { tracked: [], untracked: removed } }
+                : {}),
               ...(kept.length > 0 ? { kept } : {}),
             },
             400,
           );
         }
+        if (side === "--staged") done.push("the deletion is no longer staged");
       }
       return c.json({
         ok: true,

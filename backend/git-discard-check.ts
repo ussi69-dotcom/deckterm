@@ -34,12 +34,13 @@ function isUnmerged(rawStatus: string): boolean {
 }
 
 /**
- * Whether git has something to write back for this status entry. An entry
- * that is gone from the index has no content there, and an unmerged one is
- * refused by git itself before it restores anything.
+ * Whether git has something to write back for this status entry. For a staged
+ * deletion that is the last commit's file, once the route has unstaged the
+ * deletion. An unmerged entry is refused by git itself before it restores
+ * anything.
  */
 function canBeRestored(rawStatus: string): boolean {
-  return rawStatus[0] !== "D" && !isUnmerged(rawStatus);
+  return rawStatus === "D " || (rawStatus[0] !== "D" && !isUnmerged(rawStatus));
 }
 
 /**
@@ -107,8 +108,8 @@ export async function checkDiscard(
     untracked?: string[];
   },
 ): Promise<DiscardRefusal | null> {
-  // A staged deletion has nothing to write back, and git restore fails on its
-  // path. The panel lists the new file at that path in a row of its own; a
+  // With something new at the path of a staged deletion nobody can tell which
+  // of the two is meant. The panel lists the new file in a row of its own; a
   // request from there names untracked files only and brings no tracked entry.
   const fresh = new Set(asked.untracked);
   const replaced = asked.tracked
@@ -236,14 +237,24 @@ export async function checkDiscard(
         );
         break;
       }
-      // The path itself. A folder there is in the way of a file only when the
-      // status says that the file is gone (D) or became something else (T): a
+      // The path itself. A file whose deletion is staged may still be there,
+      // with text that is nowhere else (kept, and ignored from now on).
+      const gone = rawStatus === "D ";
+      if (gone && kind !== "dir") {
+        blocking.set(
+          onDisk,
+          `"${onDisk}" is still there although its deletion is staged, so nothing was discarded: unstage the deletion to have Git track the file again.`,
+        );
+        break;
+      }
+      // A folder there is in the way of a file only when the status says
+      // that the file is gone (D) or became something else (T): a
       // submodule is rightly a folder and is listed as modified. An empty
       // folder holds nothing that could be lost. Anything but a folder at
       // this very path is the change the person discards.
       if (
         kind === "dir" &&
-        /[DT]/.test(rawStatus[1] ?? "") &&
+        (gone || /[DT]/.test(rawStatus[1] ?? "")) &&
         (await entriesOf(place)).size > 0
       ) {
         blocking.set(
@@ -283,6 +294,39 @@ export async function checkDiscard(
       reason: "nested_repository",
       paths: nested,
       message: `"${nested[0].slice(0, -1)}" is a Git repository of its own, so Discard does not remove it. Delete it in Files if you no longer need it.`,
+    };
+  }
+  return null;
+}
+
+const foldersAbove = (path: string): string[] =>
+  path.split("/").slice(0, -1).map((_, i, parts) => parts.slice(0, i + 1).join("/"));
+
+/** The paths whose status stagedInPlaceOf() needs: the deleted ones and every folder above them. */
+export function placesOf(deleted: string[]): string[] {
+  return [...new Set(deleted.flatMap((path) => [...foldersAbove(path), path]))];
+}
+
+/**
+ * The refusal when something else is staged in the place of a staged deletion:
+ * a file where a folder above it was, or files below its own path. Unstaging
+ * the deletion would take them out of the index without a word, and the index
+ * may hold their only copy. `listed` is the status of placesOf(`deleted`).
+ */
+export function stagedInPlaceOf(
+  deleted: string[],
+  listed: Array<{ rawStatus: string; path: string }>,
+): DiscardRefusal | null {
+  const gone = new Set(deleted);
+  const above = new Map(deleted.flatMap((path) => foldersAbove(path).map((at) => [at, path])));
+  for (const { rawStatus, path } of listed) {
+    if (/[ ?D]/.test(rawStatus[0])) continue;
+    const replaced = above.get(path) ?? foldersAbove(path).find((at) => gone.has(at));
+    if (replaced === undefined) continue;
+    return {
+      reason: "path_in_the_way",
+      paths: [path],
+      message: `"${path}" is staged in the place of "${replaced}", so nothing was discarded: commit or unstage "${path}" first.`,
     };
   }
   return null;

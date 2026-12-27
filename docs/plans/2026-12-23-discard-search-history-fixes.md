@@ -27,6 +27,10 @@ any git write):
   the deletion stays staged. Without it nobody can tell which of the two is meant, and the request is refused.
   That refusal is for a path that fits both rows: the folder's own path with its slash (`x/` while the deletion of the
   file `x` is staged) fits the folder only, so the folder is removed and the deletion stays staged.
+- A staged deletion with nothing at its path is brought back: the route unstages the deletion and restores the file. When
+  the file is still there (kept, and perhaps ignored by git), or when something else is staged in its place (a file
+  where its folder was, or files below its own path), the request is refused, because the text of the one or the other
+  may be nowhere else.
 - `git clean` runs first and `git restore` after it. An ignore file that is written back (a `.gitignore` at any depth, or
   a tracked file that `core.excludesFile` names) would change what `git clean` removes or keeps, so the rules on the
   disk, by which the person's list was made, decide. When the clean fails, nothing is restored. When the restore fails
