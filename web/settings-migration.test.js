@@ -268,14 +268,23 @@ function sharedBrowser(old = OLD_KEYS) {
   const storage = fakeStorage({ ...old, other: "kept" });
   const people = {};
   const puts = [];
-  const visit = async (who, { failGet = false, failPut = false } = {}) => {
-    const mine = (people[who] ||= {});
+  // `prepare` gets the loaded store and `as(name)`, which signs another
+  // person in; `failReread` fails every read after the page's first.
+  const visit = async (who, { failGet = false, failPut = false, failReread = false, prepare = null } = {}) => {
+    let reads = 0;
+    const as = (name) => {
+      who = name;
+      people[who] ||= {};
+    };
+    as(who);
     const store = createSettingsStore({
       storage,
       scheduler: { schedule: () => 1, cancel() {} },
       fetchImpl: async (_url, options = {}) => {
         const put = options.method === "PUT";
-        if (put ? failPut : failGet) return new Response("{}", { status: 503 });
+        if (!put) reads += 1;
+        const mine = people[who];
+        if (put ? failPut : failGet || (failReread && reads > 1)) return new Response("{}", { status: 503 });
         if (put) {
           puts.push(who);
           Object.assign(mine, JSON.parse(options.body).settings);
@@ -292,6 +301,7 @@ function sharedBrowser(old = OLD_KEYS) {
     );
     page.settingsStore = store;
     await store.load();
+    prepare?.(store, as);
     await page.runSettingsMigration();
     return store;
   };
@@ -353,6 +363,35 @@ test("a save that failed keeps the old keys for the next page load", async () =>
   const browser = sharedBrowser();
   await browser.visit("ann", { failPut: true });
   expect(browser.oldKeys()).toHaveLength(2);
+});
+
+test("the old keys go only when the server confirms the move for the person it started with", async () => {
+  // The flush resolved, but nothing was saved.
+  const unsaved = sharedBrowser();
+  await unsaved.visit("ann", {
+    prepare: (store) => {
+      store.flush = async () => {};
+    },
+  });
+  expect(unsaved.puts).toEqual([]);
+  expect(unsaved.oldKeys()).toHaveLength(2);
+  // It was saved, but the server does not answer the question.
+  const unanswered = sharedBrowser();
+  await unanswered.visit("ann", { failReread: true });
+  expect(unanswered.people.ann["settings.migratedV1"]).toBe(true);
+  expect(unanswered.oldKeys()).toHaveLength(2);
+  // Meanwhile the store works for somebody whose settings were moved before.
+  const other = sharedBrowser();
+  other.people.ben = { "settings.migratedV1": true };
+  await other.visit("ann", {
+    prepare: (store, as) => {
+      store.flush = async () => {
+        as("ben");
+        await store.reidentify();
+      };
+    },
+  });
+  expect(other.oldKeys()).toHaveLength(2);
 });
 
 test("a turned-off account's page keeps the old keys: nothing was saved", async () => {

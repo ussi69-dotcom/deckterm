@@ -10526,6 +10526,7 @@ class TerminalManager {
       }
       return;
     }
+    const owner = this.settingsStore.owner;
     const result = window.SettingsMigration.migrateLegacySettings(
       storage,
       this.settingsStore,
@@ -10546,8 +10547,15 @@ class TerminalManager {
       // remotely without the values it certifies.
       if (!result.alreadyMigrated) this.settingsStore.set(flagKey, true);
       await this.settingsStore.flush();
-      // A turned-off account's flush saves nothing.
-      if (!this.settingsStore.writesStopped) removeOldKeys();
+      // A flush can resolve without having saved them (a turned-off account, a
+      // store that was emptied meanwhile), so the server is asked. The
+      // function runs only on its answer; without one nothing is confirmed.
+      let confirmed = false;
+      await this.settingsStore.refresh(flagKey, (_local, server) => {
+        confirmed = server === true;
+        return server;
+      });
+      if (confirmed && this.settingsStore.owner === owner) removeOldKeys();
     } catch {
       // A failed flush leaves the flag unset; the next load+migration retries.
     }
