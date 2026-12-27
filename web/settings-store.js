@@ -19,13 +19,16 @@
 //
 // The localStorage copy is shared by everyone who uses this browser, so it
 // never holds the two lists: they are left out when the copy is written and
-// when it is read.
+// when it is read. Beside the settings it holds the owner tag of the person
+// it was made for (COPY_OWNER_FIELD), which is never a setting.
 //
 // The owner: every answer of /api/settings carries an opaque `owner` tag.
 // Every successful answer goes through one check (load, the flush's read,
 // refresh, the answer of a PUT): the first one that names an owner sets it, a
-// different one stops the store. The tag lives in memory only and is sent
-// with every PUT. A stopped store drops everything pending and queued, removes
+// different one stops the store. The tag is sent with every PUT, and no PUT
+// goes out before an answer has named the owner: a flush without one first
+// reads the settings, and a read that fails leaves the changes queued for the
+// next try. A stopped store drops everything pending and queued, removes
 // the lists from its cache, calls `onOwnerChanged` once, and every flush from
 // then on rejects with an error whose code is "settings_owner_changed",
 // without a request. One exception, the page's own: when it has just
@@ -36,8 +39,16 @@
 // While the owner is unknown (the first load got no usable answer) a list
 // change is not taken (set/setRebased return false). The store then tries the
 // load again in the background (5 s, 15 s, 30 s, then every 60 s, at most 10
-// tries); a try that succeeds checks the owner and takes the two lists (only
-// them) into the cache, a refused try stops the retries.
+// tries); a try that succeeds checks the owner, takes the two lists (only
+// them) into the cache and sends what waited, a refused try stops the retries.
+//
+// Until then the cache shows the browser's copy, whoever is signed in. The
+// answer that names the owner decides about it. The copy was made for the same
+// person: everything stays, and their changes are sent. It was made for
+// another person, or does not say for whom: the cache becomes the server's
+// settings, every change made on top of that copy is dropped, not sent, and
+// `onCopyReplaced` is called once, so that the page shows the new values.
+// Without a copy nothing of anybody was shown, and the changes are sent.
 //
 // A first load that is refused (401 or 403, a turned-off account for example)
 // holds every write back as well: nothing is sent until an answer names an
@@ -76,6 +87,8 @@
 // or notice says why.
 
 const SETTINGS_CACHE_STORAGE_KEY = "deckterm.settings.cache.v1";
+// In the browser's copy: the owner tag of the person it was made for.
+const COPY_OWNER_FIELD = "deckterm.copyOwner";
 const PERSON_PRIVATE_SETTINGS_KEYS = Object.freeze([
   "palette.savedCommands",
   "workspace.recentFolders",
@@ -143,6 +156,7 @@ function createSettingsStore({
   scheduler = null,
   debounceMs = SETTINGS_FLUSH_DEBOUNCE_MS,
   onOwnerChanged = null,
+  onCopyReplaced = null,
   onSettingsFull = null,
   onWriteRefused = null,
 } = {}) {
@@ -164,6 +178,10 @@ function createSettingsStore({
   let flushInFlight = null;
   let loaded = false;
   let owner = null;
+  // The cache shows the browser's copy, and no answer has named an owner yet;
+  // copyOwner is whose copy it is, null when it does not say.
+  let copyShown = false;
+  let copyOwner = null;
   // The first load was refused, and no answer has named an owner since.
   let loadRefused = false;
   let ownerChanged = false;
@@ -188,27 +206,33 @@ function createSettingsStore({
   function withoutPrivate(values) {
     const out = { ...values };
     for (const key of PERSON_PRIVATE_SETTINGS_KEYS) delete out[key];
+    delete out[COPY_OWNER_FIELD];
     return out;
   }
 
+  // The browser's copy: { settings, owner }, owner null when it names none.
   function readStorageCache() {
     if (!storage) return null;
     try {
       const raw = storage.getItem(SETTINGS_CACHE_STORAGE_KEY);
       if (!raw) return null;
       const parsed = JSON.parse(raw);
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-        ? withoutPrivate(parsed)
-        : null;
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+      return { settings: withoutPrivate(parsed), owner: parsed[COPY_OWNER_FIELD] || null };
     } catch {
       return null;
     }
   }
 
+  // Not before the first load has ended: until then the cache holds next to
+  // nothing, and the copy may be needed.
   function writeStorageCache() {
-    if (!storage) return;
+    if (!storage || !loaded) return;
+    const copy = withoutPrivate(cache);
+    const tag = owner ?? (copyShown ? copyOwner : null);
+    if (tag) copy[COPY_OWNER_FIELD] = tag;
     try {
-      storage.setItem(SETTINGS_CACHE_STORAGE_KEY, JSON.stringify(withoutPrivate(cache)));
+      storage.setItem(SETTINGS_CACHE_STORAGE_KEY, JSON.stringify(copy));
     } catch {
       // Quota or privacy-mode failures must never break the caller.
     }
@@ -285,14 +309,34 @@ function createSettingsStore({
     }
   }
 
+  // The first answer that names an owner decides about the copy shown so far
+  // (see the header); `settings` are that answer's.
+  function settleCopy(settings) {
+    const replaced = copyShown && copyOwner !== owner;
+    copyShown = false;
+    if (replaced) {
+      generation += 1;
+      dropUnsent();
+      cache = { ...settings };
+    }
+    writeStorageCache();
+    if (!replaced || typeof onCopyReplaced !== "function") return;
+    try {
+      onCopyReplaced();
+    } catch {
+      // The page's part must never break the store.
+    }
+  }
+
   // The owner check every successful answer goes through. False when the
-  // store is (now) stopped.
-  function acceptOwner(answerOwner) {
+  // store is (now) stopped. `settings`: the answer's, for a read.
+  function acceptOwner(answerOwner, settings) {
     if (ownerChanged) return false;
     if (typeof answerOwner !== "string" || !answerOwner) return true;
     if (owner === null) {
       owner = answerOwner;
       loadRefused = false;
+      settleCopy(settings);
       return true;
     }
     if (answerOwner === owner) return true;
@@ -335,9 +379,33 @@ function createSettingsStore({
     }, delay);
   }
 
-  // A background try after a first load without a usable answer. It takes
-  // the two lists (only them) into the cache; ordinary keys may hold local
-  // changes made meanwhile and stay as they are.
+  // An answer after a first load without one: it takes the two lists (only
+  // them) into the cache; ordinary keys may hold local changes made meanwhile
+  // and stay as they are. False when the store is (now) stopped.
+  function acceptLateAnswer({ owner: answerOwner, settings }) {
+    if (!acceptOwner(answerOwner, settings)) return false;
+    for (const key of PERSON_PRIVATE_SETTINGS_KEYS) {
+      const server = settings[key];
+      putInCache(key, hasQueue(key) ? applySteps(queue[key], server) : server);
+    }
+    return true;
+  }
+
+  // The read in front of the first write: it names whose settings these are.
+  async function learnOwner() {
+    const { status, body } = await readSettingsAnswer();
+    if (settingsAccountOff()) return;
+    if (isSettingsRefusal(status)) {
+      dropListChanges();
+      throw new Error(`Settings sync refused: HTTP ${status}`);
+    }
+    if (!body) throw new Error(`Settings sync failed: HTTP ${status}`);
+    if (!acceptLateAnswer(body)) throw settingsOwnerChangedError();
+    if (owner === null) throw new Error("Settings sync failed: the answer names no owner");
+    stopRetries();
+  }
+
+  // A background try after a first load without a usable answer.
   async function retryLoad() {
     if (retriesStopped || ownerChanged || !fetchImpl) return;
     let answer;
@@ -357,12 +425,9 @@ function createSettingsStore({
       return;
     }
     stopRetries();
-    if (!acceptOwner(answer.body.owner)) return;
-    for (const key of PERSON_PRIVATE_SETTINGS_KEYS) {
-      const server = answer.body.settings[key];
-      putInCache(key, hasQueue(key) ? applySteps(queue[key], server) : server);
-    }
+    if (!acceptLateAnswer(answer.body)) return;
     loaded = true;
+    if (Object.keys(pending).length) scheduleFlush();
   }
 
   async function load() {
@@ -376,7 +441,7 @@ function createSettingsStore({
     }
     if (answer && answer.body) {
       stopRetries();
-      if (!acceptOwner(answer.body.owner)) {
+      if (!acceptOwner(answer.body.owner, answer.body.settings)) {
         loaded = true;
         writeStorageCache();
         return cache;
@@ -396,7 +461,15 @@ function createSettingsStore({
       stopRetries();
     }
     const fallback = readStorageCache();
-    if (fallback) cache = { ...fallback };
+    if (owner === null) {
+      copyShown = Boolean(fallback);
+      copyOwner = fallback?.owner ?? null;
+    }
+    // Once the owner is known, a copy made for somebody else stays out.
+    if (fallback && (owner === null || fallback.owner === owner)) {
+      cache = fallback.settings;
+      for (const [key, value] of Object.entries(pending)) putInCache(key, value);
+    }
     reapplyQueuedChanges();
     loaded = true;
     if (!refused && owner === null) scheduleRetry();
@@ -480,6 +553,13 @@ function createSettingsStore({
 
   async function performFlush() {
     if (ownerChanged) throw settingsOwnerChangedError();
+    if (owner === null && fetchImpl && (Object.keys(pending).length || Object.keys(queue).some(hasQueue))) {
+      await learnOwner();
+      if (settingsAccountOff()) {
+        dropUnsent();
+        return;
+      }
+    }
     const gen = generation;
     const plain = {};
     for (const [key, value] of Object.entries(pending)) {
@@ -533,8 +613,7 @@ function createSettingsStore({
           }
         }
         if (!Object.keys(entries).length) return;
-        const body = { settings: entries };
-        if (owner) body.owner = owner;
+        const body = { settings: entries, owner };
         if (expectVersions && Object.keys(expectVersions).length) body.expect = expectVersions;
         const response = await fetchImpl("/api/settings", {
           method: "PUT",
@@ -722,13 +801,14 @@ function createSettingsStore({
       return get(key);
     }
     if (!answer.body) return get(key);
-    if (!acceptOwner(answer.body.owner)) return get(key);
+    if (!acceptOwner(answer.body.owner, answer.body.settings)) return get(key);
+    // The copy was replaced: what the caller would merge belongs to it.
+    if (generation !== gen) return get(key);
     const settings = answer.body.settings;
     const server = Object.prototype.hasOwnProperty.call(settings, key)
       ? settings[key]
       : undefined;
     if (isPersonPrivateSetting(key) || hasQueue(key)) {
-      if (generation !== gen) return get(key);
       putInCache(key, hasQueue(key) ? applySteps(queue[key], server) : server);
       writeStorageCache();
       return get(key);

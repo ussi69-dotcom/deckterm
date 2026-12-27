@@ -6962,6 +6962,7 @@ class TerminalManager {
     this.settingsStore =
       window.SettingsStore?.createSettingsStore?.({
         onOwnerChanged: () => this.showSettingsOwnerChanged(),
+        onCopyReplaced: () => this.showReplacedSettings(),
         onSettingsFull: () => this.showSettingsFull(),
         onWriteRefused: (message) => this.showSettingsRefused(message),
       }) || null;
@@ -10610,6 +10611,31 @@ class TerminalManager {
       body: "This browser is now signed in as another person, or your account was changed since this page opened, so this page no longer saves your changes. Reload the page to go on.",
       actions: [{ label: "Reload", run: () => window.location.reload() }],
     });
+  }
+
+  // The first settings load had no answer, so the page showed this browser's
+  // copy, and the server now says that somebody else is signed in than the
+  // person it was made for (web/settings-store.js). The page takes over the
+  // new values, as at its start; only an editor tab with unsaved changes
+  // stays. Nothing here is a change to save.
+  showReplacedSettings() {
+    this._attentionSeen = null;
+    this.setDirectoryValue("", { force: true, persist: false });
+    // No sound is played as a sample.
+    this.notificationSettingsInitialized = false;
+    this.settingsRuntime?.applyAll();
+    this.notificationSettingsInitialized = true;
+    const cwd = this.terminals.get(this.activeId)?.cwd;
+    if (cwd) this.setDirectoryValue(cwd, { force: true, persist: false });
+    this.settingsManager?.renderList?.();
+    if (this.editorTabs) {
+      const unsaved = this.editorTabs.model.state.tabs.filter((tab) =>
+        this.editorTabHandles?.get(window.EditorTabs.tabKey(tab))?.isDirty?.(),
+      );
+      this.setRestoredEditorTabs({ tabs: unsaved, activeKey: null });
+    }
+    this.ideShell?.applyMode();
+    void this.restoreEditorTabs();
   }
 
   // The server refused a settings write because this person's store is full
@@ -17519,7 +17545,10 @@ class TerminalManager {
     // viewport (A4a).
     platformDetector.onChange(() => this.reconcileSurfaceWindowsForViewport());
     void this.settingsReady.then(async () => {
-      window.IdeShell.migrateLayoutState(this.settingsStore);
+      // The version stamp and the empty tab list it seeds are written only
+      // over settings whose owner is known; the next page load does it else.
+      if (this.settingsStore?.owner)
+        window.IdeShell.migrateLayoutState(this.settingsStore);
       // The Explorer can restore directly into a detached floating window on
       // reload, so the surface-window manager must exist BEFORE applyMode() runs
       // enterIde(). ensureSurfaceWindowManager no-ops off-desktop / when absent.
@@ -17585,11 +17614,14 @@ class TerminalManager {
       // Persist descriptors only (never content). Debounced via settingsStore.
       // Also notify the SCM History view so file-scoped (6b) history follows the
       // active editor file when the active tab changes.
+      // Restoring is not a change: tabs that could not be opened again while
+      // the server was away must not be saved as closed.
       onChange: (state) => {
-        this.settingsStore?.set(
-          window.EditorTabs.EDITOR_TABS_KEY,
-          window.EditorTabs.serializeTabs(state),
-        );
+        if (!this.restoringEditorTabs)
+          this.settingsStore?.set(
+            window.EditorTabs.EDITOR_TABS_KEY,
+            window.EditorTabs.serializeTabs(state),
+          );
         this.scmView?.onActiveFileChanged?.();
       },
     });
@@ -17985,6 +18017,7 @@ class TerminalManager {
   // (the editor area must exist); terminal mode leaves the descriptors persisted.
   async restoreEditorTabs() {
     if (!this.editorTabs || !this.isIdeModeActive()) return;
+    const restore = (this.editorTabsRestore = {});
     const raw = this.settingsStore?.get(
       window.EditorTabs.EDITOR_TABS_KEY,
       null,
@@ -17995,7 +18028,23 @@ class TerminalManager {
       restored,
       (tab) => this.canReopenTab(tab),
     );
-    this.editorTabs.restoreState(survived);
+    // A later restore has begun meanwhile: its settings count.
+    if (this.editorTabsRestore !== restore) return;
+    // A tab opened while the server was asked stays, after the restored ones.
+    const { tabKey } = window.EditorTabs;
+    const keys = new Set(survived.tabs.map(tabKey));
+    const open = this.editorTabs.model.state.tabs.filter((tab) => !keys.has(tabKey(tab)));
+    this.setRestoredEditorTabs({ ...survived, tabs: [...survived.tabs, ...open] });
+  }
+
+  // The model tells its hook at once, so the mark covers this one call.
+  setRestoredEditorTabs(state) {
+    this.restoringEditorTabs = true;
+    try {
+      this.editorTabs.restoreState(state);
+    } finally {
+      this.restoringEditorTabs = false;
+    }
   }
 
   // Probe whether a persisted tab can still be opened through the capability
