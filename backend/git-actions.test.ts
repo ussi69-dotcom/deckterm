@@ -1176,6 +1176,44 @@ test("discard says when a part of an untracked folder stayed", async () => {
   expect(await kindAt(join(top, "fresh/skipped/inner/.git"))).toBe("folder");
 });
 
+test("untrackedMode gives the root helper no argument it refuses", async () => {
+  const { untrackedMode } = await import("./git-discard-check");
+  expect(untrackedMode("legacy")).toEqual(["-unormal"]);
+  expect(untrackedMode("brokered")).toEqual([]);
+});
+
+test("discard looks into untracked folders whatever the repository's own status.showUntrackedFiles says", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  for (const mode of ["no", "all", "normal"]) {
+    const top = await patternRepo(`show-untracked-${mode}`, ["a.txt"]);
+    await git(top, "config", "status.showUntrackedFiles", mode);
+    await writeFile(join(top, ".git/info/exclude"), "*.log\n");
+    await writeFile(join(top, "a.txt"), "changed\n");
+    await mkdir(join(top, "out"));
+    await writeFile(join(top, "out/mine.txt"), "mine\n");
+    await git(top, "init", "-q", "-b", "main", "out/repo");
+    const data = await refusedDiscard(top, ["a.txt", "out"]);
+    expect({ mode, reason: data.reason, paths: data.paths }).toEqual({
+      mode,
+      reason: "nested_repository",
+      paths: ["out/repo/"],
+    });
+    expect(await readFile(join(top, "a.txt"), "utf8")).toBe("changed\n");
+    expect(await readFile(join(top, "out/mine.txt"), "utf8")).toBe("mine\n");
+
+    await mkdir(join(top, "fresh"));
+    await writeFile(join(top, "fresh/file.txt"), "fresh\n");
+    await writeFile(join(top, "fresh/keep.log"), "ignored\n");
+    const res = await post("/api/git/discard", { cwd: top, paths: ["fresh"], confirm: true });
+    expect({ mode, status: res.status, answer: await res.json() }).toEqual({
+      mode,
+      status: 200,
+      answer: { ok: true, discarded: { tracked: [], untracked: [] }, kept: ["fresh/"] },
+    });
+    expect(await readFile(join(top, "fresh/keep.log"), "utf8")).toBe("ignored\n");
+  }
+});
+
 test("foldersLeft names the folders that are still there, the same with and without per-user isolation, and lists a folder once", async () => {
   const { mkdir } = await import("node:fs/promises");
   const { foldersLeft } = await import("./git-discard-check");

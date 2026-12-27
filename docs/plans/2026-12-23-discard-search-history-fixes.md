@@ -45,7 +45,9 @@ A `.git` folder that holds only `HEAD`, and a `.git` link that leads nowhere, ar
 the folder: the link's target may only be away for the moment. When a folder lists two names that differ only in case
 or in the Unicode form of their letters and the disk takes one of them for the tracked name, the request is refused,
 because DeckTerm cannot tell which one. With per-user isolation every folder on the way to a tracked path costs one
-call of the root helper, whose request takes one folder.
+call of the root helper, whose request takes one folder. The route tells git to list untracked folders whatever the
+repository's `status.showUntrackedFiles` says, but the root helper does not allow that argument: with per-user
+isolation and the value `no`, untracked paths are not found and the answer does not name them.
 
 ## 2. Search: results lost to DeckTerm's own folder
 

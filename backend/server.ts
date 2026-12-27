@@ -742,6 +742,7 @@ import {
   entriesToDiscard,
   foldersLeft,
   repositoryInside,
+  untrackedMode,
   type DiscardRefusal,
 } from "./git-discard-check";
 import {
@@ -22933,6 +22934,7 @@ export function createWebApp(
       "status",
       "--porcelain",
       "-z",
+      ...untrackedMode(g.git.ctx.kind),
       "--",
       ...gitPathspecs(g.git.ctx.kind, paths),
     ]);

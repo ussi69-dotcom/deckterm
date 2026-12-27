@@ -268,6 +268,16 @@ export async function checkDiscard(
 }
 
 /**
+ * The argument that makes git status list an untracked folder as one entry,
+ * whatever the repository's own status.showUntrackedFiles says: with "no" the
+ * folder is not listed, so nobody would look into it. The root helper of
+ * per-user isolation refuses this argument, so there the setting still counts.
+ */
+export function untrackedMode(kind: "legacy" | "brokered"): string[] {
+  return kind === "brokered" ? [] : ["-unormal"];
+}
+
+/**
  * The refusal when a repository of its own lies somewhere below one of the
  * untracked `folders`: git clean would keep it, remove everything around it
  * and exit 0. `listed` is what `git status -uall` lists below them: every
