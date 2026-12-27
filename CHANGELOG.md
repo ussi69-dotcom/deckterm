@@ -21,6 +21,7 @@ release candidate.
 - Git history: a merge commit lists the files it changed against its first parent. Before, it said "No files".
 - Git: when git cannot read a file at a commit, the answer gives git's own reason. Before, every failure was answered as "File not found at commit".
 - IDE Source Control: Refresh asks again for a history that could not be read. Before, the error stayed until the History section was closed and opened again.
+- Git panel and IDE Source Control: when the stashes cannot be read, the panel says so. Before, it kept the old rows or showed no stashes. Another folder no longer starts with the stashes of the one before.
 
 ## [1.0.0-rc.22] - 2026-12-27
 

@@ -530,6 +530,8 @@ function gitManagerHost() {
     "  async refresh() {",
     "  async loadHistory(cwd, stale) {",
     "  renderStatusFailure(statusData, cwd) {",
+    "  async loadStashes(cwd, stale) {",
+    "  renderStashes() {",
     "  renderHistory() {",
     "  clearTimeline() {",
     "  async showTimeline(path) {",
@@ -569,7 +571,6 @@ function gitManagerHost() {
     "renderFiles",
     "highlightSelectedFile",
     "updateDiffModeUI",
-    "renderStashes",
     "closeOverflowMenu",
   ];
   Object.assign(host, Object.fromEntries(quiet.map((name) => [name, () => {}])), {
@@ -608,6 +609,7 @@ function gitManagerHost() {
     next,
     history: () => host.panel.querySelector("#git-history").innerHTML,
     timeline: () => host.panel.querySelector("#git-timeline").innerHTML,
+    stashes: () => host.panel.querySelector("#git-stashes").innerHTML,
   };
 }
 
@@ -661,6 +663,61 @@ test("app.js: a history answer that holds no list is shown as a failure in the G
     // The stashes are still asked for.
     await next("/api/git/stash", (r) => r.answer({ stashes: [] }));
   }
+});
+
+test("app.js: a failed stash list says so in the Git panel and takes the old rows away", async () => {
+  const { host, next, stashes } = gitManagerHost();
+  const refreshWith = async (action) => {
+    void host.refresh();
+    await next("/api/git/status", (r) => r.answer(statusOf("/old")));
+    await next("/api/git/log", (r) => r.answer({ commits: [] }));
+    await next("/api/git/stash", action);
+  };
+  const failures = [
+    [
+      (r) => r.answer({ error: "Git stash failed", message: "fatal: bad ref" }, 400),
+      "Git stash failed: fatal: bad ref",
+    ],
+    [(r) => r.answer({}), "The server's answer could not be read."],
+    [(r) => r.answer({ stashes: null }), "The server's answer could not be read."],
+    [(r) => r.fail(), "The stashes could not be read."],
+  ];
+  for (const [action, reason] of failures) {
+    await refreshWith((r) =>
+      r.answer({ stashes: [{ index: 0, message: "old stash" }] }),
+    );
+    expect(stashes()).toContain("old stash");
+    expect(stashes()).not.toContain('class="error"');
+
+    await refreshWith(action);
+    expect(stashes()).toContain("The stashes could not be read.");
+    expect(stashes()).toContain(reason);
+    expect(stashes()).toContain('class="error"');
+    expect(stashes()).not.toContain("old stash");
+    expect(host.state.stashes).toEqual([]);
+  }
+  // A repository without a stash shows neither rows nor an error.
+  await refreshWith((r) => r.answer({ stashes: [] }));
+  expect(stashes()).toBe("");
+});
+
+test("app.js: the Git panel never shows the stashes of the folder before", async () => {
+  const { host, next, stashes } = gitManagerHost();
+  void host.refresh();
+  await next("/api/git/status", (r) => r.answer(statusOf("/old")));
+  await next("/api/git/log", (r) => r.answer({ commits: [] }));
+  await next("/api/git/stash", (r) =>
+    r.answer({ stashes: [{ index: 0, message: "old stash" }] }),
+  );
+  expect(stashes()).toContain("old stash");
+
+  host.state.cwd = "/new";
+  void host.refresh();
+  expect(stashes()).toBe("");
+  expect(host.state.stashes).toEqual([]);
+  // Also when the status of the new folder never arrives.
+  await next("/api/git/status?cwd=%2Fnew", (r) => r.fail());
+  expect(stashes()).not.toContain("old stash");
 });
 
 test("app.js: a file timeline answer that holds no list is shown as a failure, not as an empty history", async () => {

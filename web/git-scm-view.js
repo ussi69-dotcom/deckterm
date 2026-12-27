@@ -504,6 +504,7 @@ class GitScmViewController {
         untracked: fileSig(groups.untracked),
         branchList: Array.isArray(branches.list) ? branches.list : [],
         stashes: stashes.map((s) => `${s.index}:${s.message}`),
+        stashesError: gm.state?.stashesError || "",
         collBranches: !!this.collapsed.branches,
         collStashes: !!this.collapsed.stashes,
         collHistory: !!this.collapsed.history,
@@ -902,6 +903,10 @@ class GitScmViewController {
     );
     if (this.collapsed.stashes) {
       body.innerHTML = "";
+      return;
+    }
+    if (gm.state?.stashesError) {
+      body.innerHTML = `<p class="error">${this.esc(gm.state.stashesError)}</p>`;
       return;
     }
     const stashes = gm.state?.stashes || [];

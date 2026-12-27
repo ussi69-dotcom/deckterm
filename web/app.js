@@ -3955,6 +3955,7 @@ class GitManager {
       branches: { current: "", list: [] },
       commits: [],
       stashes: [],
+      stashesError: null, // why the stash list could not be read
       selectedIndex: 0,
       selectedPath: null,
       activePanel: "files", // 'files' | 'history' | 'branches'
@@ -4644,14 +4645,17 @@ class GitManager {
     const generation = ++this._refreshGeneration;
     const stale = () => generation !== this._refreshGeneration;
 
-    // The commit list and the file timeline belong to one folder: another
-    // folder starts with empty ones, not with the rows of the one before.
+    // The commit list, the stashes and the file timeline belong to one folder:
+    // another folder starts with empty ones, not with the rows of the one before.
     if (this.state.historyCwd !== cwd) {
       this.state.historyCwd = cwd;
       this.state.commits = [];
       this.state.historyError = null;
       this.state.historyLoading = true;
+      this.state.stashes = [];
+      this.state.stashesError = null;
       this.renderHistory();
+      this.renderStashes();
       this.clearTimeline();
     }
 
@@ -4735,17 +4739,7 @@ class GitManager {
       await this.loadHistory(cwd, stale);
       if (stale()) return;
 
-      // Fetch stash list (pop/apply/drop UI lives in #git-stashes)
-      const stashRes = await fetch(
-        `/api/git/stash?cwd=${encodeURIComponent(cwd)}`,
-      );
-      const stashData = await stashRes.json();
-      if (stale()) return;
-
-      if (!stashData.error) {
-        this.state.stashes = stashData.stashes || [];
-        this.renderStashes();
-      }
+      await this.loadStashes(cwd, stale);
     } catch (err) {
       console.error("Git refresh error:", err);
       // The history was never asked for: say so instead of loading for ever.
@@ -4788,6 +4782,33 @@ class GitManager {
     this.renderHistory();
   }
 
+  // Asks for the stash list of `cwd` (pop/apply/drop UI lives in
+  // #git-stashes) and shows it, or that it could not be read.
+  async loadStashes(cwd, stale) {
+    let stashes = [];
+    let error = null;
+    const unread = "The stashes could not be read.";
+    try {
+      const res = await fetch(`/api/git/stash?cwd=${encodeURIComponent(cwd)}`);
+      const data = await res.json();
+      if (!res.ok || data.error) {
+        error = `${unread} ${formatGitError(data, "Git stash failed")}`;
+      } else if (Array.isArray(data.stashes)) {
+        stashes = data.stashes;
+      } else {
+        // An answer without a list does not say that there are no stashes.
+        error = `${unread} The server's answer could not be read.`;
+      }
+    } catch (err) {
+      console.error("Git stash list error:", err);
+      error = unread;
+    }
+    if (stale()) return;
+    this.state.stashes = stashes;
+    this.state.stashesError = error;
+    this.renderStashes();
+  }
+
   // The status probe failed. A folder outside any repository is a normal
   // state (calm empty state + "Choose folder"); anything else is a real error.
   // Either way the previous repository's files, history, stashes and branch
@@ -4806,6 +4827,7 @@ class GitManager {
     this.state.historyError = notRepository ? null : this.state.error;
     this.state.historyLoading = false;
     this.state.stashes = [];
+    this.state.stashesError = null;
     this.state.sync = { upstream: null, ahead: 0, behind: 0 };
     this.state.branches.current = "";
     this.state.selectedPath = null;
@@ -5242,6 +5264,10 @@ class GitManager {
   renderStashes() {
     const container = this.panel.querySelector("#git-stashes");
     if (!container) return;
+    if (this.state.stashesError) {
+      container.innerHTML = `<p class="error">${this.escapeHtml(this.state.stashesError)}</p>`;
+      return;
+    }
     const stashes = this.state.stashes || [];
     if (stashes.length === 0) {
       container.innerHTML = "";

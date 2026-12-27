@@ -1161,3 +1161,22 @@ test("the refresh that a changed repository asks for does not ask for the refuse
     global.fetch = ORIGINAL_FETCH;
   }
 });
+
+test("the stashes section says when the stashes could not be read, not 'No stashes'", () => {
+  const { ctl, gm } = makeHistoryCtl({}, null);
+  const body = makeFakeEl();
+  const section = makeFakeEl();
+  ctl.q = (sel) =>
+    ({ ".ide-scm-stashes-body": body, ".ide-scm-stashes": section })[sel] || null;
+  ctl.root = makeFakeEl();
+  ctl.render();
+  expect(body.innerHTML).toContain("No stashes");
+  gm.state.stashesError = "The stashes could not be read. <reason>";
+  ctl.render();
+  expect(body.innerHTML).toContain("The stashes could not be read. &lt;reason&gt;");
+  expect(body.innerHTML).toContain('class="error"');
+  expect(body.innerHTML).not.toContain("No stashes");
+  gm.state.stashesError = null;
+  ctl.render();
+  expect(body.innerHTML).toContain("No stashes");
+});
