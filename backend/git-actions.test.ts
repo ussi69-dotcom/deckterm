@@ -749,6 +749,24 @@ test("discard is refused at the path of a staged deletion when the request does 
   expect(await readFile(join(top, "a.txt"), "utf8")).toBe("changed\n");
 });
 
+test("discard of an untracked folder named as a folder removes it beside the staged deletion of a file of that name", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  const top = await patternRepo("staged-deletion-folder", ["place", "a.txt"]);
+  await git(top, "rm", "-q", "place");
+  await mkdir(join(top, "place"));
+  await writeFile(join(top, "place/mine.txt"), "mine\n");
+  await writeFile(join(top, "a.txt"), "changed\n");
+  // The slash fits the folder only, so there is no question which one is meant.
+  const res = await post("/api/git/discard", { cwd: top, paths: ["place/"], confirm: true });
+  expect(res.status).toBe(200);
+  expect(await res.json()).toEqual({
+    ok: true,
+    discarded: { tracked: [], untracked: ["place/"] },
+  });
+  expect(await kindAt(join(top, "place"))).toBe("nothing");
+  expect(await git(top, "status", "--porcelain")).toBe(" M a.txt\nD  place\n");
+});
+
 test("a discard that names untracked files only leaves the changes of tracked files alone", async () => {
   const top = await patternRepo("untracked-only", ["a.txt"]);
   await writeFile(join(top, "a.txt"), "changed\n");
@@ -1212,6 +1230,65 @@ test("discard looks into untracked folders whatever the repository's own status.
     });
     expect(await readFile(join(top, "fresh/keep.log"), "utf8")).toBe("ignored\n");
   }
+});
+
+// Restoring an ignore file changes what git clean removes after it.
+test("discard is refused when a changed ignore file and an untracked path are in one request", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  // The change ignores keep.log: restored first, git clean would remove it.
+  const more = await patternRepo("ignore-more", ["a.txt", "sub/.gitignore"]);
+  await writeFile(join(more, "sub/.gitignore"), "*.log\n");
+  await mkdir(join(more, "sub/fresh"));
+  await writeFile(join(more, "sub/fresh/file.txt"), "fresh\n");
+  await writeFile(join(more, "sub/fresh/keep.log"), "ignored\n");
+  const kept = await refusedDiscard(more, ["sub/.gitignore", "sub/fresh/"]);
+  expect({ reason: kept.reason, paths: kept.paths, message: kept.message }).toEqual({
+    reason: "ignore_file_changed",
+    paths: ["sub/.gitignore"],
+    message:
+      '"sub/.gitignore" has changes and decides which untracked files Git leaves alone. Nothing was discarded. Discard the change of "sub/.gitignore" on its own first, then look at the list again and discard the rest.',
+  });
+  expect(await readFile(join(more, "sub/.gitignore"), "utf8")).toBe("*.log\n");
+  expect(await readFile(join(more, "sub/fresh/file.txt"), "utf8")).toBe("fresh\n");
+  expect(await readFile(join(more, "sub/fresh/keep.log"), "utf8")).toBe("ignored\n");
+
+  // The change no longer ignores x.log: restored first, git clean would keep it.
+  const less = await patternRepo("ignore-less", ["a.txt"]);
+  await writeFile(join(less, ".gitignore"), "*.log\n");
+  await git(less, "add", ".gitignore");
+  await git(less, "commit", "-q", "-m", "ignore");
+  await rm(join(less, ".gitignore"));
+  await writeFile(join(less, "x.log"), "mine\n");
+  await writeFile(join(less, "a.txt"), "changed\n");
+  for (const paths of [[".gitignore", "x.log"], ["."]]) {
+    const data = await refusedDiscard(less, paths);
+    expect({ reason: data.reason, paths: data.paths }).toEqual({
+      reason: "ignore_file_changed",
+      paths: [".gitignore"],
+    });
+  }
+  expect(await kindAt(join(less, ".gitignore"))).toBe("nothing");
+  expect(await readFile(join(less, "x.log"), "utf8")).toBe("mine\n");
+
+  // On its own, or with other tracked files, it is restored. An ignore file
+  // whose changes are all staged is not written, so it refuses nothing.
+  const alone = await post("/api/git/discard", {
+    cwd: less,
+    paths: [".gitignore", "a.txt"],
+    confirm: true,
+  });
+  expect(alone.status).toBe(200);
+  expect(await readFile(join(less, ".gitignore"), "utf8")).toBe("*.log\n");
+  await writeFile(join(less, ".gitignore"), "*.tmp\n");
+  await git(less, "add", ".gitignore");
+  const staged = await post("/api/git/discard", {
+    cwd: less,
+    paths: [".gitignore", "x.log"],
+    confirm: true,
+  });
+  expect(staged.status).toBe(200);
+  expect(await readFile(join(less, ".gitignore"), "utf8")).toBe("*.tmp\n");
+  expect(await kindAt(join(less, "x.log"))).toBe("nothing");
 });
 
 test("foldersLeft names the folders that are still there, the same with and without per-user isolation, and lists a folder once", async () => {

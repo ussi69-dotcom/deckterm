@@ -26,6 +26,7 @@ release candidate.
 - Discard of an untracked folder that has a Git repository deeper inside is refused, with the repository's name, before anything is removed. Before, everything around the repository was deleted and the answer said that the folder was gone. When ignored files stay in a folder, the answer of `POST /api/git/discard` names it in `kept`, not among the discarded paths.
 - Discard on a disk that takes upper and lower case, or two forms of an accented letter, for the same name: a symbolic link that leads nowhere is now found in the way under its other spelling too, and Discard is refused as for any other link there.
 - Discard with several paths finds untracked folders also where the repository's own setting `status.showUntrackedFiles` hides them; before, it restored the changed files and said nothing about the folder. With per-user isolation that setting still counts.
+- Discard of a changed `.gitignore` together with untracked files is refused before anything is changed, with the advice to discard the change of the ignore file first. Before, the restored file changed which files were removed: an ignored one could go, or an untracked one stay.
 
 ## [1.0.0-rc.22] - 2026-12-27
 

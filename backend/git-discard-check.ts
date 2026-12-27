@@ -15,7 +15,11 @@ import { FsExecError, type DirEntry, type FsExecutor } from "./services/fs-execu
  * the whole request.
  */
 export type DiscardRefusal = {
-  reason: "path_in_the_way" | "nested_repository" | "staged_deletion";
+  reason:
+    | "path_in_the_way"
+    | "nested_repository"
+    | "staged_deletion"
+    | "ignore_file_changed";
   /** What the refusal is about, as git status writes it: a folder ends with a slash. */
   paths: string[];
   /** One sentence for the person; it names the first of the paths. */
@@ -110,6 +114,23 @@ export async function checkDiscard(
       reason: "staged_deletion",
       paths: replaced,
       message: `The deletion of "${replaced[0].replace(/\/$/, "")}" is staged, and something new is at the same path. Nothing was discarded. To delete the new one, use Discard in its row under Untracked. To get the old file back, unstage its deletion first.`,
+    };
+  }
+
+  // git restore runs before git clean. An ignore file it writes back changes
+  // which files git clean removes: one that was ignored when the person asked
+  // would go, or an untracked one would stay.
+  const ignoreFiles = asked.tracked
+    .filter(
+      ({ rawStatus, path }) =>
+        rawStatus[1] !== " " && foldName(posix.basename(path)) === foldName(".gitignore"),
+    )
+    .map(({ path }) => path);
+  if (ignoreFiles.length > 0 && fresh.size > 0) {
+    return {
+      reason: "ignore_file_changed",
+      paths: ignoreFiles,
+      message: `"${ignoreFiles[0]}" has changes and decides which untracked files Git leaves alone. Nothing was discarded. Discard the change of "${ignoreFiles[0]}" on its own first, then look at the list again and discard the rest.`,
     };
   }
 

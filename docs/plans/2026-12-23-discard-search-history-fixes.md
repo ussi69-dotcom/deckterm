@@ -25,9 +25,13 @@ any git write):
 - A deletion that is staged and a new file (or folder) at the same path are two rows of the panel with one path. The
   Untracked row sends `untracked: true`, which limits the request to untracked entries: the new file is removed and
   the deletion stays staged. Without it nobody can tell which of the two is meant, and the request is refused.
+  That refusal is for a path that fits both rows: the folder's own path with its slash (`x/` while the deletion of the
+  file `x` is staged) fits the folder only, so the folder is removed and the deletion stays staged.
+- A changed tracked `.gitignore`, at any depth, together with an untracked path is refused. `git restore` runs first,
+  and the ignore file it writes back would change what `git clean` then removes or keeps.
 - Each of these cases refuses the **whole** request with 409, a reason (`path_in_the_way`, `nested_repository`,
-  `staged_deletion`), the paths and one sentence for the person. Nothing is restored and nothing is removed, also not
-  the other paths of the same request. A look that fails refuses too.
+  `staged_deletion`, `ignore_file_changed`), the paths and one sentence for the person. Nothing is restored and nothing
+  is removed, also not the other paths of the same request. A look that fails refuses too.
 - A requested path that is exactly an untracked file or link means "remove this one". The tracked entries that
   status lists below that name (`docs/guide.md` for the file `docs`) are neither restored nor looked at, unless
   another requested path names them or a folder above them.
@@ -47,7 +51,8 @@ or in the Unicode form of their letters and the disk takes one of them for the t
 because DeckTerm cannot tell which one. With per-user isolation every folder on the way to a tracked path costs one
 call of the root helper, whose request takes one folder. The route tells git to list untracked folders whatever the
 repository's `status.showUntrackedFiles` says, but the root helper does not allow that argument: with per-user
-isolation and the value `no`, untracked paths are not found and the answer does not name them.
+isolation and the value `no`, untracked paths are not found and the answer does not name them. A tracked file that
+`core.excludesFile` names as an ignore file is not recognised as one.
 
 ## 2. Search: results lost to DeckTerm's own folder
 
