@@ -1140,9 +1140,16 @@ describe("opening a session that cannot be restored right now", () => {
       now = 20 * 60_000;
       // An id that somebody made up is kept only up to its first 128 characters.
       await upgrade("n".repeat(300), "dora-sub");
+      const whole = "n".repeat(127) + "o";
+      now = 30 * 60_000;
+      await upgrade(whole, "dora-sub");
+      now = 40 * 60_000;
+      await check(`${whole}p`, "dora-sub");
       expect(rows().slice(1)).toEqual([
         { ...refusal, resource_id: "rs-nobody-recorded", data: { check: true, suppressed: 7 } },
         { ...refusal, resource_id: "n".repeat(128), data: { suppressed: 0 } },
+        { ...refusal, resource_id: whole, data: { suppressed: 0 } },
+        { ...refusal, resource_id: whole, data: { check: true, suppressed: 0 } },
       ]);
     } finally {
       disabledPersonPace.reset();
