@@ -18016,8 +18016,10 @@ class TerminalManager {
   // (deleted / moved / unauthorized) is SILENTLY dropped. Only runs in IDE mode
   // (the editor area must exist); terminal mode leaves the descriptors persisted.
   async restoreEditorTabs() {
-    if (!this.editorTabs || !this.isIdeModeActive()) return;
+    // First of all: every call makes an older restore stale, also one that
+    // then has nothing to do.
     const restore = (this.editorTabsRestore = {});
+    if (!this.editorTabs || !this.isIdeModeActive()) return;
     const raw = this.settingsStore?.get(
       window.EditorTabs.EDITOR_TABS_KEY,
       null,

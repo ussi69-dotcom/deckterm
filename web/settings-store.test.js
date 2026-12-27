@@ -1183,6 +1183,20 @@ test("a replaced copy: the page takes the person's folder, tabs and seen marks, 
   expect(sets).toEqual([]);
 });
 
+test("a replaced copy that ends the IDE mode: a restore still asking the server puts nothing back", async () => {
+  const EditorTabs = require("./editor-tabs.js");
+  const { page, sets } = await editorTabsPage(EditorTabs, { "layout.editorTabs": ANN_TABS });
+  let letGo;
+  page.canReopenTab = () => new Promise((resolve) => (letGo = resolve));
+  const late = page.restoreEditorTabs();
+  page.ideShell.applyMode = () => (page.isIdeModeActive = () => false);
+  page.showReplacedSettings();
+  letGo(true);
+  await late;
+  expect(page.editorTabs.model.state.tabs).toEqual([]);
+  expect(sets).toEqual([]);
+});
+
 // The editor-tab methods of app.js over the real model and a plain store.
 async function editorTabsPage(EditorTabs, settings) {
   const app = await Bun.file(new URL("./app.js", import.meta.url)).text();
