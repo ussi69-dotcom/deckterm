@@ -1374,6 +1374,7 @@ const TRUSTED_ORIGINS = (process.env.TRUSTED_ORIGINS || "")
   .map((origin) => origin.trim())
   .filter(Boolean);
 const DEFAULT_ALLOWED_ROOT = process.env.HOME || "/home/deploy";
+const ALLOWED_ROOTS_ARE_SET = Boolean(process.env.ALLOWED_FILE_ROOTS);
 const ALLOWED_FILESYSTEM_ROOTS = (
   process.env.ALLOWED_FILE_ROOTS || DEFAULT_ALLOWED_ROOT
 )
@@ -5683,6 +5684,10 @@ async function realPathOfSetFolder(folder: string): Promise<string> {
 }
 
 // The allowed roots that exist, each as it is set and with its links resolved.
+// The home folder stands in only for a setting that is empty or not there: when
+// no folder of the setting exists the list is empty, every path is refused, and
+// the next request looks again.
+let noAllowedRootSaid = false;
 async function getAllowedRoots(): Promise<AllowedRoot[]> {
   if (allowedRootsCache) return allowedRootsCache;
   const fs = await import("fs/promises");
@@ -5698,6 +5703,16 @@ async function getAllowedRoots(): Promise<AllowedRoot[]> {
     }
   }
   if (roots.length === 0) {
+    if (ALLOWED_ROOTS_ARE_SET) {
+      // Under per-user isolation people work in the folders given to them.
+      if (!noAllowedRootSaid && !isOsIsolationEnabled(process.env)) {
+        noAllowedRootSaid = true;
+        console.error(
+          "[files] No folder of ALLOWED_FILE_ROOTS exists, so files and terminals are refused until one does and DeckTerm is restarted.",
+        );
+      }
+      return roots;
+    }
     roots.push({ configured: DEFAULT_ALLOWED_ROOT, real: DEFAULT_ALLOWED_ROOT });
   }
   allowedRootsCache = roots;
@@ -5726,13 +5741,13 @@ async function getLinkedHome(): Promise<AllowedRoot | null> {
   if (linkedHomeCache) return linkedHomeCache.home;
   const configured = resolve(DEFAULT_ALLOWED_ROOT);
   const real = await realPathOfSetFolder(configured).catch(() => null);
+  const roots = await getAllowedRealRoots();
   const home =
-    real &&
-    real !== configured &&
-    isWithinAllowedRoots(real, await getAllowedRealRoots())
+    real && real !== configured && isWithinAllowedRoots(real, roots)
       ? { configured, real }
       : null;
-  linkedHomeCache = { home };
+  // Without a root nothing is decided yet (getAllowedRoots looks again).
+  if (roots.length > 0) linkedHomeCache = { home };
   return home;
 }
 

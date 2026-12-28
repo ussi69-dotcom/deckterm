@@ -19,7 +19,7 @@ form; switches take only `1` or `0`. The bounds are in
 | `PORT` | `4174` | HTTP port. The installer picks the first free port from 4173. |
 | `HOST` | `127.0.0.1` | Bind address. Any address that is not loopback needs `TRUSTED_ORIGINS`. |
 | `DECKTERM_STATE_DIR` | `~/.deckterm` of the service account | The state folder: database, setup token file, `runtime.json`, tmux sockets and transcripts, backups, task workspaces. The Files and search panels do not open it, and do not rename, move or delete a folder that holds it. Where it lies inside a git repository (a home folder kept in git), the Git panel works in that repository only while the repository ignores the folder (a line such as `/.deckterm/` in its `.gitignore`) and keeps none of its files. |
-| `ALLOWED_FILE_ROOTS` | the service account's home folder | Folders, separated by commas, that the Files, Git and search panels may use. |
+| `ALLOWED_FILE_ROOTS` | the service account's home folder | Folders, separated by commas, that the Files, Git and search panels and new terminals may use. A folder that is not there is left out. When none of them is there, every path is refused; the home folder stands in only for a setting that is empty or not there. |
 | `DECKTERM_ALLOW_ROOT_FILESYSTEM` | unset | `1` allows `/` itself in `ALLOWED_FILE_ROOTS`; otherwise it is refused. |
 | `TMUX_BACKEND` | unset (off) | `1` keeps every terminal in tmux, so sessions survive reconnects and restarts. The installer sets `1`. |
 | `TMUX_SESSION_NAMESPACE` | `p<PORT>` | Name part of DeckTerm's tmux socket and sessions; two instances must differ. Sessions are found by this name: end them before changing it or `PORT`. |
