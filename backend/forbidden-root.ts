@@ -6,8 +6,8 @@
 // echoed: /api/onboarding/env hides them from actors without a filesystem
 // capability, so a denial must not leak them either.
 
-import { stat as fsStat } from "node:fs/promises";
-import { resolve } from "node:path";
+import fsPromises, { stat as fsStat } from "node:fs/promises";
+import { dirname, resolve } from "node:path";
 
 export const ALLOWED_ROOTS_SETTING = "ALLOWED_FILE_ROOTS";
 export const GRANTED_ROOTS_SETTING = "root_grants";
@@ -127,4 +127,118 @@ export async function rejectedPathMayBeMissing(
   } catch {
     return true;
   }
+}
+
+/** An allowed root as it is set (absolute) and with its links resolved. */
+export interface AllowedRoot {
+  configured: string;
+  real: string;
+}
+
+/**
+ * Where a path leads (followPathWay):
+ * - "place": this place inside a root, with every link on the way resolved,
+ *   and whether something is there;
+ * - "leaves": the way goes through a place outside the roots;
+ * - "unknown": a place inside a root could not be looked at (a file in the
+ *   place of a folder, a folder that may not be entered, too many links).
+ */
+export type PathWay =
+  | { kind: "place"; path: string; there: boolean }
+  | { kind: "leaves" }
+  | { kind: "unknown" };
+
+// As many links as Linux follows on one path.
+const MAX_LINKS_ON_THE_WAY = 40;
+
+function isAtOrBelow(path: string, folder: string): boolean {
+  return folder === "/" || path === folder || path.startsWith(`${folder}/`);
+}
+
+/** The names of a path, the last one first. */
+function namesLastFirst(path: string): string[] {
+  return path
+    .split("/")
+    .filter((name) => name !== "" && name !== ".")
+    .reverse();
+}
+
+function defaultReadLink(path: string): Promise<Buffer> {
+  return fsPromises.readlink(path, { encoding: "buffer" });
+}
+
+/**
+ * Follow a path name by name and say whether its way stays in the allowed
+ * roots. A path that leaves them is refused wherever it would end, so the
+ * answer never depends on what is outside: a link is read only strictly
+ * inside a real root, nothing else is looked at anywhere. The folders above a
+ * root are stepped through by name, and a root that is set through links is
+ * replaced by its real path, so neither needs a look.
+ */
+export async function followPathWay(
+  inputPath: string,
+  roots: AllowedRoot[],
+  readLink: (path: string) => Promise<Buffer> = defaultReadLink,
+): Promise<PathWay> {
+  const inside = (path: string) =>
+    roots.some(({ real }) => isAtOrBelow(path, real));
+  const belowARoot = (path: string) =>
+    roots.some(({ real }) => path !== real && isAtOrBelow(path, real));
+  const aboveReal = (path: string) =>
+    roots.some(({ real }) => isAtOrBelow(real, path));
+  const aboveConfigured = (path: string) =>
+    roots.some(({ configured }) => isAtOrBelow(configured, path));
+
+  let place = "/";
+  let links = 0;
+  const ahead = namesLastFirst(resolve(inputPath));
+  while (ahead.length > 0) {
+    const name = ahead.pop() as string;
+    if (name === "..") {
+      // Above a root only as it is set, a folder can itself be a link, and
+      // then ".." does not lead to the folder its name says.
+      if (!inside(place) && !aboveReal(place)) return { kind: "leaves" };
+      place = dirname(place);
+      continue;
+    }
+    const next = place === "/" ? `/${name}` : `${place}/${name}`;
+    if (!belowARoot(next)) {
+      const set = roots.find(({ configured }) => configured === next);
+      if (inside(next)) place = next;
+      else if (set) place = set.real;
+      else if (aboveReal(next) || aboveConfigured(next)) place = next;
+      else return { kind: "leaves" };
+      continue;
+    }
+    let target: Buffer;
+    try {
+      target = await readLink(next);
+    } catch (err: unknown) {
+      const code = (err as { code?: string }).code;
+      if (code === "EINVAL") {
+        place = next; // there, and no link
+        continue;
+      }
+      if (code !== "ENOENT") return { kind: "unknown" };
+      // Nothing is below a name that is not there, so no link is left to
+      // read, and there is no way back up from it.
+      if (ahead.includes("..")) return { kind: "leaves" };
+      return {
+        kind: "place",
+        path: [next, ...ahead.reverse()].join("/"),
+        there: false,
+      };
+    }
+    links += 1;
+    if (links > MAX_LINKS_ON_THE_WAY) return { kind: "unknown" };
+    // A name that is not UTF-8 has no spelling as text: as text it would
+    // name another entry.
+    const text = target.toString("utf8");
+    if (!Buffer.from(text, "utf8").equals(target)) return { kind: "leaves" };
+    if (text.startsWith("/")) place = "/";
+    ahead.push(...namesLastFirst(text));
+  }
+  return inside(place)
+    ? { kind: "place", path: place, there: true }
+    : { kind: "leaves" };
 }
