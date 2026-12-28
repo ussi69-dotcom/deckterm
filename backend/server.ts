@@ -5867,7 +5867,8 @@ async function resolveAllowedPath(
 //     valid root instead of hard-failing terminal creation).
 // Security is preserved: the first existing ancestor is realpath-resolved and
 // checked against the roots, so a missing path whose nearest real ancestor is
-// out of bounds (e.g. /tmp/gone → /tmp) still returns null. Unlike
+// out of bounds (e.g. /tmp/gone → /tmp) still returns null; and a path whose
+// way leaves the roots (wayOfPath) returns null, whatever is there. Unlike
 // resolveAllowedPath this never returns a non-existent path — the result is
 // always a directory the PTY can actually start in.
 async function resolveTerminalStartDir(
@@ -5880,9 +5881,12 @@ async function resolveTerminalStartDir(
   const roots = await getAllowedRealRoots();
   let candidate = resolve(inputPath);
   while (true) {
+    const way = await wayOfPath(candidate);
+    if (way.kind !== "place") return null;
     try {
       const realPath = await fs.realpath(candidate);
-      return !isReservedTrashPath(realPath) &&
+      return realPath === way.path &&
+        !isReservedTrashPath(realPath) &&
         isWithinAllowedRoots(realPath, roots)
         ? realPath
         : null;

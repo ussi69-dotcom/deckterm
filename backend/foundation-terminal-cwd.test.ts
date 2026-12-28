@@ -1,7 +1,7 @@
 import { ApiRequest as Request } from "./test-support/api-request";
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
+import { basename, join } from "node:path";
 
 // Terminal start-dir resolution: a stale/deleted saved cwd (e.g. a
 // `files.defaultCwd` whose directory was later removed) must NOT brick terminal
@@ -102,4 +102,43 @@ test("terminal create falls back to an allowed root for a within-roots-but-delet
   expect(denied.message).toContain("ALLOWED_FILE_ROOTS");
   expect(denied.message.toLowerCase()).toContain("restart");
   expect(denied.message).not.toContain(projectRoot);
+
+  const start = async (cwd: string) => {
+    const res = await app.fetch(
+      new Request("http://deckterm.test/api/terminals", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ cwd, cols: 80, rows: 24 }),
+      }),
+    );
+    return { status: res.status, body: await res.text() };
+  };
+
+  // A folder whose way leaves the allowed roots is refused, and the answer is
+  // the same whether the place outside is there or not: no fallback to a
+  // folder inside. Written out, not joined: join() would take the ".." away.
+  const probe = join(outsideRoot, "probe");
+  const link = join(projectRoot, "link");
+  for (const target of [probe, `${probe}/../../${basename(projectRoot)}`]) {
+    await symlink(target, link);
+    for (const cwd of [link, join(link, "gone")]) {
+      await mkdir(probe);
+      const there = await start(cwd);
+      await rm(probe, { recursive: true });
+      const gone = await start(cwd);
+      expect(there.status).toBe(403);
+      expect(JSON.parse(there.body)).toMatchObject({ reason: "forbidden_root", path: cwd });
+      expect(gone).toEqual(there);
+    }
+    await rm(link);
+  }
+
+  // A link to a folder inside is followed; when that folder is gone, the
+  // terminal starts in the nearest folder that is there, as for any other.
+  await mkdir(join(projectRoot, "work"));
+  await symlink("work", link);
+  expect(JSON.parse((await start(link)).body).cwd).toBe(join(projectRoot, "work"));
+  expect(JSON.parse((await start(join(link, "gone"))).body).cwd).toBe(join(projectRoot, "work"));
+  await rm(join(projectRoot, "work"), { recursive: true });
+  expect(JSON.parse((await start(link)).body).cwd).toBe(projectRoot);
 });
