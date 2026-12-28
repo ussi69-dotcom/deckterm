@@ -1,4 +1,17 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  readlink,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   ALLOWED_ROOTS_SETTING,
   GRANTED_ROOTS_SETTING,
@@ -135,5 +148,50 @@ describe("rejectedPathMayBeMissing", () => {
       await rejectedPathMayBeMissing(undefined as unknown as string, roots, stat),
     ).toBe(false);
     expect(calls).toEqual([]);
+  });
+});
+
+// What the walker below rests on, asked of the real file system through the
+// Bun this checkout names: a change here breaks the walker's answers.
+describe("what the file system says of links and of names that are not UTF-8", () => {
+  let dir = "";
+  // The name that is the one byte 0xFF, which is no UTF-8.
+  const oddName = Buffer.from([0xff]);
+  const inDir = (name: Buffer) => Buffer.concat([Buffer.from(`${dir}/`), name]);
+  const codeOf = (path: string) =>
+    readlink(path, { encoding: "buffer" }).then(
+      () => "a link",
+      (err: { code?: string }) => err.code,
+    );
+
+  beforeAll(async () => {
+    dir = await realpath(await mkdtemp(join(tmpdir(), "way-")));
+    await writeFile(join(dir, "file"), "file");
+    await mkdir(join(dir, "folder"));
+    await writeFile(inDir(oddName), "odd");
+    await symlink(oddName, join(dir, "link"));
+  });
+  afterAll(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  test("reading a link fails with a code of its own for each thing that is no link", async () => {
+    expect(await codeOf(join(dir, "file"))).toBe("EINVAL");
+    expect(await codeOf(join(dir, "folder"))).toBe("EINVAL");
+    expect(await codeOf(join(dir, "gone"))).toBe("ENOENT");
+    expect(await codeOf(join(dir, "file", "below"))).toBe("ENOTDIR");
+    expect(await codeOf(join(dir, "link"))).toBe("a link");
+  });
+
+  test("a path of raw bytes makes a name of raw bytes, and a link's target is read as bytes", async () => {
+    const names = await readdir(dir, { encoding: "buffer" });
+    expect(names.some((name) => Buffer.from(name).equals(oddName))).toBe(true);
+    expect(await readFile(inDir(oddName), "utf8")).toBe("odd");
+    const target = await readlink(join(dir, "link"), { encoding: "buffer" });
+    expect(Buffer.from(target).equals(oddName)).toBe(true);
+  });
+
+  test("realpath gives such a name back as another name", async () => {
+    expect(await realpath(join(dir, "link"))).toBe(join(dir, "\ufffd"));
   });
 });
