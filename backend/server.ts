@@ -5701,7 +5701,28 @@ async function getAllowedRealRoots(): Promise<string[]> {
 // (forbidden-root.ts). Asked before anything else looks at the path, so that
 // no answer depends on what is outside the roots.
 async function wayOfPath(path: string): Promise<PathWay> {
-  return followPathWay(path, await getAllowedRoots());
+  const home = await getLinkedHome();
+  const roots = await getAllowedRoots();
+  return followPathWay(path, home ? [...roots, home] : roots);
+}
+
+// The service's home folder when it is a link into an allowed root. Requests
+// without a folder start there, so this one link outside the roots is known to
+// the walk, as it is for a root that is set through links. It is no root of its
+// own: what it leads to is inside one already.
+let linkedHomeCache: { home: AllowedRoot | null } | null = null;
+async function getLinkedHome(): Promise<AllowedRoot | null> {
+  if (linkedHomeCache) return linkedHomeCache.home;
+  const configured = resolve(DEFAULT_ALLOWED_ROOT);
+  const real = await realpath(configured).catch(() => null);
+  const home =
+    real &&
+    real !== configured &&
+    isWithinAllowedRoots(real, await getAllowedRealRoots())
+      ? { configured, real }
+      : null;
+  linkedHomeCache = { home };
+  return home;
 }
 
 function isWithinAllowedRoots(pathValue: string, roots: string[]): boolean {

@@ -12,6 +12,7 @@ import { basename, join } from "node:path";
 
 const tempDirs: string[] = [];
 const ISOLATED_ENV_KEYS = [
+  "HOME",
   "DECKTERM_STATE_DIR",
   "ALLOWED_FILE_ROOTS",
   "TMUX_BACKEND",
@@ -50,6 +51,12 @@ test("terminal create falls back to an allowed root for a within-roots-but-delet
   const projectRoot = await createTempDir(".deckterm-cwd-root-");
   const outsideRoot = await createTempDir(".deckterm-cwd-outside-");
 
+  // The service's home folder is a link, and the allowed root names the place
+  // it leads to.
+  const linkedHome = join(outsideRoot, "home");
+  await symlink(projectRoot, linkedHome);
+
+  process.env.HOME = linkedHome;
   process.env.DECKTERM_STATE_DIR = stateDir;
   process.env.ALLOWED_FILE_ROOTS = projectRoot;
   process.env.TMUX_BACKEND = "0";
@@ -113,6 +120,13 @@ test("terminal create falls back to an allowed root for a within-roots-but-delet
     );
     return { status: res.status, body: await res.text() };
   };
+
+  // The home folder is where a terminal starts by default, so its own link is
+  // followed; no other link outside the allowed roots is.
+  expect(JSON.parse((await start(linkedHome)).body).cwd).toBe(projectRoot);
+  expect(JSON.parse((await start(join(linkedHome, "gone"))).body).cwd).toBe(projectRoot);
+  await symlink(projectRoot, join(outsideRoot, "other"));
+  expect((await start(join(outsideRoot, "other"))).status).toBe(403);
 
   // A folder whose way leaves the allowed roots is refused, and the answer is
   // the same whether the place outside is there or not: no fallback to a
