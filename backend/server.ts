@@ -8509,7 +8509,7 @@ async function walkScopedFileTree(
 // A repository whose toplevel is the home directory (a dotfiles repo) does not
 // count as a project. Paths with a dot segment are skipped (parity with the
 // walk), and every returned path is lstat'ed (plain files only, never a
-// symlink) and realpath'd back inside the scope root.
+// symlink) in a folder whose way stays inside the scope root (wayOfPath).
 type QuickOpenScopeKind = "git" | "dir" | "home";
 const TREE_GIT_TIMEOUT_MS = 3000;
 const TREE_GIT_MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
@@ -8596,6 +8596,9 @@ async function listGitScopedFiles(
   const isInside = (p: string) => p === base || p.startsWith(`${base}/`);
   const seen = new Set<string>();
   const files: ScopedTreeFile[] = [];
+  // Where each folder of the listing leads, looked up once: git still names
+  // the files of a tracked folder that is a link by now.
+  const folders = new Map<string, PathWay>();
   for (const rel of entries) {
     if (!rel || seen.has(rel)) continue;
     seen.add(rel);
@@ -8612,10 +8615,13 @@ async function listGitScopedFiles(
     }
     const entryPath = join(base, rel);
     try {
-      const entryStat = await lstat(entryPath);
+      const folder = dirname(entryPath);
+      const way = folders.get(folder) ?? (await wayOfPath(folder));
+      folders.set(folder, way);
+      if (way.kind !== "place" || !isInside(way.path)) continue;
+      const real = join(way.path, basename(entryPath));
+      const entryStat = await lstat(real);
       if (!entryStat.isFile()) continue; // symlinks, gitlinks, deleted paths
-      const real = await realpath(entryPath);
-      if (!isInside(real)) continue;
       if (await isReservedStateRealPath(real)) continue;
       files.push({ path: real, relativePath: rel });
     } catch {
@@ -8632,14 +8638,12 @@ async function resolveQuickOpenScope(
   const home = await resolveHomeRealPath();
   const topLevel = await runTreeGit(cwd, ["rev-parse", "--show-toplevel"]);
   if (topLevel.code === 0) {
-    const reported = topLevel.stdout.trim();
-    let gitRoot: string | null = null;
-    try {
-      gitRoot = reported ? await realpath(reported) : null;
-    } catch {
-      gitRoot = null;
-    }
-    if (gitRoot && gitRoot !== home) {
+    // git names the real path. A work tree that the repository's own settings
+    // put elsewhere does not hold the asked folder: it is not looked at.
+    const gitRoot = topLevel.stdout.trim();
+    const holdsCwd =
+      gitRoot === "/" || cwd === gitRoot || (gitRoot !== "" && cwd.startsWith(`${gitRoot}/`));
+    if (holdsCwd && gitRoot !== home) {
       if (gitRoot === cwd) return { kind: "git", root: cwd };
       const allowedTop = await resolveAllowedPath(gitRoot);
       if (allowedTop === gitRoot) {

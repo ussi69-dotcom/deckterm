@@ -8,7 +8,7 @@ import {
   symlink,
   readFile,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import {
   bootstrapFirstAdmin,
   initializeFoundationState,
@@ -299,6 +299,52 @@ test("git scope: a repository toplevel outside every root lists only the allowed
   expect(data.scope).toEqual({ kind: "git", root: innerRoot });
   const relPaths = data.files.map((f: any) => f.relativePath);
   expect(relPaths).toEqual(["inner.txt"]);
+});
+
+test("git scope: what is outside the roots changes nothing in the listing", async () => {
+  const repo = join(allowedRoot, "way");
+  const probe = join(outsideDir, "probe");
+  const listed = async () => {
+    const data = (await (await tree(repo)).json()) as any;
+    return { scope: data.scope, files: data.files.map((f: any) => f.relativePath).sort() };
+  };
+  const bothWays = async () => {
+    await mkdir(join(probe, "sub"), { recursive: true });
+    await writeFile(join(probe, "sub", "tracked.txt"), "outside\n");
+    const there = await listed();
+    await rm(probe, { recursive: true });
+    expect(await listed()).toEqual(there);
+    return there;
+  };
+  await mkdir(join(repo, "folder", "sub"), { recursive: true });
+  await mkdir(join(repo, "real", "sub"), { recursive: true });
+  await writeFile(join(repo, "folder", "sub", "tracked.txt"), "tracked\n");
+  await writeFile(join(repo, "real", "sub", "tracked.txt"), "tracked\n");
+  git(repo, ["init", "-q"]);
+  git(repo, ["add", "-A"]);
+  git(repo, ["commit", "-q", "-m", "init"]);
+  // git still names the files of a tracked folder that is a link now.
+  // Written out, not joined: join() would take the ".." away.
+  for (const target of [probe, `${probe}/../../${basename(allowedRoot)}/way/real`]) {
+    await rm(join(repo, "folder"), { recursive: true });
+    await symlink(target, join(repo, "folder"));
+    expect(await bothWays()).toEqual({
+      scope: { kind: "git", root: repo },
+      files: ["real/sub/tracked.txt"],
+    });
+  }
+  // A link to another folder of the root is followed as before.
+  await rm(join(repo, "folder"));
+  await symlink("real", join(repo, "folder"));
+  expect((await listed()).files).toEqual(["folder/sub/tracked.txt", "real/sub/tracked.txt"]);
+  // The repository's own settings can name a work tree elsewhere: the asked
+  // folder is then listed as a folder without a repository.
+  git(repo, ["config", "core.worktree", probe]);
+  expect(await bothWays()).toEqual({
+    scope: { kind: "dir", root: repo },
+    files: ["real/sub/tracked.txt"],
+  });
+  await rm(repo, { recursive: true });
 });
 
 test("dir scope: a cwd outside any repository walks its own subtree", async () => {
