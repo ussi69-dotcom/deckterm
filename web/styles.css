@@ -5608,7 +5608,7 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .host-monitor-holders-names,
 .host-monitor-holder {
-  grid-template-columns: minmax(72px, 2fr) minmax(0, 5fr) 116px 56px 80px 88px 76px;
+  grid-template-columns: minmax(72px, 2fr) minmax(0, 5fr) 52px 56px 80px 88px 76px;
 }
 
 .host-monitor-holders-names,
@@ -5662,10 +5662,76 @@ body.touch-input-mode .xterm .composition-view.active {
   display: none;
 }
 
-.host-monitor-holders-table .host-monitor-holder-cards {
+/* The server's cards side by side under a holder's row: what it holds stands out, with
+   the figures of now; the others keep their place, dim, so that a glance tells how much
+   of the server it has. */
+.host-monitor-holders-table th[data-part="strip"] {
+  display: none;
+}
+
+.host-monitor-holders-table .host-monitor-holder-strip {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: var(--space-2);
+  margin-top: 2px;
+}
+
+.host-monitor-holder-strip .host-monitor-holder-place {
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 4px;
+  min-width: 0;
+  padding: 6px 10px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--muted);
+}
+
+.host-monitor-holder-strip .host-monitor-holder-place[data-held="true"] {
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  color: var(--text);
+}
+
+.host-monitor-holder-strip .host-monitor-holder-place:hover {
+  border-color: var(--text);
+  text-decoration: none;
+}
+
+.host-monitor-holder-place[data-held="false"] .host-monitor-mark {
+  opacity: 0.5;
+}
+
+.host-monitor-holder-card-busy {
+  margin-left: auto;
+  font-size: var(--type-heading-size);
+  font-weight: var(--weight-strong);
+  line-height: 1.2;
+}
+
+.host-monitor-holder-place-line {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.host-monitor-holder-place-name,
+.host-monitor-holder-place-note {
+  color: var(--muted);
+}
+
+.host-monitor-holder-card-power {
+  margin-left: auto;
+}
+
+.host-monitor-holder-place-note {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.host-monitor-holder-place-note:empty {
+  display: none;
 }
 
 .host-monitor-holder-card,
@@ -5754,14 +5820,14 @@ body.touch-input-mode .xterm .composition-view.active {
    room for the model, the model gets a line of its own. */
 @container host-monitor (min-width: 900px) {
   .host-monitor-holders[data-usage="true"] :is(.host-monitor-holders-names, .host-monitor-holder) {
-    grid-template-columns: minmax(58px, 2fr) minmax(0, 5fr) 112px 50px 72px 82px 66px 34px 104px;
+    grid-template-columns: minmax(58px, 2fr) minmax(0, 5fr) 48px 50px 72px 82px 66px 34px 104px;
     column-gap: 10px;
   }
 }
 
 @container host-monitor (min-width: 720px) and (max-width: 899px) {
   .host-monitor-holders[data-usage="true"] :is(.host-monitor-holders-names, .host-monitor-holder) {
-    grid-template-columns: minmax(0, 1fr) 112px 50px 72px 82px 66px 34px 104px;
+    grid-template-columns: minmax(0, 1fr) 48px 50px 72px 82px 66px 34px 104px;
     column-gap: var(--space-2);
   }
 
@@ -5774,12 +5840,12 @@ body.touch-input-mode .xterm .composition-view.active {
 @container host-monitor (min-width: 1280px) {
   .host-monitor-holders-names,
   .host-monitor-holder {
-    grid-template-columns: minmax(96px, 2fr) minmax(0, 4fr) 116px 56px 96px 88px 76px minmax(0, 7fr);
+    grid-template-columns: minmax(96px, 2fr) minmax(0, 4fr) 52px 56px 96px 88px 76px minmax(0, 7fr);
     column-gap: var(--space-4);
   }
 
   .host-monitor-holders[data-usage="true"] :is(.host-monitor-holders-names, .host-monitor-holder) {
-    grid-template-columns: minmax(80px, 2fr) minmax(0, 4fr) 116px 56px 80px 88px 68px 36px 104px minmax(0, 6fr);
+    grid-template-columns: minmax(80px, 2fr) minmax(0, 4fr) 52px 56px 80px 88px 68px 36px 104px minmax(0, 6fr);
     column-gap: 14px;
   }
 
@@ -5836,7 +5902,7 @@ body.touch-input-mode .xterm .composition-view.active {
     background: var(--surface-3);
   }
 
-  :is(.host-monitor-holders-table, .host-monitor-earlier-table) td:is([data-part="who"], [data-part="model"], [data-part="settings"], [data-part="engine"], [data-part="wrote"]) {
+  :is(.host-monitor-holders-table, .host-monitor-earlier-table) td:is([data-part="who"], [data-part="model"], [data-part="settings"], [data-part="engine"], [data-part="strip"], [data-part="wrote"]) {
     grid-column: 1 / -1;
   }
 
@@ -5848,7 +5914,7 @@ body.touch-input-mode .xterm .composition-view.active {
     text-align: left;
   }
 
-  :is(.host-monitor-holders-table, .host-monitor-earlier-table) td:not([data-part="who"], [data-part="settings"], [data-part="engine"])::before {
+  :is(.host-monitor-holders-table, .host-monitor-earlier-table) td:not([data-part="who"], [data-part="settings"], [data-part="engine"], [data-part="strip"])::before {
     display: block;
     color: var(--muted);
     content: attr(data-label);
@@ -5863,12 +5929,9 @@ body.touch-input-mode .xterm .composition-view.active {
     flex: 1 0 100%;
   }
 
-  .host-monitor-holders-table .host-monitor-holder-cards {
-    gap: 0;
-  }
-
-  .host-monitor-holder-card-memory {
-    margin-left: 0;
+  /* Two beside each other on a phone. */
+  .host-monitor-holders-table .host-monitor-holder-strip {
+    grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
   }
 }
 /* ===== end HOST MONITOR holders ===== */

@@ -796,6 +796,7 @@ describe("who holds the cards", () => {
   const rowsOf = ({ all }) => all("holder");
   const seenText = (el) => (el.children.length ? el.children.filter(({ hidden }) => !hidden).map(seenText).join("") : el.textContent);
   const cells = (row) => row.children.filter(({ hidden }) => !hidden).map(seenText);
+  const placesOf = (row) => row.find("host-monitor-holder-place");
   const lit = (elements) => elements.map((el) => el.dataset.lit === "true");
 
   test("a line in every tile and a row per holder", async () => {
@@ -807,11 +808,11 @@ describe("who holds the cards", () => {
     expect(page.all("tile")[3].getAttribute("aria-label")).toContain(", free.");
     expect(page.one("holders").hidden).toBe(false);
     expect(page.all("holder-head").filter(({ hidden }) => !hidden).map((el) => el.textContent)).toEqual([
-      "Holder", "Model", "Cards", "Memory", "Account", "Container", "Running", "Settings",
+      "Holder", "Model", "Cards", "Memory", "Account", "Container", "Running", "Settings", "Each card",
     ]);
-    expect(rowsOf(page).map(cells)).toEqual([
-      ["vLLM", "example-org/example-model-70b", "●GPU 041 GiB■GPU 140 GiB", "81 GiB", "root", "3f2a9c1d7b4e", "12 min", "port8000"],
-      ["python", "n/a", "▲GPU 26 GiB", "6 GiB", "demoyou", "–", "12 min", ""],
+    expect(rowsOf(page).map((row) => cells(row).slice(0, 8))).toEqual([
+      ["vLLM", "example-org/example-model-70b", "2 of 4", "81 GiB", "root", "3f2a9c1d7b4e", "12 min", "port8000"],
+      ["python", "n/a", "1 of 4", "6 GiB", "demoyou", "–", "12 min", ""],
     ]);
     expect(page.all("holder-own").map((el) => el.hidden)).toEqual([true, false]);
     // The full name where the cell cuts it.
@@ -892,9 +893,37 @@ describe("who holds the cards", () => {
     const page = onServices({ summaries: [held(engine()), held(moved)] });
     await page.open();
     await page.advance(5000);
-    expect(cells(rowsOf(page)[0])[2]).toBe("◆GPU 35 GiB");
+    expect(cells(rowsOf(page)[0])[2]).toBe("1 of 4");
+    expect(placesOf(rowsOf(page)[0]).map(({ dataset }) => dataset.held)).toEqual(["false", "false", "false", "true"]);
+    expect(page.all("holder-card-memory").map((el) => el.textContent)).toEqual(["5 GiB"]);
     expect(cells(rowsOf(page)[0])[7]).toBe("port8001");
     expect(lines(page)[0]).toBe("Free");
+  });
+
+  test("the server's cards side by side under each row: held ones with their figures, the others with who has them", async () => {
+    const busy = gpus.map((gpu, index) => (index < 2 ? { ...gpu, utilPercent: 61 - index, powerW: 310 } : gpu));
+    const later = busy.map((gpu, index) => (index === 1 ? { ...gpu, utilPercent: 12 } : gpu));
+    const list = [engine(), script()];
+    const told = (cards) => reply(200, answer({ gpus: cards, holders: { atMs: START_MS, list } }));
+    const page = onServices({ summaries: [told(busy), told(later)] });
+    await page.open();
+    const [first, second] = rowsOf(page).map(placesOf);
+    expect(first.map(({ dataset }) => dataset.held)).toEqual(["true", "true", "false", "false"]);
+    expect(second.map(({ dataset }) => dataset.held)).toEqual(["false", "false", "true", "false"]);
+    expect(first.map(seenText)).toEqual([
+      "●GPU 061%Memory41 GiBPower310 W",
+      "■GPU 160%Memory40 GiBPower310 W",
+      "▲GPU 2python · demo",
+      "◆GPU 3Free",
+    ]);
+    expect(first[0].getAttribute("aria-label")).toBe("GPU 0, held by it: busy 61%, memory 41 GiB, power 310 W. Opens this card.");
+    expect(first[3].getAttribute("aria-label")).toBe("GPU 3, not held by it: free. Opens this card.");
+    // The next reading changes the figures and nothing else.
+    await page.advance(5000);
+    const after = placesOf(rowsOf(page)[0]);
+    expect(after.every((el, i) => el === first[i])).toBe(true);
+    expect(seenText(after[1])).toBe("■GPU 112%Memory40 GiBPower310 W");
+    expect(after[1].find("host-monitor-fill")[0].style.width).toBe("12%");
   });
 
   test("a holder that ended loses its row and frees its card; the others stay in place", async () => {
@@ -1866,13 +1895,13 @@ describe("runs over time", () => {
         const summaries = [reply(200, answer({ holders: { atMs: START_MS, list: [holding("c:one"), holding("c:zero")] } }))];
         const heads = (page) => page.all("holder-head").filter(({ hidden }) => !hidden).map((el) => el.textContent);
         const used = (page) => page.all("holder").map((row) => ["busy", "energy"].map((name) => part(row, name).textContent));
-        const plain = ["Holder", "Model", "Cards", "Memory", "Account", "Container", "Running", "Settings"];
+        const plain = ["Holder", "Model", "Cards", "Memory", "Account", "Container", "Running", "Settings", "Each card"];
 
         test("beside the running time, for the holder whose run is still going", async () => {
           let count = 0;
           const page = withRuns((rangeS) => runsReply(rangeS, [runOf({ usage: usage({ energyWh: 1500 + 100 * count++ }) })]), { summaries });
           await page.open();
-          expect(heads(page)).toEqual([...plain.slice(0, 7), "Busy", "Energy so far", "Settings"]);
+          expect(heads(page)).toEqual([...plain.slice(0, 7), "Busy", "Energy so far", "Settings", "Each card"]);
           expect(page.one("holders").dataset.usage).toBe("true");
           expect(used(page)).toEqual([["87%", "1.50 kWh"], ["n/a", "n/a"]]);
           expect(part(page.all("holder")[0], "energy").title).toMatch(/^Its cards so far: busy 87% on average, 1\.50 kWh, mean/);
