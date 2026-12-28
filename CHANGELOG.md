@@ -50,6 +50,7 @@ release candidate.
 - Discard on a file whose changes are all staged says that they have to be unstaged first. Before, nothing happened and the answer said that the file was discarded. For API users, `POST /api/git/discard` with several paths names such files in `staged`.
 - IDE Source Control: when Discard is refused, or Git reports a failure, the view says why. Before, the message went to the hidden Git panel and nothing was shown.
 - Monitor: the program that reads the cards no longer stays behind when DeckTerm is ended without a stop (killed, out of memory) under a service manager that ends only the main process. Before, the next start read the cards a second time beside it. This needs `setpriv` (util-linux) on the server; without it the reader works as before.
+- Git panel: the message of an action that failed goes away when the next one works. Before, an old refusal stayed there as if the next action had failed too. After a Discard that failed, the list of changes is read again, because some files may already be removed or restored.
 
 ## [1.0.0-rc.22] - 2026-12-27
 

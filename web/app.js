@@ -4606,6 +4606,9 @@ class GitManager {
         return;
       }
 
+      // It worked: a sentence that an earlier failure left is gone, here and
+      // after the other actions that report nothing of their own.
+      this.showCommitStatus("");
       // Refresh everything
       await this.refresh();
       this.toggleBranches(); // Hide branch list
@@ -5342,6 +5345,7 @@ class GitManager {
         this.showCommitStatus(formatGitError(data, "Stash failed"), "error");
         return;
       }
+      this.showCommitStatus("");
       await this.refresh();
     } catch (err) {
       console.error("Stash action error:", err);
@@ -5405,6 +5409,7 @@ class GitManager {
         if (isGitTopChanged(data)) await this.refresh();
         return;
       }
+      this.showCommitStatus("");
       await this.refresh();
       this.showListedSelectionDiff();
     } catch (err) {
@@ -5449,9 +5454,12 @@ class GitManager {
       if (data.error) {
         const error = formatGitError(data, "Discard failed");
         this.showCommitStatus(error, "error");
-        if (isGitTopChanged(data)) await this.refresh();
+        // Some files may be removed or restored already: the list is read
+        // again, and the sentence does not wait for it.
+        void this.refresh();
         return { ok: false, error };
       }
+      this.showCommitStatus("");
       if (this.state.selectedPath === file.path) {
         this.state.selectedPath = null;
       }
@@ -5459,6 +5467,7 @@ class GitManager {
       return { ok: true };
     } catch (err) {
       console.error("Discard error:", err);
+      void this.refresh();
     }
   }
 
@@ -6060,6 +6069,7 @@ class GitManager {
         return;
       }
 
+      this.showCommitStatus("");
       // Refresh file list
       await this.refresh();
       this.showListedSelectionDiff();
