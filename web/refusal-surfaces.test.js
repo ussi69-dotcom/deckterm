@@ -1435,6 +1435,7 @@ const SHOW_CASES = [
 const NO_FILE = jsonAnswer(404, { error: "File not found at commit" });
 const NO_COMMIT = jsonAnswer(404, { error: "Commit not found" });
 const textAnswer = (content) => jsonAnswer(200, { content });
+const GIT_STATUS = { root: "/x", rootInGrant: true, files: [] };
 
 // Stands in for the show route: `answers` by commit, null = no answer at all.
 function showRoute(answers, asked = []) {
@@ -1500,26 +1501,36 @@ test("Git panel history: a file that is not there at a commit, and the side befo
   expect(asked).toEqual(["old"]);
 });
 
-async function openDiffTabWith(ref, answers, { disk = "disk" } = {}) {
-  const { gitShowSide } = require("./git-error.js");
+// `disk`: the answer of the files route, null = no answer at all. `status`: the
+// Git status the page has for the folder.
+async function openDiffTabWith(ref, answers, { disk = textAnswer("disk"), status = GIT_STATUS } = {}) {
+  const { gitDiskSide, gitShowSide } = require("./git-error.js");
   const show = showRoute(answers);
   const drawn = [];
   const host = { children: [], replaceChildren() { this.children = []; }, appendChild(el) { this.children.push(el); } };
-  const page = buildMethods(["mountEditorDiffTab", "fetchDiffTabSources"], {
+  const notices = [];
+  const asked = [];
+  const page = buildMethods(["mountEditorDiffTab", "fetchDiffTabSources", "gitRepoRoot", "gitRepoRootUnknown"], {
     ...require("./git-scm.js"),
+    notifyGitTopUnknown: () => void notices.push("top unknown"),
+    gitDiskSide,
     gitShowSide,
     console: { error() {} },
-    fetch: async (url) => (url.startsWith("/api/files/content?") ? textAnswer(disk) : show(url)),
+    fetch: async (url) => {
+      if (!url.startsWith("/api/files/content?")) return show(url);
+      asked.push(new URL(url, "http://page.test").searchParams.get("path"));
+      if (!disk) throw new TypeError("Failed to fetch");
+      return disk;
+    },
     document: { createElement: (tag) => ({ tag }) },
     window: {
       EditorTabs: { tabKey: () => "key" },
       gitManager: { renderMergeDiffInto: async (el, ...args) => void drawn.push(args) },
     },
   });
-  page.gitRepoRootUnknown = async () => false;
-  page.gitRepoRoot = async () => "/x";
+  page.gitStatusStore = { getStatus: async () => status };
   await page.mountEditorDiffTab(host, { ref: { cwd: "/x", relPath: "a.txt", ...ref } });
-  return { drawn, shown: host.children.map((el) => [el.tag, el.className, el.textContent]) };
+  return { drawn, notices, asked, shown: host.children.map((el) => [el.tag, el.className, el.textContent]) };
 }
 
 test("IDE diff tab: a side that could not be read is told in place of the diff, in every mode", async () => {
@@ -1556,5 +1567,42 @@ test("IDE diff tab: a file that is not there, and the side before the first comm
   ]) {
     const tab = await openDiffTabWith(ref, answers);
     expect([tab.drawn, tab.shown]).toEqual([[[...sides, "a.txt"]], []]);
+  }
+});
+
+test("IDE diff tab: a file on the disk that could not be read is told in place of the diff", async () => {
+  const noJson = { ok: true, status: 200, json: async () => { throw new SyntaxError("no JSON"); } };
+  for (const [disk, sentence] of [
+    [jsonAnswer(413, { error: "File too large to edit", maxBytes: 1 }), "File too large to edit"],
+    [jsonAnswer(415, { error: "Binary file cannot be edited" }), "Binary file cannot be edited"],
+    [jsonAnswer(400, { error: "Not a file" }), "Not a file"],
+    [jsonAnswer(403, USER_DISABLED), OFF_SENTENCE],
+    [{ ...noJson, ok: false, status: 502 }, "This version of the file could not be read"],
+    [noJson, "The server's answer could not be read."],
+    [null, "Could not reach the server. Check your connection, then try again."],
+  ]) {
+    const tab = await openDiffTabWith({ mode: "working" }, { HEAD: textAnswer("old") }, { disk });
+    expect([tab.drawn, tab.shown]).toEqual([[], [["p", "muted", sentence]]]);
+  }
+});
+
+test("IDE diff tab: a file that was deleted on the disk is an empty side", async () => {
+  const { forbiddenRootDetail } = require("../backend/forbidden-root.ts");
+  const detail = forbiddenRootDetail({ path: "/x/a.txt", subject: "path", mayBeMissing: true });
+  for (const disk of [
+    jsonAnswer(404, { error: "Cannot read file", reason: "not_found" }),
+    jsonAnswer(403, { error: "Forbidden path", reason: "no_matching_root", ...detail }),
+  ]) {
+    const tab = await openDiffTabWith({ mode: "working" }, { HEAD: textAnswer("old") }, { disk });
+    expect([tab.asked, tab.drawn, tab.shown]).toEqual([["/x/a.txt"], [["old", "", "a.txt"]], []]);
+  }
+});
+
+test("IDE diff tab: without a known top folder no file is read, and the tab says so once", async () => {
+  const { GIT_TOP_UNKNOWN_NOTICE } = require("./git-scm.js");
+  for (const status of [{ root: null, rootInGrant: false, rootUnknown: true }, { error: "git status failed" }]) {
+    const tab = await openDiffTabWith({ mode: "working" }, { HEAD: textAnswer("old") }, { status });
+    expect([tab.asked, tab.drawn, tab.notices]).toEqual([[], [], []]);
+    expect(tab.shown).toEqual([["p", "muted", GIT_TOP_UNKNOWN_NOTICE]]);
   }
 });

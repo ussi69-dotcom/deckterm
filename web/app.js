@@ -18139,31 +18139,29 @@ class TerminalManager {
     const cwd = ref.cwd || this.currentCwd || "";
     const relPath = ref.relPath;
     const mode = ref.mode || "working";
-    const showAt = async (commit, options) => {
-      let answer = null;
+    const read = async (url) => {
       try {
-        const params = new URLSearchParams({ cwd, commit, path: relPath });
-        const res = await fetch(`/api/git/show?${params.toString()}`);
-        answer = { status: res.status, body: await res.json().catch(() => null) };
+        const res = await fetch(url);
+        return { status: res.status, body: await res.json().catch(() => null) };
       } catch (err) {
         console.error("Diff side read error:", err);
+        return null;
       }
-      return gitShowSide(answer, options);
+    };
+    const showAt = async (commit, options) => {
+      const params = new URLSearchParams({ cwd, commit, path: relPath });
+      return gitShowSide(await read(`/api/git/show?${params.toString()}`), options);
     };
     // The older side of a first commit, or of a repository without a commit.
     const showBefore = (commit) => showAt(commit, { noCommitIsEmpty: true });
     const worktree = async () => {
-      if (await this.gitRepoRootUnknown(cwd)) {
-        notifyGitTopUnknown();
-        return { text: "" };
-      }
-      const abs = gitTopFilePath(cwd, relPath, await this.gitRepoRoot(cwd));
-      const res = await fetch(
-        `/api/files/content?path=${encodeURIComponent(abs)}`,
+      // No guessed place: a file that is not there would look deleted.
+      const top = await this.gitRepoRoot(cwd);
+      if (!top) return { error: GIT_TOP_UNKNOWN_NOTICE };
+      const abs = gitTopFilePath(cwd, relPath, top);
+      return gitDiskSide(
+        await read(`/api/files/content?path=${encodeURIComponent(abs)}`),
       );
-      if (!res.ok) return { text: "" };
-      const data = await res.json().catch(() => ({}));
-      return { text: typeof data.content === "string" ? data.content : "" };
     };
     if (mode === "staged") {
       // Staged side: the gated /api/git/show route maps "INDEX" → git's :0

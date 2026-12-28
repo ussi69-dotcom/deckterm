@@ -598,8 +598,8 @@ test("the diff's working-tree read says git is busy instead of reading a guessed
   const source = appMethod("  async fetchDiffSource(source, relPath) {");
   expect(source).toContain("if (!abs) {\n        notifyGitTopUnknown();");
   const tab = appMethod("  async fetchDiffTabSources(ref) {");
-  expect(tab).toContain("if (await this.gitRepoRootUnknown(cwd)) {");
-  expect(tab).toContain("notifyGitTopUnknown();");
+  expect(tab).toContain("if (!top) return { error: GIT_TOP_UNKNOWN_NOTICE };");
+  expect(tab).not.toContain("notifyGitTopUnknown");
   expect(appMethod("  async canReopenDiffTab(tab) {")).toContain(
     "if (await this.gitRepoRootUnknown(cwd)) return true;",
   );
