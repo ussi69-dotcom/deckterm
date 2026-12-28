@@ -1824,32 +1824,34 @@ test.describe("the Monitor", () => {
         ]);
       });
 
-      test("a port that several engines had, and two lines of one colour", async ({ page }) => {
+      test("a port that several engines had: a line and a colour for each, and when it ran", async ({ page }) => {
         holders = exampleHolders();
-        // Both on the first card.
-        holders.list[1].cards[0].index = 0;
         engines = [exampleFigures(), exampleFigures({ holderId: "c:example-two", port: 8001 })];
         runs = (rangeS) => {
           const answer = exampleRuns(rangeS);
           const [, first] = answer.runs;
           first.enginePort = 8000;
           first.model = "example-org/old-model";
+          // On the port from before the range on.
+          first.firstSeenS = answer.fromS - 60;
           return answer;
         };
         await open(page);
         await figure(page, "gpus.util").click();
         await showTab(page, "Services");
         const names = tokens(page).locator(".host-monitor-legend-label");
-        await expect(names).toHaveText(["port 8000 · 2 engines", "llama.cpp · example-model-q4.gguf"]);
-        await expect(names.first()).toHaveAttribute(
-          "title",
-          "vLLM · example-org/example-model-70b; vLLM · example-org/old-model",
-        );
+        await expect(names).toHaveText(["vLLM · old-model", "vLLM · example-model-70b", "llama.cpp · example-model-q4.gguf"]);
+        await expect(names.first()).toHaveAttribute("title", "vLLM · example-org/old-model");
         const looks = await tokens(page)
           .locator(".host-monitor-legend-sample")
           .evaluateAll((els) => els.map((el) => [getComputedStyle(el).color, getComputedStyle(el).backgroundImage]));
-        expect(looks[0][0]).toBe(looks[1][0]);
-        expect(looks[0][1]).not.toBe(looks[1][1]);
+        expect(new Set(looks.map(([color]) => color)).size).toBe(3);
+        const row = surface(page).locator(".host-monitor-engine-run");
+        await expect(row).toHaveCount(1);
+        await expect(row.locator('[data-part="who"]')).toHaveText("vLLM · old-model");
+        await expect(row.locator('[data-part="cards"]')).toHaveText("GPU 2");
+        const view = surface(page).locator(".host-monitor-view");
+        expect(await view.evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThan(2);
       });
     });
 

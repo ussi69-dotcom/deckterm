@@ -31,6 +31,7 @@ import {
   concernText,
   engineLine,
   enginePorts,
+  engineRuns,
   eventRows,
   extraPanels,
   groupRows,
@@ -1957,6 +1958,51 @@ describe("the engines' panel", () => {
     test("the chart's lines have the same names", () => {
       const input = chartInput(ENGINE_PANEL, { keys, history, summary: one, runs: answerOf([old("org/a", 16)]), mode: "cards" });
       expect(input.series[0].label).toBe("port 8000 · 2 engines");
+    });
+  });
+
+  describe("engines that followed each other on a port", () => {
+    const key = "engine.8000.out";
+    const minutes = (from, count) => Array.from({ length: count }, (_, i) => at(14, from + i));
+    const drawn = { t: minutes(16, 12), stepS: 60, series: [{ key, avg: [null, 9, 10, 11, 12, null, null, 50, 60, 70, 80, 90] }] };
+    const first = run({ id: "c:a", model: "org/a", enginePort: 8000, firstSeenS: at(14, 18), lastSeenS: at(14, 20, 50), endedAtS: at(14, 21), usage: { tokensOutPerS: 11 } });
+    const second = run({ ...held, id: "c:one", enginePort: 8000, firstSeenS: at(14, 23), cards: [3, 1, 2] });
+    const s = reading([figures()], [vllm]);
+    const input = (runs, more = {}) => chartInput(ENGINE_PANEL, { keys: [key], history: drawn, summary: s, runs: answerOf(runs), mode: "cards", ...more });
+    const shape = ({ series }) => series.map(({ label, values }) => [label, values.map((value, i) => (value === null ? -1 : i)).filter((i) => i >= 0)]);
+
+    test("each has a line of its own with its own steps, and a colour of its own", () => {
+      const { series } = input([first, second]);
+      expect(shape({ series })).toEqual([["vLLM · a", [1, 2, 3, 4]], ["vLLM · example-model-70b", [7, 8, 9, 10, 11]]]);
+      expect(series.map(({ color }) => color)).toEqual(["--chart-gpu-0", "--chart-gpu-1"]);
+      const shown = legendFor(ENGINE_PANEL, { keys: [key], history: drawn, summary: s, runs: answerOf([first, second]) });
+      expect(shown.map(({ text, title }) => [text, title])).toEqual([["n/a", "vLLM · org/a"], ["90 tokens/s", "vLLM · example-org/example-model-70b"]]);
+    });
+
+    test("one that is on the port now and in no run yet has the steps after the last end", () => {
+      expect(shape(input([first]))).toEqual([["vLLM · a", [1, 2, 3, 4]], ["vLLM · example-model-70b", [7, 8, 9, 10, 11]]]);
+    });
+
+    test("steps in which nobody is known on the port keep the port's name", () => {
+      const late = { ...first, firstSeenS: at(14, 20) };
+      expect(shape(input([late, second]))).toEqual([["port 8000", [1, 2]], ["vLLM · a", [3, 4]], ["vLLM · example-model-70b", [7, 8, 9, 10, 11]]]);
+    });
+
+    test("a row for each run whose engine was read, the newest first", () => {
+      const range = { rangeS: 900, fromS: FROM_S, toS: TO_S };
+      const told = (runs, more = {}) => engineRuns(answerOf(runs, more), { keys: [key], history: drawn, summary: s, ...range });
+      const { rows, more } = told([first, second, run({ id: "c:none" })]);
+      expect(rows.map(({ who, cards, to, length, mean, highest }) => [who, cards, to, length, mean, highest])).toEqual([
+        ["vLLM · example-model-70b", "GPU 1 to 3", "still running", "7 min", "n/a", "90 tokens/s"],
+        ["vLLM · a", "GPU 0", rows[1].to, "3 min", "11 tokens/s", "12 tokens/s"],
+      ]);
+      expect(rows[1].place).toEqual({ left: 20, width: 20 });
+      expect(rows.map(({ look }) => look.token)).toEqual(["--chart-gpu-1", "--chart-gpu-0"]);
+      expect(more).toBe(0);
+      const many = Array.from({ length: 15 }, (_, i) => run({ id: `c:${i}`, enginePort: 8000 }));
+      expect([told(many).rows.length, told(many).more]).toEqual([12, 3]);
+      expect(engineRuns(null, { keys: [], history: null, summary: null })).toEqual({ rows: [], more: 0, cut: false });
+      expect(engineRuns(answerOf([first]), { keys: [key], history: null, summary: null, ...range }).rows[0]).toMatchObject({ look: null, highest: "n/a" });
     });
   });
 
