@@ -267,7 +267,7 @@ function terminalStandIn() {
 }
 
 // The part of the page that learns of the account and says so.
-function accountPage({ terminals = [], answers = [], companySignIn = false, extras = {} } = {}) {
+function accountPage({ terminals = [], answers = [], companySignIn = false, extras = {}, globals = {} } = {}) {
   const asked = [];
   const focused = [];
   const documentTitle = { title: "DeckTerm" };
@@ -314,8 +314,11 @@ function accountPage({ terminals = [], answers = [], companySignIn = false, extr
       "updateOverlay",
       "notify",
       "syncPageTitle",
+      "updateAppBadge",
     ],
     {
+      navigator: {},
+      ...globals,
       window: { AccessDenied, WorkspaceLauncher, ReconnectClassify, PageTitle, ToastService: toasts, ...extras },
       document: Object.assign(documentTitle, {
         body,
@@ -536,6 +539,75 @@ test("the GPU group asks nothing while the account is turned off, and goes as af
     poll.refresh();
     await Bun.sleep(1);
     expect([asked, ended]).toEqual([["/api/host/summary"], [null]]);
+  }));
+
+test("the open Monitor asks nothing while the account is turned off, and gets the refusal the server would give", () =>
+  withFreshFlag(async () => {
+    const from = APP.indexOf("async function hostMonitorFetch(");
+    expect(from).toBeGreaterThan(0);
+    const window = { AccessDenied, HostMonitorView: { createHostMonitorView: (options) => options } };
+    const asked = [];
+    const fetch = async (url) => {
+      asked.push(url);
+      return jsonAnswer(200, {});
+    };
+    const hostMonitorFetch = new Function(
+      "window",
+      "fetch",
+      APP.slice(from, APP.indexOf("\n}\n", from) + 2) + "return hostMonitorFetch;",
+    )(window, fetch);
+    const page = buildMethods(["createMonitorView"], {
+      window,
+      fetch,
+      hostMonitorFetch,
+      hostMonitorSignal: () => undefined,
+      document: {},
+    });
+    const view = page.createMonitorView({});
+    const requests = {
+      fetchSummary: [],
+      fetchHistory: [["host.cpu"], 300],
+      fetchHistorySpan: [["host.cpu"], 1, 2],
+      fetchRuns: [300],
+      fetchRun: ["r1"],
+      fetchReads: [],
+      fetchReadsWindow: [1, 2],
+      fetchEvents: [300],
+      fetchEnergy: [[1, 2], [0]],
+      fetchServices: [],
+      fetchService: ["web"],
+      postServicePreview: ["web"],
+      postServiceAct: [{ name: "web", verb: "restart", preview: "p1" }],
+      postQuiet: [true],
+    };
+    // Every request the view is given is in the list above.
+    expect(Object.keys(view).filter((name) => /^(fetch|post)/.test(name)).sort()).toEqual(Object.keys(requests).sort());
+    for (const [name, args] of Object.entries(requests)) {
+      for (const isOff of [false, true]) {
+        AccessDenied.setCallerAccountOff(isOff);
+        asked.length = 0;
+        const res = await view[name](...args);
+        expect([name, isOff, asked.length, res.status]).toEqual([name, isOff, isOff ? 0 : 1, isOff ? 403 : 200]);
+        if (isOff) expect(await res.json()).toEqual(USER_DISABLED);
+      }
+    }
+  }));
+
+test("the app icon's badge goes with the count in the title while the account is turned off", () =>
+  withFreshFlag(async () => {
+    const badges = [];
+    const navigator = {
+      setAppBadge: async (count) => void badges.push(count),
+      clearAppBadge: async () => void badges.push(0),
+    };
+    const { page } = accountPage({ terminals: [terminalStandIn()], answers: [personStatus()], globals: { navigator } });
+    page.updateAppBadge(2);
+    expect(badges).toEqual([2]);
+    await page.noteAccountRefused();
+    expect(badges).toEqual([2, 0]);
+    // The lists that stay on screen are counted again.
+    page.updateAppBadge(2);
+    expect(badges).toEqual([2, 0]);
   }));
 
 test("the browser tab's title counts nobody who waits while the account is turned off", () =>
@@ -1050,6 +1122,23 @@ test("Settings that are open when the page learns of the account are closed: a c
       await page.noteAccountRefused();
       expect([place, closed > 0]).toEqual([place, place !== "nowhere"]);
     }
+  }));
+
+test("a Settings tab that IDE mode holds while the terminals are shown is closed too, and does not come back with it", () =>
+  withFreshFlag(async () => {
+    const { tabKey } = require("./editor-tabs.js");
+    const { page } = accountPage({ answers: [personStatus()], extras: { EditorTabs: { tabKey } } });
+    let closed = 0;
+    page.closeSettings = async () => void closed++;
+    const state = { tabs: [{ type: "file", ref: "/x/a.md" }, { type: "settings" }] };
+    page.editorTabs = {
+      model: { state },
+      closeKey: async (key) => void (state.tabs = state.tabs.filter((tab) => tabKey(tab) !== key)),
+    };
+    await page.noteAccountRefused();
+    expect(state.tabs).toEqual([{ type: "file", ref: "/x/a.md" }]);
+    // Nothing of Settings is on screen: the focus stays where it is.
+    expect(closed).toBe(0);
   }));
 
 test("the Sessions list of a turned-off account says so and asks nothing", () =>

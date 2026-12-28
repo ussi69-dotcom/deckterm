@@ -747,3 +747,35 @@ test("the palette drops a failing git answer from the branches route and asks ag
   await ensure.call(owner, "/work/refused");
   expect(calls.length).toBe(2);
 });
+
+test("the palette reads no branches and no files while the account is turned off, and keeps none from before", async () => {
+  const AccessDenied = require("./access-denied.js");
+  const calls = [];
+  const globals = {
+    fetch: async (url) => {
+      calls.push(url);
+      return new Response("{}", { status: 403 });
+    },
+    window: { AccessDenied, CommandPaletteController: { isGitContextFresh } },
+    COMMAND_PALETTE_TREE_TTL_MS: 30000,
+  };
+  const owner = {
+    commandPaletteGitCache: new Map([["/work/repo", { isGitRepo: true, gitBranches: ["main"], fetchedAt: Date.now() }]]),
+    commandPaletteTreeCache: new Map([["/work/repo", { files: ["a.md"], truncated: false, fetchedAt: Date.now() }]]),
+    unavailableSentence: () => null,
+  };
+  const branches = appMethod("ensureCommandPaletteGitContext", "cwd", { isAsync: true, globals });
+  const files = appMethod("ensureCommandPaletteTreeContext", "cwd", { isAsync: true, globals });
+  AccessDenied.setCallerAccountOff(true);
+  try {
+    expect(await branches.call(owner, "/work/repo")).toEqual({ isGitRepo: false, gitBranches: [], currentGitBranch: "" });
+    expect((await files.call(owner, "/work/repo")).files).toEqual([]);
+    await branches.call(owner, "/work/other");
+    await files.call(owner, "/work/other");
+  } finally {
+    AccessDenied.setCallerAccountOff(false);
+  }
+  expect(calls).toEqual([]);
+  // The rows of an open palette are built from these.
+  expect([owner.commandPaletteGitCache.size, owner.commandPaletteTreeCache.size]).toEqual([0, 0]);
+});

@@ -3306,6 +3306,16 @@ function hostMonitorSignal(signal) {
   return AbortSignal.any?.([signal, deadline]) || signal;
 }
 
+// Every request of the Monitor goes through here. For a turned-off account it
+// is the refusal the server would give, unasked: the view then ends as after it.
+async function hostMonitorFetch(url, options) {
+  if (window.AccessDenied?.callerAccountOff?.()) {
+    const refusal = { error: "DeckTerm account disabled", reason: "user_disabled" };
+    return new Response(JSON.stringify(refusal), { status: 403 });
+  }
+  return fetch(url, options);
+}
+
 // The GPU group beside the load chips (web/host-monitor.js). It sits inside
 // #server-stats and shares the room of the chips; when its width changes the
 // room is shared out again. A new reading writes the tooltips of the chips and
@@ -8187,6 +8197,7 @@ class TerminalManager {
     // What nobody can refresh any more is hidden or greyed (styles.css).
     document.body.dataset.accountOff = "true";
     this.syncPageTitle();
+    this.updateAppBadge(0);
     this.closeOpenSettings();
     if (this.bootstrapPending) return null;
     // The refusal that led here may have put up a toast with the same words.
@@ -8227,14 +8238,18 @@ class TerminalManager {
   // changes that are not saved any more, and lie over the card that says why.
   closeOpenSettings() {
     const sheet = document.getElementById("settings-sheet");
+    const isTab = this.editorTabs?.model.state.tabs.some(
+      (tab) => window.EditorTabs.tabKey(tab) === "settings:global",
+    );
+    const inIde = this.isIdeModeActive();
     const isOpen =
       this.surfaceWindowManager?.isOpen?.("settings") ||
       (sheet && !sheet.classList.contains("hidden")) ||
-      (this.isIdeModeActive() &&
-        this.editorTabs?.model.state.tabs.some(
-          (tab) => window.EditorTabs.tabKey(tab) === "settings:global",
-        ));
+      (inIde && isTab);
     if (isOpen) void this.closeSettings();
+    // IDE mode keeps its tabs while the terminals are shown: this one would
+    // come back with it.
+    if (isTab && !inIde) this.editorTabs.closeKey("settings:global");
   }
 
   stopForDisabledAccount() {
@@ -11451,54 +11466,54 @@ class TerminalManager {
     const options = {
       root,
       fetchSummary: ({ signal } = {}) =>
-        fetch("/api/host/summary", { signal: hostMonitorSignal(signal) }),
+        hostMonitorFetch("/api/host/summary", { signal: hostMonitorSignal(signal) }),
       fetchHistory: (keys, rangeS, { signal } = {}) =>
-        fetch(
+        hostMonitorFetch(
           `/api/host/history?keys=${keys.map(encodeURIComponent).join(",")}&rangeS=${rangeS}`,
           { signal: hostMonitorSignal(signal) },
         ),
       fetchHistorySpan: (keys, fromS, toS, { signal } = {}) =>
-        fetch(
+        hostMonitorFetch(
           `/api/host/history?keys=${keys.map(encodeURIComponent).join(",")}&fromS=${fromS}&toS=${toS}`,
           { signal: hostMonitorSignal(signal) },
         ),
       fetchRuns: (rangeS, { signal } = {}) =>
-        fetch(`/api/host/runs?rangeS=${rangeS}`, {
+        hostMonitorFetch(`/api/host/runs?rangeS=${rangeS}`, {
           signal: hostMonitorSignal(signal),
         }),
       fetchRun: (ref, { signal } = {}) =>
-        fetch(`/api/host/run?ref=${encodeURIComponent(ref)}`, {
+        hostMonitorFetch(`/api/host/run?ref=${encodeURIComponent(ref)}`, {
           signal: hostMonitorSignal(signal),
         }),
       fetchReads: ({ signal } = {}) =>
-        fetch("/api/host/reads", { signal: hostMonitorSignal(signal) }),
+        hostMonitorFetch("/api/host/reads", { signal: hostMonitorSignal(signal) }),
       fetchReadsWindow: (fromS, toS, { signal } = {}) =>
-        fetch(`/api/host/reads?fromS=${fromS}&toS=${toS}`, {
+        hostMonitorFetch(`/api/host/reads?fromS=${fromS}&toS=${toS}`, {
           signal: hostMonitorSignal(signal),
         }),
       fetchEvents: (rangeS, { signal } = {}) =>
-        fetch(`/api/host/events?rangeS=${rangeS}`, {
+        hostMonitorFetch(`/api/host/events?rangeS=${rangeS}`, {
           signal: hostMonitorSignal(signal),
         }),
       fetchEnergy: (edges, cards, { signal } = {}) =>
-        fetch(`/api/host/energy?edges=${edges.join(",")}&cards=${cards.join(",")}`, {
+        hostMonitorFetch(`/api/host/energy?edges=${edges.join(",")}&cards=${cards.join(",")}`, {
           signal: hostMonitorSignal(signal),
         }),
       fetchServices: ({ signal } = {}) =>
-        fetch("/api/host/services", { signal: hostMonitorSignal(signal) }),
+        hostMonitorFetch("/api/host/services", { signal: hostMonitorSignal(signal) }),
       fetchService: (name, { signal } = {}) =>
-        fetch(`/api/host/service?name=${encodeURIComponent(name)}`, {
+        hostMonitorFetch(`/api/host/service?name=${encodeURIComponent(name)}`, {
           signal: hostMonitorSignal(signal),
         }),
       postServicePreview: (name) =>
-        fetch("/api/host/services/preview", {
+        hostMonitorFetch("/api/host/services/preview", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ name }),
           signal: hostMonitorSignal(),
         }),
       postServiceAct: ({ name, verb, preview }) =>
-        fetch("/api/host/services/act", {
+        hostMonitorFetch("/api/host/services/act", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ name, verb, preview }),
@@ -11523,7 +11538,7 @@ class TerminalManager {
           ],
         }),
       postQuiet: (quiet) =>
-        fetch("/api/host/quiet", {
+        hostMonitorFetch("/api/host/quiet", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ quiet }),
@@ -14629,6 +14644,12 @@ class TerminalManager {
 
   async ensureCommandPaletteGitContext(cwd) {
     const nextCwd = String(cwd || "").trim();
+    // The person's account is turned off: nothing is asked, and no branch from
+    // before is offered.
+    if (window.AccessDenied?.callerAccountOff?.()) {
+      this.commandPaletteGitCache.clear();
+      return { isGitRepo: false, gitBranches: [], currentGitBranch: "" };
+    }
     // A good answer, or "not a repository", is kept for a short time only,
     // so new branches appear; a failed one is never kept, so the next open
     // asks again.
@@ -14693,6 +14714,11 @@ class TerminalManager {
     const nextCwd = String(cwd || "").trim();
     const empty = { files: [], truncated: false, fetchedAt: 0 };
     if (!nextCwd) return empty;
+    // As for the branches above.
+    if (window.AccessDenied?.callerAccountOff?.()) {
+      this.commandPaletteTreeCache.clear();
+      return empty;
+    }
 
     const cached = this.commandPaletteTreeCache.get(nextCwd);
     if (cached && Date.now() - cached.fetchedAt < COMMAND_PALETTE_TREE_TTL_MS) {
@@ -15972,7 +15998,10 @@ class TerminalManager {
     );
   }
 
-  updateAppBadge(count) {
+  // As in the page title, nobody is counted while the person's account is
+  // turned off.
+  updateAppBadge(waiting) {
+    const count = window.AccessDenied?.callerAccountOff?.() ? 0 : waiting;
     if (this._appBadgeCount === count) return;
     this._appBadgeCount = count;
     try {
