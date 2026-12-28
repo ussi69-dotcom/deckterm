@@ -32,6 +32,10 @@ let outsideRoot: string;
 let linksDir: string;
 let linkedRoot: string;
 let linkedRealRoot: string;
+// A third one, set through a link that lies inside the first; and a fourth,
+// whose real name is not UTF-8.
+let viaRoot: string;
+let oddRoot: string;
 let app: { fetch: (req: Request) => Response | Promise<Response> };
 
 beforeAll(async () => {
@@ -46,9 +50,19 @@ beforeAll(async () => {
   await mkdir(linkedRealRoot);
   await symlink(linkedRealRoot, join(linksDir, "hop"));
   await symlink("hop", linkedRoot);
+  viaRoot = join(linksDir, "via");
+  await mkdir(join(allowedRoot, "via-data"));
+  await writeFile(join(allowedRoot, "via-data", "f.txt"), "inside");
+  await symlink(join(allowedRoot, "via-data"), join(allowedRoot, "via-current"));
+  await symlink(join(allowedRoot, "via-current"), viaRoot);
+  oddRoot = join(linksDir, "odd");
+  const oddName = Buffer.concat([Buffer.from(`${linksDir}/`), Buffer.from([0xff])]);
+  await mkdir(oddName);
+  await symlink(oddName, oddRoot);
+  await symlink(outsideRoot, join(linksDir, "\ufffd"));
 
   process.env.DECKTERM_STATE_DIR = stateDir;
-  process.env.ALLOWED_FILE_ROOTS = `${allowedRoot},${linkedRoot}`;
+  process.env.ALLOWED_FILE_ROOTS = [allowedRoot, linkedRoot, viaRoot, oddRoot].join(",");
   process.env.DECKTERM_RUNTIME_ENV = "development";
   process.env.CF_ACCESS_REQUIRED = "0";
   // Isolate ambient env so the gates run their real allow/deny + audit logic
@@ -485,6 +499,52 @@ test("C2-1i: a new file and a new folder are made below a root that is set throu
   expect(await refusedRead(join(linksDir, "hop", "moved.txt"))).toEqual(
     refusal(join(linksDir, "hop", "moved.txt"), false),
   );
+});
+
+test("C2-1n: a root that is set through a link inside another root never leads out, also when that link is changed later", async () => {
+  const path = join(viaRoot, "f.txt");
+  const current = join(allowedRoot, "via-current");
+  const read = () => send("GET", `/api/files/content?path=${encodeURIComponent(path)}`);
+  expect((await read()).status).toBe(200);
+  const probe = join(outsideRoot, "probe");
+  try {
+    for (const target of [probe, `${probe}/../../${basename(allowedRoot)}/via-data`]) {
+      await rm(current);
+      await symlink(target, current);
+      const seen: Array<Awaited<ReturnType<typeof answersFor>>> = [];
+      for (const make of [() => mkdir(probe), () => writeFile(probe, "there"), async () => {}]) {
+        await make();
+        const answers = await answersFor(join(viaRoot, "gone.txt"));
+        const kept = await read();
+        expect(JSON.parse(kept.body)).toMatchObject({ content: "inside" });
+        seen.push(answers);
+        await rm(join(allowedRoot, "via-data", "gone.txt"), { recursive: true, force: true });
+        await writeFile(join(allowedRoot, "hello.txt"), "hi");
+        await rm(join(allowedRoot, "moved.txt"), { recursive: true, force: true });
+        await rm(probe, { recursive: true, force: true });
+      }
+      expect(seen[1].read).toEqual(seen[0].read);
+      expect(seen[2].read).toEqual(seen[0].read);
+      expect(seen[1].download).toEqual(seen[0].download);
+      expect(seen[2].download).toEqual(seen[0].download);
+    }
+  } finally {
+    await rm(current, { force: true });
+    await symlink(join(allowedRoot, "via-data"), current);
+  }
+});
+
+test("C2-1o: a root whose real name is not valid UTF-8 opens nothing, and never the entry that its text form names", async () => {
+  await writeFile(join(outsideRoot, "odd-secret.txt"), "outside words");
+  const answers = await answersFor(join(oddRoot, "odd-secret.txt"));
+  for (const [route, { status, body }] of Object.entries(answers)) {
+    expect([route, status]).toEqual([route, 403]);
+    expect(body).not.toContain("outside words");
+  }
+  const made = await send("PUT", "/api/files/content", { path: join(oddRoot, "new.txt"), content: "new" });
+  expect(made.status).toBe(403);
+  expect((await readdir(outsideRoot)).includes("new.txt")).toBe(false);
+  await rm(join(outsideRoot, "odd-secret.txt"), { force: true });
 });
 
 test("C2-1j: what is made through a link inside a root is named by its real place, in the answer and in the audit row", async () => {

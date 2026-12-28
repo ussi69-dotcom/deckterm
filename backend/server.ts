@@ -761,10 +761,10 @@ import {
 } from "./services/tmux-reattach-policy";
 import {
   forbiddenRootDetail,
-  rejectedPathMayBeMissing,
   type AllowedRoot,
   type PathWay,
   followPathWay,
+  pathText,
 } from "./forbidden-root";
 import {
   buildOperatorAttachArgv,
@@ -5674,6 +5674,14 @@ async function requireTerminalSessionAccess({
   return { ok: true, ownerId };
 }
 
+// A set folder with its links resolved. A real path that is not UTF-8 has no
+// spelling as text and is refused like a folder that is not there.
+async function realPathOfSetFolder(folder: string): Promise<string> {
+  const real = pathText(await realpath(folder, { encoding: "buffer" }));
+  if (real === null) throw new Error("The folder's real path is not UTF-8");
+  return real;
+}
+
 // The allowed roots that exist, each as it is set and with its links resolved.
 async function getAllowedRoots(): Promise<AllowedRoot[]> {
   if (allowedRootsCache) return allowedRootsCache;
@@ -5681,7 +5689,10 @@ async function getAllowedRoots(): Promise<AllowedRoot[]> {
   const roots: AllowedRoot[] = [];
   for (const root of ALLOWED_FILESYSTEM_ROOTS) {
     try {
-      roots.push({ configured: resolve(root), real: await fs.realpath(root) });
+      roots.push({
+        configured: resolve(root),
+        real: await realPathOfSetFolder(root),
+      });
     } catch {
       debug("Skipping non-existent allowed root:", root);
     }
@@ -5714,7 +5725,7 @@ let linkedHomeCache: { home: AllowedRoot | null } | null = null;
 async function getLinkedHome(): Promise<AllowedRoot | null> {
   if (linkedHomeCache) return linkedHomeCache.home;
   const configured = resolve(DEFAULT_ALLOWED_ROOT);
-  const real = await realpath(configured).catch(() => null);
+  const real = await realPathOfSetFolder(configured).catch(() => null);
   const home =
     real &&
     real !== configured &&
@@ -5732,18 +5743,15 @@ function isWithinAllowedRoots(pathValue: string, roots: string[]): boolean {
 }
 
 // "…outside the allowed roots or does not exist" wording for a path refused by
-// resolveAllowedPath. A path whose way leaves the roots gets no such words and
-// is not looked at, so the wording tells nothing of what is outside.
+// resolveAllowedPath. The walk alone decides (wayOfPath), so the wording tells
+// nothing of what is outside: a path whose way leaves the roots gets no such
+// words, whether something is there or not.
 async function rejectedPathMayBeMissingForRoots(
   inputPath: string,
 ): Promise<boolean> {
   if (typeof inputPath !== "string" || !inputPath) return false;
-  if ((await wayOfPath(inputPath)).kind === "leaves") return false;
-  const roots = [
-    ...ALLOWED_FILESYSTEM_ROOTS.map((root) => resolve(root)),
-    ...(await getAllowedRealRoots()),
-  ];
-  return rejectedPathMayBeMissing(inputPath, roots);
+  const way = await wayOfPath(inputPath);
+  return way.kind === "unknown" || (way.kind === "place" && !way.there);
 }
 
 // Whether a path refused by resolveAllowedPath is one whose name is not there,
@@ -5753,30 +5761,29 @@ async function rejectedPathMayBeMissingForRoots(
 // that leads outside or nowhere, a file in the place of a folder, a folder that
 // may not be entered.
 async function isMissingInAllowedFolder(inputPath: string): Promise<boolean> {
-  const fs = await import("fs/promises");
-  const lookUp = async (place: string): Promise<string | undefined> => {
-    try {
-      await fs.lstat(place);
-      return "there";
-    } catch (err: unknown) {
-      return (err as { code?: string }).code;
-    }
-  };
   const path = resolve(inputPath);
-  // Every look below follows links, so the way must stay inside first.
-  if ((await wayOfPath(path)).kind !== "place") return false;
-  let folder = dirname(path);
-  let found = await lookUp(folder);
-  while (found === "ENOENT") {
-    folder = dirname(folder);
-    found = await lookUp(folder);
+  let way = await wayOfPath(path);
+  let name = path;
+  // Up to the nearest folder that is there. Every folder is the walk's own
+  // answer, a real place inside a root, so no look below follows a link.
+  while (way.kind === "place" && !way.there) {
+    const folder = dirname(name);
+    way = await wayOfPath(folder);
+    if (way.kind !== "place" || !way.there) {
+      name = folder;
+      continue;
+    }
+    const realFolder = await resolveAllowedPath(folder);
+    if (!realFolder) return false;
+    if (await isReservedStateRealPath(join(realFolder, relative(folder, path))))
+      return false;
+    // A link that leads to nothing has the name: that name is there.
+    return lstat(join(realFolder, basename(name))).then(
+      () => false,
+      (err: { code?: string }) => err.code === "ENOENT",
+    );
   }
-  // A link is "there" also when it leads nowhere; it is resolved here.
-  const realFolder = found === "there" ? await resolveAllowedPath(folder) : null;
-  if (!realFolder) return false;
-  const place = join(realFolder, relative(folder, path));
-  if (await isReservedStateRealPath(place)) return false;
-  return (await lookUp(place)) === "ENOENT";
+  return false;
 }
 
 // The state folder as it is set and with its links resolved (the two can
@@ -5852,45 +5859,30 @@ async function resolveAllowedPath(
   // DeckTerm's own state folder is never served, also inside an allowed root
   // (services/state-folder-guard.ts).
   const stateFolders = await getStateFolderPaths();
-  try {
-    // The same place as the walk found, to the letter: realpath gives a name
-    // that is not UTF-8 back as another name.
-    const realPath = await fs.realpath(candidatePath);
-    return realPath === way.path &&
+  const allowedRealPath = async (place: string): Promise<string | null> => {
+    // The place that the walk found is asked, not the path of the request, so
+    // the file system follows no link here; another answer than that place
+    // means that something changed meanwhile.
+    const realPath = await fs.realpath(place).catch(() => null);
+    return realPath === place &&
       !isReservedTrashPath(realPath) &&
       isWithinAllowedRoots(realPath, roots) &&
       !isReservedStatePath(realPath, stateFolders, roots)
       ? realPath
       : null;
-  } catch (err: unknown) {
-    const error = err as { code?: string };
-    if (!opts.allowMissing || error.code !== "ENOENT") {
-      return null;
-    }
-    try {
-      const realParent = await fs.realpath(dirname(candidatePath));
-      if (
-        isReservedTrashPath(realParent) ||
-        !isWithinAllowedRoots(realParent, roots)
-      ) {
-        return null;
-      }
-      // The new entry: the last name of the path in the real folder. When a
-      // link that leads to nothing (inside the roots) has that name, it is
-      // the link that is meant, not the place it leads to.
-      const newPath = join(realParent, basename(candidatePath));
-      // A new file or folder in the state folder, or the folder itself.
-      if (
-        isReservedStatePath(realParent, stateFolders, roots) ||
-        isReservedStatePath(newPath, stateFolders, roots)
-      ) {
-        return null;
-      }
-      return newPath;
-    } catch {
-      return null;
-    }
-  }
+  };
+  if (way.there) return allowedRealPath(way.path);
+  if (!opts.allowMissing) return null;
+  const parentWay = await wayOfPath(dirname(candidatePath));
+  if (parentWay.kind !== "place" || !parentWay.there) return null;
+  const realParent = await allowedRealPath(parentWay.path);
+  if (!realParent) return null;
+  // The new entry: the last name of the path in the real folder. When a link
+  // that leads to nothing (inside the roots) has that name, it is the link
+  // that is meant, not the place it leads to.
+  const newPath = join(realParent, basename(candidatePath));
+  // The state folder itself.
+  return isReservedStatePath(newPath, stateFolders, roots) ? null : newPath;
 }
 
 // Resolve a requested terminal cwd to a usable start directory.
@@ -5918,19 +5910,18 @@ async function resolveTerminalStartDir(
   while (true) {
     const way = await wayOfPath(candidate);
     if (way.kind !== "place") return null;
-    try {
-      const realPath = await fs.realpath(candidate);
+    if (way.there) {
+      // As in resolveAllowedPath: the walk's place is asked, not the request's.
+      const realPath = await fs.realpath(way.path).catch(() => null);
       return realPath === way.path &&
         !isReservedTrashPath(realPath) &&
         isWithinAllowedRoots(realPath, roots)
         ? realPath
         : null;
-    } catch (err: unknown) {
-      if ((err as { code?: string }).code !== "ENOENT") return null;
-      const parent = dirname(candidate);
-      if (parent === candidate) return null; // reached filesystem root
-      candidate = parent;
     }
+    const parent = dirname(candidate);
+    if (parent === candidate) return null; // reached filesystem root
+    candidate = parent;
   }
 }
 

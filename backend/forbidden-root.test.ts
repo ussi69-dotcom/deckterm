@@ -18,8 +18,7 @@ import {
   GRANTED_ROOTS_SETTING,
   followPathWay,
   forbiddenRootDetail,
-  isLexicallyWithinRoots,
-  rejectedPathMayBeMissing,
+  pathText,
 } from "./forbidden-root";
 
 describe("forbiddenRootDetail", () => {
@@ -96,63 +95,6 @@ describe("forbiddenRootDetail", () => {
   });
 });
 
-describe("rejectedPathMayBeMissing", () => {
-  const roots = ["/home/u", "/srv/data"];
-
-  function statSpy(existing: string[]) {
-    const calls: string[] = [];
-    const stat = async (path: string) => {
-      calls.push(path);
-      if (!existing.includes(path)) throw new Error("ENOENT");
-    };
-    return { calls, stat };
-  }
-
-  test("lexical containment honours segment boundaries and normalises ..", () => {
-    expect(isLexicallyWithinRoots("/home/u", roots)).toBe(true);
-    expect(isLexicallyWithinRoots("/home/u/a/b", roots)).toBe(true);
-    expect(isLexicallyWithinRoots("/home/user2/x", roots)).toBe(false);
-    expect(isLexicallyWithinRoots("/home/u/../other/x", roots)).toBe(false);
-    expect(isLexicallyWithinRoots("/etc/passwd", roots)).toBe(false);
-    expect(isLexicallyWithinRoots("/x", ["/"])).toBe(true);
-  });
-
-  test("outside the roots it never stats, so existence is not an oracle", async () => {
-    const { calls, stat } = statSpy(["/etc/passwd"]);
-    // Missing and existing outside paths give the SAME answer.
-    expect(
-      await rejectedPathMayBeMissing("/home/other/.ssh/id_ed25519", roots, stat),
-    ).toBe(false);
-    expect(await rejectedPathMayBeMissing("/etc/passwd", roots, stat)).toBe(
-      false,
-    );
-    expect(
-      await rejectedPathMayBeMissing("/home/u/../other/nope", roots, stat),
-    ).toBe(false);
-    expect(calls).toEqual([]);
-  });
-
-  test("inside a root, a missing path may be missing; an existing one (symlink escape) is not", async () => {
-    const { calls, stat } = statSpy(["/home/u/link-out"]);
-    expect(await rejectedPathMayBeMissing("/home/u/gone.txt", roots, stat)).toBe(
-      true,
-    );
-    expect(await rejectedPathMayBeMissing("/home/u/link-out", roots, stat)).toBe(
-      false,
-    );
-    expect(calls).toEqual(["/home/u/gone.txt", "/home/u/link-out"]);
-  });
-
-  test("an empty or non-string path is never reported as missing", async () => {
-    const { calls, stat } = statSpy([]);
-    expect(await rejectedPathMayBeMissing("", roots, stat)).toBe(false);
-    expect(
-      await rejectedPathMayBeMissing(undefined as unknown as string, roots, stat),
-    ).toBe(false);
-    expect(calls).toEqual([]);
-  });
-});
-
 // What the walker below rests on, asked of the real file system through the
 // Bun this checkout names: a change here breaks the walker's answers.
 describe("what the file system says of links and of names that are not UTF-8", () => {
@@ -191,6 +133,12 @@ describe("what the file system says of links and of names that are not UTF-8", (
     expect(await readFile(inDir(oddName), "utf8")).toBe("odd");
     const target = await readlink(join(dir, "link"), { encoding: "buffer" });
     expect(Buffer.from(target).equals(oddName)).toBe(true);
+    const real = await realpath(join(dir, "link"), { encoding: "buffer" });
+    expect(Buffer.from(real).equals(inDir(oddName))).toBe(true);
+    expect(pathText(Buffer.from(real))).toBeNull();
+    expect(pathText(Buffer.from(dir))).toBe(dir);
+    await expect(readlink(`${dir}/file/.`)).rejects.toMatchObject({ code: "ENOTDIR" });
+    await expect(readlink(`${dir}/folder/.`)).rejects.toMatchObject({ code: "EINVAL" });
   });
 
   test("realpath gives such a name back as another name", async () => {
@@ -209,6 +157,7 @@ describe("followPathWay", () => {
     disk: {
       links?: Record<string, string | Buffer>;
       there?: string[];
+      files?: string[];
       fails?: Record<string, string>;
     } = {},
     roots = plainRoot,
@@ -221,9 +170,12 @@ describe("followPathWay", () => {
         strayed.push(place);
       const target = disk.links?.[place];
       if (target !== undefined) return Buffer.from(target as string);
-      const code = disk.there?.includes(place)
-        ? "EINVAL"
-        : (disk.fails?.[place] ?? "ENOENT");
+      const folder = place.endsWith("/.") ? place.slice(0, -2) : null;
+      const code = folder
+        ? disk.files?.includes(folder) ? "ENOTDIR" : "EINVAL"
+        : disk.there?.includes(place) || disk.files?.includes(place)
+          ? "EINVAL"
+          : (disk.fails?.[place] ?? "ENOENT");
       throw Object.assign(new Error(code), { code });
     });
     expect(strayed).toEqual([]);
@@ -300,6 +252,20 @@ describe("followPathWay", () => {
   test("there is no way up from a name that is not there", async () => {
     expect((await follow("/r/link", { links: { "/r/link": "gone/../a" }, there: ["/r/a"] })).way).toEqual(leaves);
     expect((await follow("/r/link/x", { links: { "/r/link": "gone/deep/.." } })).way).toEqual(leaves);
+  });
+
+  test("a plain file has no way up", async () => {
+    const disk = { links: { "/r/link": "plain/../a" }, there: ["/r/a"], files: ["/r/plain"] };
+    expect((await follow("/r/link", disk)).way).toEqual(unknown);
+  });
+
+  test("links that add up to a path too long to ask for leave", async () => {
+    const deep = "/d".repeat(1500);
+    const links = { "/r/l": `/r${deep}/m`, [`/r${deep}/m`]: `.${deep}/end` };
+    const there = Array.from({ length: 4000 }, (_, i) => `/r${"/d".repeat(i + 1)}`);
+    expect((await follow("/r/l", { links, there })).way).toEqual(leaves);
+    // A path that is too long by itself is not asked in another way.
+    expect((await follow("/r/" + "x".repeat(5000), { fails: { ["/r/" + "x".repeat(5000)]: "ENAMETOOLONG" } })).way).toEqual(unknown);
   });
 
   test("a target that is not valid UTF-8 leaves", async () => {
@@ -383,6 +349,6 @@ describe("followPathWay", () => {
 
   test("a very long path costs one look once a name is not there", async () => {
     const path = `/r${"/a".repeat(200_000)}`;
-    expect(await follow(path)).toEqual({ way: at(path, false), reads: ["/r/a"] });
+    expect(await follow(path)).toEqual({ way: unknown, reads: ["/r/a"] });
   });
 });
