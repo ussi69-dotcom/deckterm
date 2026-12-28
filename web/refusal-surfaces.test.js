@@ -1670,6 +1670,49 @@ test("IDE diff tab: a side that could not be read is told in place of the diff, 
   expect([gone.drawn, gone.shown]).toEqual([[], [["p", "muted", "Commit not found"]]]);
 });
 
+test("IDE diff tab: at a reload a tab whose side is not on the server's disk stays; one that is refused goes", async () => {
+  const EditorTabs = require("./editor-tabs.js");
+  const text = textAnswer("x");
+  const canReopen = (ref, answers, disk = text) => {
+    const show = showRoute(answers);
+    const page = buildMethods(["canReopenTab", "canReopenDiffTab", "gitRepoRoot", "gitRepoRootUnknown"], {
+      ...require("./git-scm.js"),
+      fetch: (url) => (url.startsWith("/api/files/content?") ? Promise.resolve(disk) : show(url)),
+      window: { EditorTabs },
+    });
+    page.gitStatusStore = { getStatus: async () => GIT_STATUS };
+    return page.canReopenTab(EditorTabs.makeDiffTab({ cwd: "/x", relPath: "a.txt", ...ref }));
+  };
+  for (const [ref, commits] of [
+    [{ mode: "commit", commit: "c1" }, ["c1~1", "c1"]],
+    [{ mode: "staged" }, ["HEAD", "INDEX"]],
+    [{ mode: "working" }, ["HEAD"]],
+  ]) {
+    for (const failing of commits) {
+      for (const [answer, stays] of [
+        [jsonAnswer(409, { error: "Git show failed", message: NOT_HERE }), true],
+        [jsonAnswer(502, { error: "Git show failed", message: "fatal: odd" }), true],
+        [NO_FILE, true],
+        [jsonAnswer(400, { error: "Git show failed" }), false],
+        [jsonAnswer(403, USER_DISABLED), false],
+        [jsonAnswer(500, {}), false],
+        [null, false],
+      ]) {
+        const answers = Object.fromEntries(commits.map((commit) => [commit, text]));
+        expect([ref.mode, failing, answer?.status, await canReopen(ref, { ...answers, [failing]: answer })]).toEqual([
+          ref.mode,
+          failing,
+          answer?.status,
+          stays,
+        ]);
+      }
+    }
+  }
+  const unread = jsonAnswer(409, { error: "Git show failed", message: NOT_HERE });
+  expect(await canReopen({ mode: "conflict" }, { STAGE2: unread, STAGE3: unread })).toBe(true);
+  // What the tab shows then is the test above.
+});
+
 test("IDE diff tab: a file that is not there, and the side before the first commit, stay empty", async () => {
   const commit = { mode: "commit", commit: "c1" };
   for (const [ref, answers, sides] of [

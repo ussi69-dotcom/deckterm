@@ -18297,9 +18297,11 @@ class TerminalManager {
   // depending on its mode; every probe it needs must be "renderable" or the tab
   // is dropped. Renderable = HTTP 200 OR 404 (a 404 is a legitimate add/delete
   // side of a diff — e.g. a tracked-but-deleted working file, or a file that
-  // doesn't exist on one of the two compared refs). NOT renderable = 401/403
-  // (access denied → root no longer authorized), 400 (malformed ref), 5xx
-  // (server error), or a network throw — all DROP. We require ALL probes to be
+  // doesn't exist on one of the two compared refs), and 409/502: git could not
+  // read the side (a file that is not on the server's disk, for example), and
+  // the tab says why, as one opened by hand. NOT renderable = 401/403
+  // (access denied → root no longer authorized), 400 (malformed ref), any other
+  // 5xx (server error), or a network throw — all DROP. We require ALL probes to be
   // renderable, so an access-denied git side drops even if the working file is
   // still readable.
   async canReopenDiffTab(tab) {
@@ -18310,8 +18312,9 @@ class TerminalManager {
     // Probe a gated endpoint; resolve true when its status is renderable.
     const probe = async (url) => {
       const res = await fetch(url);
-      // 200 → fine; 404 → meaningful add/delete side; everything else drops.
-      return res.ok || res.status === 404;
+      // 200 → fine; 404 → meaningful add/delete side; 409, 502 → the tab says
+      // why the side could not be read; everything else drops.
+      return res.ok || [404, 409, 502].includes(res.status);
     };
     const showProbe = (commit) =>
       probe(
