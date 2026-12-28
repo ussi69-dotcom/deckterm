@@ -205,8 +205,8 @@ test("C2-1c: a read says 'missing' only for a name that is not there below a fol
     expect(await refusedRead(path)).toEqual(refusal(path, words, { missing: true }));
   }
 
-  // Everything else is answered as before, to the byte. `words`: whether the
-  // message ends with "or does not exist".
+  // Everything else has no such field. `words`: whether the message says "or
+  // does not exist", which it never does of a path that leaves the roots.
   for (const [path, words] of [
     [join(outside, "there.txt"), false],
     [join(outside, "gone.txt"), false],
@@ -216,14 +216,14 @@ test("C2-1c: a read says 'missing' only for a name that is not there below a fol
     [join(outside, "link-back", "gone.txt"), false],
     [at("link-to-file"), false],
     [at("link-outside", "there.txt"), false],
-    [at("link-outside", "gone.txt"), true],
+    [at("link-outside", "gone.txt"), false],
     [at("link-outside", "deep", "there.txt"), false],
-    [at("link-outside", "deep", "gone.txt"), true],
-    [at("link-outside", "no-folder", "gone.txt"), true],
+    [at("link-outside", "deep", "gone.txt"), false],
+    [at("link-outside", "no-folder", "gone.txt"), false],
     [at("link-to-nothing"), true],
-    [at("link-to-nothing-outside"), true],
+    [at("link-to-nothing-outside"), false],
     [at("link-to-nothing", "gone.txt"), true],
-    [at("link-to-nothing-outside", "deep", "gone.txt"), true],
+    [at("link-to-nothing-outside", "deep", "gone.txt"), false],
     [at("file.txt", "gone.txt"), true],
     [at("file.txt", "no-folder", "gone.txt"), true],
   ] as const) {
@@ -351,11 +351,14 @@ test.each([
           await writeFile(join(allowedRoot, "hello.txt"), "hi");
         }
       }
-      for (const answers of seen) {
-        for (const [route, { status }] of Object.entries(answers)) {
-          expect([route, status]).toEqual([route, 403]);
-        }
+      for (const [route, { status, body }] of Object.entries(seen[0])) {
+        expect([route, status]).toEqual([route, 403]);
+        expect(body).not.toContain("does not exist");
+        expect(JSON.parse(body)).not.toHaveProperty("missing");
       }
+      expect(seen[0].read).toEqual({ status: 403, body: refusal(path, false).body });
+      expect(seen[1]).toEqual(seen[0]);
+      expect(seen[2]).toEqual(seen[0]);
     }
   }
 }, 60_000);
@@ -379,10 +382,12 @@ test("C2-1g: a link whose target is not valid UTF-8 never opens the entry that i
         expect([route, status]).toEqual([route, 403]);
         expect(body).not.toContain("outside words");
       }
+      expect(answers.read).toEqual({ status: 403, body: refusal(link, false).body });
       expect((await readdir(outsideRoot)).includes("secret.txt")).toBe(seen.length === 0);
       if (seen.length === 0) expect(await readFile(secret, "utf8")).toBe("outside words");
       seen.push(answers);
     }
+    expect(seen[1]).toEqual(seen[0]);
   } finally {
     await rm(Buffer.concat([Buffer.from(`${allowedRoot}/`), oddName]), { force: true });
     await rm(link, { force: true });

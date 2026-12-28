@@ -5711,11 +5711,13 @@ function isWithinAllowedRoots(pathValue: string, roots: string[]): boolean {
 }
 
 // "…outside the allowed roots or does not exist" wording for a path refused by
-// resolveAllowedPath. Stats only paths lexically inside an allowed root (see
-// rejectedPathMayBeMissing), so it is no existence oracle for host paths.
+// resolveAllowedPath. A path whose way leaves the roots gets no such words and
+// is not looked at, so the wording tells nothing of what is outside.
 async function rejectedPathMayBeMissingForRoots(
   inputPath: string,
 ): Promise<boolean> {
+  if (typeof inputPath !== "string" || !inputPath) return false;
+  if ((await wayOfPath(inputPath)).kind === "leaves") return false;
   const roots = [
     ...ALLOWED_FILESYSTEM_ROOTS.map((root) => resolve(root)),
     ...(await getAllowedRealRoots()),
@@ -5740,6 +5742,8 @@ async function isMissingInAllowedFolder(inputPath: string): Promise<boolean> {
     }
   };
   const path = resolve(inputPath);
+  // Every look below follows links, so the way must stay inside first.
+  if ((await wayOfPath(path)).kind !== "place") return false;
   let folder = dirname(path);
   let found = await lookUp(folder);
   while (found === "ENOENT") {

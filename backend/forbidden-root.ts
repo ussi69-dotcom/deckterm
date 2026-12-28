@@ -105,7 +105,9 @@ async function defaultStat(path: string): Promise<void> {
 
 /**
  * Whether a path refused by allowed-roots resolution should be described as
- * "outside the allowed roots or does not exist" (`mayBeMissing`).
+ * "outside the allowed roots or does not exist" (`mayBeMissing`). For a path
+ * whose way does not leave the roots (followPathWay below); the caller asks
+ * that first, because the stat here follows links.
  *
  * Only a path that lies lexically INSIDE an allowed root is stat'ed: there the
  * refusal means realpath failed (missing) or a symlink escapes the root. A path
