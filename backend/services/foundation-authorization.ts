@@ -1,4 +1,5 @@
 import type { Database } from "bun:sqlite";
+import { homedir } from "node:os";
 import type { DeckTermActor } from "./foundation-actors";
 import {
   getFoundationUserById,
@@ -218,7 +219,7 @@ export function isTrustedActorSourceForIsolation(
 /** DeckTerm-protected paths a mapped account must not be able to write. */
 function protectedPaths(env: FoundationEnv): string[] {
   const stateDir =
-    env.DECKTERM_STATE_DIR || `${env.HOME || "/home/deploy"}/.deckterm`;
+    env.DECKTERM_STATE_DIR || `${env.HOME || homedir()}/.deckterm`;
   return [
     stateDir,
     "/usr/local/lib/deckterm/deckterm-broker",

@@ -1,6 +1,7 @@
 import type { Subprocess } from "bun";
 import { constants as fsConstants } from "node:fs";
 import { access, chmod, mkdir, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import {
   isTmuxNoServerError,
@@ -1219,7 +1220,7 @@ export class TmuxTerminalBackend implements TerminalBackend {
     );
     const infoOutput = infoResult.stdout;
     const [
-      cwd = "/home/deploy",
+      cwd = homedir(),
       colsStr = "120",
       rowsStr = "30",
       panePidStr = "0",

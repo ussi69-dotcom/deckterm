@@ -311,7 +311,7 @@ import {
 } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { assertPortAvailable } from "./port-probe";
-import { cpus } from "node:os";
+import { cpus, homedir } from "node:os";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   applyAgentAttention,
@@ -1019,7 +1019,7 @@ const CF_ACCESS_AUD = process.env.CF_ACCESS_AUD || "";
 function resolveStateDir(): string {
   return (
     process.env.DECKTERM_STATE_DIR ||
-    join(process.env.HOME || "/home/deploy", ".deckterm")
+    join(process.env.HOME || homedir(), ".deckterm")
   );
 }
 const DECKTERM_STATE_DIR = resolveStateDir();
@@ -1374,7 +1374,7 @@ const TRUSTED_ORIGINS = (process.env.TRUSTED_ORIGINS || "")
   .split(",")
   .map((origin) => origin.trim())
   .filter(Boolean);
-const DEFAULT_ALLOWED_ROOT = process.env.HOME || "/home/deploy";
+const DEFAULT_ALLOWED_ROOT = process.env.HOME || homedir();
 const ALLOWED_ROOTS_ARE_SET = Boolean(process.env.ALLOWED_FILE_ROOTS);
 const ALLOWED_FILESYSTEM_ROOTS = (
   process.env.ALLOWED_FILE_ROOTS || DEFAULT_ALLOWED_ROOT

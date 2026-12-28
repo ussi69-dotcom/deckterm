@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { mkdtemp, rm, stat } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   buildTmuxServerKillArgv,
@@ -28,7 +28,7 @@ describe("socket path agrees with the backend", () => {
         namespace: env.TMUX_SESSION_NAMESPACE,
         port: env.PORT,
       }),
-      stateDir: env.DECKTERM_STATE_DIR || join(env.HOME || "/home/deploy", ".deckterm"),
+      stateDir: env.DECKTERM_STATE_DIR || join(env.HOME || homedir(), ".deckterm"),
     });
 
   const cases: Array<[string, Record<string, string | undefined>]> = [
@@ -66,8 +66,18 @@ describe("resolveStateDirForLaunch matches resolveStateDir() in server.ts", () =
     expect(resolveStateDirForLaunch({ HOME: "/home/x" })).toBe("/home/x/.deckterm");
   });
 
-  test("falls back to /home/deploy without HOME", () => {
-    expect(resolveStateDirForLaunch({})).toBe("/home/deploy/.deckterm");
+  test("falls back to the account's own home folder without HOME, and so does every other part of the server", async () => {
+    expect(resolveStateDirForLaunch({})).toBe(join(homedir(), ".deckterm"));
+    expect(resolveStateDirForLaunch({ HOME: "" })).toBe(join(homedir(), ".deckterm"));
+    // No source names the home folder of one account.
+    const named: string[] = [];
+    for (const folder of [import.meta.dir, join(import.meta.dir, "..", "scripts")]) {
+      for (const file of new Bun.Glob("**/*.{ts,js,sh}").scanSync(folder)) {
+        if (/\.test\.(ts|js)$/.test(file)) continue;
+        if (/"\/home\/deploy["/]/.test(await Bun.file(join(folder, file)).text())) named.push(file);
+      }
+    }
+    expect(named.sort()).toEqual([]);
   });
 
   test("treats an empty DECKTERM_STATE_DIR as unset, like the backend's ||", () => {

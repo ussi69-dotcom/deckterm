@@ -22,6 +22,7 @@
 // open value: anything but development, ci or test is a real server) and
 // DECKTERM_BACKUP_KEEP, which only scripts/backup-state.sh reads.
 
+import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import type { StartupProblem } from "./startup-config";
 import { HOST_READER_STATE_FILE } from "./services/host-monitor-pause";
@@ -430,7 +431,7 @@ function isFilePath(path: string): boolean {
  * folder is the one that the server takes (resolveStateDir in server.ts).
  */
 function isHostStateFile(path: string, env: Env): boolean {
-  const stateDir = env.DECKTERM_STATE_DIR || join(env.HOME || "/home/deploy", ".deckterm");
+  const stateDir = env.DECKTERM_STATE_DIR || join(env.HOME || homedir(), ".deckterm");
   return resolve(path) === resolve(stateDir, HOST_READER_STATE_FILE);
 }
 

@@ -1,5 +1,6 @@
 import { constants, lstatSync, readFileSync } from "node:fs";
 import { access, readFile, stat } from "node:fs/promises";
+import { homedir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import {
   evaluateHomeRootCoverage,
@@ -910,7 +911,7 @@ async function buildDeploymentChecks({
 
   // 1. State Directory Presence and Permissions Check
   const stateDir =
-    env.DECKTERM_STATE_DIR || join(env.HOME || "/home/deploy", ".deckterm");
+    env.DECKTERM_STATE_DIR || join(env.HOME || homedir(), ".deckterm");
   try {
     const dirStat = await stat(stateDir);
     checks.push(
@@ -1149,7 +1150,7 @@ function getPrimaryOrigin(config: DoctorConfig, publicOrigin?: string) {
 function getAllowedRoots(config: DoctorConfig, env: NodeJS.ProcessEnv) {
   return config.allowedFileRoots.length
     ? config.allowedFileRoots.join(",")
-    : env.HOME || "/home/deploy";
+    : env.HOME || homedir();
 }
 
 function buildApplyEnvUpdates({
