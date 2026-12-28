@@ -1,6 +1,6 @@
 import { ApiRequest as Request } from "./test-support/api-request";
 import { afterEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, symlink } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 
 // Terminal start-dir resolution: a stale/deleted saved cwd (e.g. a
@@ -171,4 +171,22 @@ test("terminal create falls back to an allowed root for a within-roots-but-delet
   expect(JSON.parse((await start(join(link, "gone"))).body).cwd).toBe(join(projectRoot, "work"));
   await rm(join(projectRoot, "work"), { recursive: true });
   expect(JSON.parse((await start(link)).body).cwd).toBe(projectRoot);
+  await rm(link);
+
+  // A person may have ten terminals open.
+  const get = (path: string, method = "GET") =>
+    app.fetch(new Request(`http://deckterm.test${path}`, { method }));
+  for (const { id } of (await (await get("/api/terminals")).json()) as Array<{ id: string }>)
+    expect((await get(`/api/terminals/${id}`, "DELETE")).status).toBe(200);
+
+  // A path that is there and is no folder: the folder that holds it. A link to
+  // a file is held by its own folder. A file that is itself outside is refused.
+  const docs = join(projectRoot, "docs");
+  await mkdir(docs);
+  await writeFile(join(docs, "notes.txt"), "notes");
+  await symlink("docs/notes.txt", link);
+  await writeFile(join(outsideRoot, "secret.txt"), "secret");
+  expect(JSON.parse((await start(join(docs, "notes.txt"))).body).cwd).toBe(docs);
+  expect(JSON.parse((await start(link)).body).cwd).toBe(projectRoot);
+  expect((await start(join(outsideRoot, "secret.txt"))).status).toBe(403);
 });

@@ -5913,6 +5913,8 @@ async function resolveAllowedPath(
 //     that is still within roots (so a stale/deleted saved cwd — e.g. a
 //     files.defaultCwd whose directory was later removed — falls back to a
 //     valid root instead of hard-failing terminal creation).
+//   - Path within roots that is no folder       → the folder that holds it,
+//     found in the same way.
 // Security is preserved: the first existing ancestor is realpath-resolved and
 // checked against the roots, so a missing path whose nearest real ancestor is
 // out of bounds (e.g. /tmp/gone → /tmp) still returns null; and a path whose
@@ -5934,11 +5936,15 @@ async function resolveTerminalStartDir(
     if (way.there) {
       // As in resolveAllowedPath: the walk's place is asked, not the request's.
       const realPath = await fs.realpath(way.path).catch(() => null);
-      return realPath === way.path &&
-        !isReservedTrashPath(realPath) &&
-        isWithinAllowedRoots(realPath, roots)
-        ? realPath
-        : null;
+      if (
+        realPath !== way.path ||
+        isReservedTrashPath(realPath) ||
+        !isWithinAllowedRoots(realPath, roots)
+      )
+        return null;
+      const found = await fs.stat(realPath).catch(() => null);
+      if (!found) return null;
+      if (found.isDirectory()) return realPath;
     }
     const parent = dirname(candidate);
     if (parent === candidate) return null; // reached filesystem root
