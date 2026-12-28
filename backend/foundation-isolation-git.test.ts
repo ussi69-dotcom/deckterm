@@ -10,6 +10,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { GIT_TOP_FORM } from "./git-readonly";
 import {
   bootstrapFirstAdmin,
   createInvitedUser,
@@ -337,6 +338,354 @@ const canMakeSha256 = (() => {
     rmSync(dir, { recursive: true, force: true });
   }
 })();
+
+// ── Every argument list of the git routes, through the helper's shapes ──
+
+const CHANGED_FILES = ["diff-tree", "--no-commit-id", "--name-status", "-r", "--root"];
+const LOG = ["log", "--max-count=50", "--format=%h|%H|%s|%an|%aI", "--graph", "--"];
+
+type Case = {
+  name: string;
+  route: string;
+  params?: Params;
+  /** What has to be on the disk first. */
+  before?: () => void;
+  /** All git calls of the request, without the question for the top folder. */
+  sends: () => string[][];
+  status?: number;
+};
+
+let repo: ReturnType<typeof mergedRepo>;
+
+const ACCEPTED: Case[] = [
+  {
+    name: "the list of changes",
+    route: "GET /api/git/status",
+    sends: () => [["status", "--porcelain", "-z", "-uall", "-b"]],
+  },
+  {
+    name: "the branches",
+    route: "GET /api/git/branches",
+    sends: () => [["branch", "-a", "--format=%(refname:short)"]],
+  },
+  { name: "the history", route: "GET /api/git/log", sends: () => [LOG] },
+  {
+    name: "the history of a file with a space in its name",
+    route: "GET /api/git/log",
+    params: { path: "a b.txt" },
+    sends: () => [[...LOG, "a b.txt"]],
+  },
+  {
+    name: "the history of a repository with no commit",
+    route: "GET /api/git/log",
+    params: { cwd: "unborn" },
+    before: () => void newRepo("unborn"),
+    sends: () => [LOG, ["status", "--porcelain", "-b"]],
+  },
+  {
+    name: "the files of a commit",
+    route: "GET /api/git/commit-files",
+    params: { commit: "files" },
+    sends: () => [[...CHANGED_FILES, repo.files + "^{commit}"]],
+  },
+  {
+    name: "the files of a merge",
+    route: "GET /api/git/commit-files",
+    params: { commit: "merge" },
+    sends: () => [
+      [...CHANGED_FILES, repo.merge + "^{commit}"],
+      [...CHANGED_FILES, repo.merge + "^{commit}^-1"],
+    ],
+  },
+  {
+    name: "the files of a first commit without any",
+    route: "GET /api/git/commit-files",
+    params: { commit: "empty" },
+    sends: () => [
+      [...CHANGED_FILES, repo.empty + "^{commit}"],
+      [...CHANGED_FILES, repo.empty + "^{commit}^-1"],
+    ],
+  },
+  {
+    name: "a file at a commit",
+    route: "GET /api/git/show",
+    params: { commit: "HEAD~1", path: "a b.txt" },
+    sends: () => [["show", "HEAD~1:a b.txt", "--"]],
+  },
+  {
+    name: "a staged file",
+    route: "GET /api/git/show",
+    params: { commit: "INDEX", path: "a.txt" },
+    sends: () => [["show", ":0:a.txt", "--"]],
+  },
+  {
+    name: "one side of a conflict that is not there",
+    route: "GET /api/git/show",
+    params: { commit: "STAGE2", path: "a.txt" },
+    sends: () => [["show", ":2:a.txt", "--"]],
+    status: 404,
+  },
+  {
+    name: "a file that is not there at a commit",
+    route: "GET /api/git/show",
+    params: { commit: "files", path: "side.txt" },
+    sends: () => [
+      ["show", repo.files + ":side.txt", "--"],
+      [...CHANGED_FILES, repo.files + "^{commit}"],
+    ],
+    status: 404,
+  },
+  {
+    name: "the diff of a whole commit",
+    route: "GET /api/git/diff",
+    params: { commit: "files" },
+    sends: () => [["show", "--format=", "--color=never", repo.files]],
+  },
+  {
+    name: "the diff of the work tree",
+    route: "GET /api/git/diff",
+    before: () => put(repo.top, "a b.txt", "two\n"),
+    sends: () => [["diff", "--color=never"]],
+  },
+  {
+    name: "the diff of one file",
+    route: "GET /api/git/diff",
+    params: { path: "a b.txt" },
+    sends: () => [["diff", "--color=never", "--", "a b.txt"]],
+  },
+  {
+    name: "stage",
+    route: "POST /api/git/stage",
+    params: { paths: ["a b.txt"] },
+    sends: () => [["add", "--", "a b.txt"]],
+  },
+  {
+    name: "the staged diff of one file",
+    route: "GET /api/git/diff",
+    params: { path: "a b.txt", staged: "1" },
+    sends: () => [["diff", "--staged", "--color=never", "--", "a b.txt"]],
+  },
+  {
+    name: "unstage",
+    route: "POST /api/git/unstage",
+    params: { paths: ["a b.txt"] },
+    sends: () => [["restore", "--staged", "--", "a b.txt"]],
+  },
+  {
+    name: "the stage step of a solved conflict",
+    route: "POST /api/git/resolve-stage",
+    params: { paths: ["a b.txt"], resolution: "ours" },
+    sends: () => [["add", "--", "a b.txt"]],
+  },
+  {
+    name: "commit",
+    route: "POST /api/git/commit",
+    params: { message: "two\n\nlines" },
+    sends: () => [["commit", "-m", "two\n\nlines"]],
+  },
+  {
+    name: "commit --amend",
+    route: "POST /api/git/commit",
+    params: { message: "again", amend: true },
+    sends: () => [["commit", "--amend", "-m", "again"]],
+  },
+  {
+    name: "a new branch",
+    route: "POST /api/git/branch",
+    params: { action: "create", name: "feature/x" },
+    sends: () => [["branch", "feature/x"]],
+  },
+  {
+    name: "deleting a branch",
+    route: "POST /api/git/branch",
+    params: { action: "delete", name: "feature/x" },
+    sends: () => [["branch", "-d", "feature/x"]],
+  },
+  {
+    name: "a new branch that is checked out",
+    route: "POST /api/git/branch",
+    params: { action: "create", name: "feature/y", checkout: true },
+    sends: () => [["checkout", "-b", "feature/y"]],
+  },
+  {
+    name: "checkout",
+    route: "POST /api/git/checkout",
+    params: { branch: "main" },
+    sends: () => [["checkout", "main", "--"]],
+  },
+  {
+    name: "deleting a branch by force",
+    route: "POST /api/git/branch",
+    params: { action: "delete", name: "feature/y", force: true },
+    sends: () => [["branch", "-D", "feature/y"]],
+  },
+  {
+    name: "a stash with a message",
+    route: "POST /api/git/stash",
+    params: { action: "push", message: "for later" },
+    before: () => put(repo.top, "a.txt", "stashed\n"),
+    sends: () => [["stash", "push", "--include-untracked", "-m", "for later"]],
+  },
+  {
+    name: "the stashes",
+    route: "GET /api/git/stash",
+    sends: () => [["stash", "list", "--format=%gd%x09%s"]],
+  },
+  {
+    name: "stash pop",
+    route: "POST /api/git/stash",
+    params: { action: "pop" },
+    sends: () => [["stash", "pop"]],
+  },
+  {
+    name: "a stash without a message",
+    route: "POST /api/git/stash",
+    params: { action: "push" },
+    sends: () => [["stash", "push", "--include-untracked"]],
+  },
+  {
+    name: "stash apply",
+    route: "POST /api/git/stash",
+    params: { action: "apply", index: 0 },
+    sends: () => [["stash", "apply", "stash@{0}"]],
+  },
+  {
+    name: "stash drop",
+    route: "POST /api/git/stash",
+    params: { action: "drop", index: 0 },
+    sends: () => [["stash", "drop", "stash@{0}"]],
+  },
+  {
+    // The route's further status with -uall, for a repository deeper in an
+    // untracked folder, is not among them: here the first one lists the files
+    // one by one and leaves no folder to look into.
+    name: "discard of a changed file, a staged deletion and an untracked folder",
+    route: "POST /api/git/discard",
+    params: { paths: ["a.txt", "gone.txt", "new"], confirm: true },
+    before: () => {
+      git(repo.top, "rm", "-q", "gone.txt");
+      put(repo.top, "new/x y.txt", "new\n");
+    },
+    sends: () => [
+      ["status", "--porcelain", "-z", "-uall", "--", "a.txt", "gone.txt", "new"],
+      ["status", "--porcelain", "-z", "--", "gone.txt"],
+      ["clean", "-f", "--", "new/x y.txt"],
+      ["restore", "--staged", "--", "gone.txt"],
+      ["restore", "--worktree", "--", "a.txt", "gone.txt"],
+    ],
+  },
+  {
+    // git names no top folder here, so the one-line question follows, the one
+    // that a root helper of any age knows.
+    name: "a path call in a folder that is no repository",
+    route: "POST /api/git/stage",
+    params: { cwd: "plain", paths: ["a.txt"] },
+    before: () => mkdirSync(join(home, "plain")),
+    sends: () => [["rev-parse", "--show-toplevel"], ["add", "--", "a.txt"]],
+    status: 400,
+  },
+];
+
+// What the helper refuses today, each with what the person gets. When a case
+// starts to work it belongs into the list above.
+const REFUSED: Array<Case & { error: string }> = [
+  {
+    // The Git panel asks for this one when it cannot show the two sides of a
+    // file next to each other; the person reads "Git diff failed".
+    name: "the diff of one file of a commit",
+    route: "GET /api/git/diff",
+    params: { commit: "files", path: "a.txt" },
+    sends: () => [["show", "--format=", "--color=never", repo.files, "--", "a.txt"]],
+    error: "Git diff failed",
+  },
+  {
+    // On purpose: such a name could be read as an option. "Git add failed".
+    name: "a file whose name starts with a dash",
+    route: "POST /api/git/stage",
+    params: { paths: ["-x"] },
+    sends: () => [["add", "--", "-x"]],
+    error: "Git add failed",
+  },
+  {
+    // On purpose: such a name could be read as a pattern. "Git add failed".
+    name: "a file whose name starts with a colon",
+    route: "POST /api/git/stage",
+    params: { paths: [":x"] },
+    sends: () => [["add", "--", ":x"]],
+    error: "Git add failed",
+  },
+  {
+    // The page names files, never the whole folder. "Git add failed".
+    name: "every file, asked for as the folder itself",
+    route: "POST /api/git/stage",
+    params: { paths: ["."] },
+    sends: () => [["add", "--", "."]],
+    error: "Git add failed",
+  },
+  {
+    // The page names a commit by its id; only a branch or tag name can be this
+    // long (the helper takes 128 characters). "Git diff-tree failed".
+    name: "the files of a commit named by a branch of 120 characters",
+    route: "GET /api/git/commit-files",
+    params: { commit: "b".repeat(120) },
+    sends: () => [[...CHANGED_FILES, "b".repeat(120) + "^{commit}"]],
+    error: "Git diff-tree failed",
+  },
+];
+
+const isTopQuestion = ({ args }: GitCall) => args.join("\n") === GIT_TOP_FORM.join("\n");
+
+async function askCase({ route, params = {}, before }: Case) {
+  before?.();
+  const { cwd, commit, ...rest } = params;
+  const named = { empty: repo.empty, files: repo.files, merge: repo.merge }[String(commit)];
+  const result = await ask(route, {
+    cwd: cwd ? join(home, String(cwd)) : repo.top,
+    ...(commit ? { commit: named ?? commit } : {}),
+    ...rest,
+  });
+  // The question for the top folder comes with most requests.
+  expect(result.calls.filter((call) => call.refused && isTopQuestion(call))).toEqual([]);
+  return { ...result, calls: result.calls.filter((call) => !isTopQuestion(call)) };
+}
+
+describe("the root helper accepts what the git routes send", () => {
+  beforeAll(() => {
+    repo = mergedRepo("panel");
+  });
+
+  for (const each of ACCEPTED) {
+    test(each.name, async () => {
+      const { status, calls } = await askCase(each);
+      expect(calls).toEqual(each.sends().map((args) => ({ args, refused: false })));
+      expect(status).toBe(each.status ?? 200);
+    });
+  }
+
+  test("every git route is in the list, and those that reach the network ask no helper", async () => {
+    const routes = (app as unknown as { routes: Array<{ method: string; path: string }> }).routes
+      .filter(({ method, path }) => method !== "ALL" && path.startsWith("/api/git/"))
+      .map(({ method, path }) => method + " " + path);
+    const network = ["push", "pull", "fetch"].map((op) => "POST /api/git/" + op);
+    expect([...new Set(routes)].sort()).toEqual(
+      [...new Set([...ACCEPTED.map(({ route }) => route), ...network])].sort(),
+    );
+    for (const route of network) {
+      const { status, calls } = await ask(route, { cwd: repo.top });
+      expect({ route, status, calls }).toEqual({ route, status: 403, calls: [] });
+    }
+  });
+});
+
+describe("refused by the root helper today", () => {
+  for (const each of REFUSED) {
+    test(each.name, async () => {
+      const { status, answer, calls } = await askCase(each);
+      expect(calls).toEqual(each.sends().map((args) => ({ args, refused: true })));
+      expect({ status, error: answer.error }).toEqual({ status: 400, error: each.error });
+    });
+  }
+});
 
 // The longest revisions that the routes send: a SHA-256 id has 64 characters.
 test.skipIf(!canMakeSha256)(
