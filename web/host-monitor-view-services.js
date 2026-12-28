@@ -1,5 +1,6 @@
 // The Monitor's tab Services: who holds the cards, a row per holder with its settings,
-// its engine and what its cards did so far. Its name leads to its run, its cards to theirs.
+// its engine and what its cards did so far, and under it the server's cards side by side:
+// those it holds with what they do now, the others dim. Its name leads to its run, its cards to theirs.
 // In front of it stand the services that the host defines (host-monitor-view-production.js);
 // a holder that belongs to one has its name here too.
 // A part of web/host-monitor-view.js, which joins it with the others.
@@ -21,6 +22,8 @@
     ["settings", "Settings"],
     // A line under the row, only for a holder whose engine is read.
     ["engine", "Engine"],
+    // Below it, over the whole width: a place per card of the server.
+    ["strip", "Each card"],
   ];
 
   function servicesPart(view, kit) {
@@ -42,7 +45,7 @@
 
     function buildHolderRow(id) {
       const row = buildRow("holder", "holder", HOLDER_COLUMNS);
-      Object.assign(row, { key: id, open: null, told: "", indexes: [], cardMemory: [], shownCards: "", shownSettings: "[]" });
+      Object.assign(row, { key: id, open: null, told: "", indexes: [], places: [], shownCards: "", shownSettings: "[]" });
       onPoint(row.el, (on) => {
         view.pointedHolder = on ? id : null;
         view.drawMarks();
@@ -54,29 +57,68 @@
       return row;
     }
 
+    // A place in the strip: a button to the card's detail. Only a held card has figures.
+    function buildPlace(row, card) {
+      const { index, token, held } = card;
+      const el = button("holder-open", "", () => view.openDetail({ kind: "card", index }, el));
+      el.classList.toggle("host-monitor-holder-place", true);
+      el.dataset.opens = `holder ${row.key} card ${index}`;
+      el.dataset.held = String(held);
+      const head = cardName("holder-card", card);
+      const note = element("span", "holder-place-note");
+      const place = { el, note };
+      el.append(head);
+      if (held) {
+        const bar = (name) => {
+          const track = element("span", name);
+          const fill = element("span", "fill");
+          track.append(fill);
+          return { track, fill };
+        };
+        const line = (label, name) => {
+          const whole = element("span", "holder-place-line");
+          const value = element("span", name);
+          whole.append(element("span", "holder-place-name", label), value);
+          return { whole, value };
+        };
+        const [busyBar, memoryBar] = [bar("busy-bar"), bar("memory-bar")];
+        busyBar.fill.style.background = `var(${token})`;
+        const memory = line("Memory", "holder-card-memory");
+        const power = line("Power", "holder-card-power");
+        place.busy = element("span", "holder-card-busy");
+        head.append(place.busy);
+        el.append(busyBar.track, memory.whole, memoryBar.track, power.whole);
+        Object.assign(place, { busyFill: busyBar.fill, memory: memory.value, memoryFill: memoryBar.fill, power: power.value });
+      }
+      el.append(note);
+      return place;
+    }
+
     // Cards and settings get new elements only when they are other ones.
-    function drawHolderCards(row, held) {
-      const indexes = held.map(({ index }) => index);
-      if (indexes.join() !== row.shownCards) {
-        row.shownCards = indexes.join();
+    function drawHolderCards(row, strip) {
+      const indexes = strip.filter(({ held }) => held).map(({ index }) => index);
+      write(row.cards, `${indexes.length} of ${strip.length}`);
+      const shown = strip.map(({ index, held }) => `${index} ${held}`).join();
+      if (shown !== row.shownCards) {
+        row.shownCards = shown;
         row.indexes = indexes;
-        row.cardMemory = held.map(() => element("span", "holder-card-memory"));
-        const focused = row.cards.contains(doc.activeElement);
-        row.cards.replaceChildren(
-          ...held.map((card, place) => {
-            const { index } = card;
-            const el = button("holder-open", "", () => view.openDetail({ kind: "card", index }, el));
-            el.dataset.opens = `holder ${row.key} card ${index}`;
-            el.title = `Details of ${card.label}`;
-            const name = cardName("holder-card", card);
-            name.append(row.cardMemory[place]);
-            el.append(name);
-            return el;
-          }),
-        );
+        const focused = row.strip.contains(doc.activeElement);
+        row.places = strip.map((card) => buildPlace(row, card));
+        row.strip.replaceChildren(...row.places.map(({ el }) => el));
         if (focused) row.el.focus({ preventScroll: true });
       }
-      held.forEach(({ memory }, place) => write(row.cardMemory[place], memory));
+      strip.forEach(({ label, held, busy, memory, power, note, spoken }, at) => {
+        const place = row.places[at];
+        write(place.note, note);
+        place.el.title = note ? `${note}. Details of ${label}` : `Details of ${label}`;
+        place.el.setAttribute("aria-label", `${spoken}. Opens this card.`);
+        if (!held) return;
+        write(place.busy, busy.text);
+        write(place.memory, memory.text);
+        write(place.power, power);
+        place.busyFill.style.width = `${busy.share ?? 0}%`;
+        place.memoryFill.style.width = `${memory.share ?? 0}%`;
+      });
     }
 
     function drawHolderSettings(row, settings) {
@@ -111,7 +153,7 @@
         row.model.title = holder.model;
         row.name.title = holder.account;
         row.own.hidden = !holder.own;
-        drawHolderCards(row, holder.cards);
+        drawHolderCards(row, data.holderStrip(view.summary, holder.id, view.cards(), { missedPolls: view.missed }));
         drawHolderSettings(row, holder.settings);
         const line = data.engineLine(view.summary.engines, holder.id);
         row.engine.hidden = line === null;

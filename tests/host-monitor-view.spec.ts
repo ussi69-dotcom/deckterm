@@ -1192,7 +1192,13 @@ test.describe("the Monitor", () => {
       const cell = (row: number, part: string) => rows.nth(row).locator(`[data-part="${part}"]`);
       await expect(cell(0, "who")).toHaveText("vLLM");
       await expect(cell(0, "model")).toHaveText("example-org/example-model-70b");
-      await expect(cell(0, "cards").locator(".host-monitor-holder-card")).toHaveCount(2);
+      await expect(cell(0, "cards")).toHaveText("2 of 4");
+      // The server's four cards side by side under the row, the held ones marked.
+      const places = cell(0, "strip").locator(".host-monitor-holder-place");
+      await expect(places).toHaveCount(4);
+      await expect(cell(0, "strip").locator('.host-monitor-holder-place[data-held="true"]')).toHaveCount(2);
+      const boxes = await places.evaluateAll((all) => all.map((el) => el.getBoundingClientRect().top));
+      expect(Math.max(...boxes) - Math.min(...boxes)).toBeLessThan(2);
       await expect(cell(0, "memory")).toHaveText("82 GiB");
       await expect(cell(0, "container")).toHaveText("3f2a9c1d7b4e");
       await expect(cell(0, "running")).toHaveText("3 h 5 min");
