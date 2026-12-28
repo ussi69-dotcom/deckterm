@@ -7312,14 +7312,16 @@ function commonAncestorDir(a: string, b: string): string {
 const RENAME_EXISTS_MESSAGE =
   "A file or folder with that name already exists";
 
-// A revision the git routes pass as an argument: hex/HEAD/refname with an
-// optional ~N/^N, never a leading dash (argv-flag smuggling). Passed
-// argv-style, never through a shell.
+// One commit that the git routes pass as an argument: hex/HEAD/refname with an
+// optional ~N/^N, never a leading dash (argv-flag smuggling) and never a range
+// ("a..b"; no name of a branch or tag holds two dots). Passed argv-style, never
+// through a shell.
 export function isSafeGitRevision(value: string): boolean {
   return (
     value.length > 0 &&
     !value.startsWith("-") &&
-    /^([a-f0-9]{4,40}|HEAD|[\w\-\/.]+)(~\d+|\^\d+)?$/i.test(value)
+    !value.includes("..") &&
+    /^([a-f0-9]{4,40}|HEAD|[\w\-\/.]+)(~\d*|\^\d*)?$/i.test(value)
   );
 }
 
@@ -7491,16 +7493,6 @@ function gitRevisionUnknown(stderr: string): boolean {
   );
 }
 
-// The same, or a range whose full commit id is not there: git takes any full
-// id as a name and fails only when it reads the commit.
-function gitRevisionMissing(stderr: string): boolean {
-  return (
-    gitRevisionUnknown(stderr) ||
-    (!gitObjectNotHere(stderr) &&
-      gitFatalMessage(stderr).startsWith("fatal: Invalid revision range "))
-  );
-}
-
 // The one failure of GET /api/git/show that is not git's own: see
 // gitFoldersUnreadable.
 const GIT_SHOW_TOO_DEEP_MESSAGE =
@@ -7511,7 +7503,7 @@ const GIT_SHOW_TOO_DEEP_MESSAGE =
 // as well: the page shows the side before the first commit as empty, and any
 // other such side as a failure (gitShowSide in web/git-error.js).
 export function classifyGitShowFailure(exitCode: number, stderr: string) {
-  if (gitRevisionMissing(stderr)) {
+  if (gitRevisionUnknown(stderr)) {
     return { status: 404 as const, body: { error: "Commit not found" } };
   }
   if (gitNoWorkTreeMessage(stderr) === "not_a_repository") {
@@ -21585,7 +21577,7 @@ export function createWebApp(
       folder = folder.slice(0, folder.lastIndexOf("/"));
       const list = await gitShowAt(git, ref, folder);
       if (list.ok) return null;
-      if (!gitRevisionMissing(list.stderr)) return list;
+      if (!gitRevisionUnknown(list.stderr)) return list;
     }
     return null;
   }
@@ -22927,13 +22919,8 @@ export function createWebApp(
     if (!g.ok) {
       return c.json(g.body, { status: g.status as any });
     }
-    // Same ref validation as /api/git/show: hex/HEAD/refname + optional ~N/^N,
-    // never a leading dash (argv-flag smuggling), passed argv-style (no shell).
-    if (
-      !commit ||
-      commit.startsWith("-") ||
-      !/^([a-f0-9]{4,40}|HEAD|[\w\-\/.]+)(~\d+|\^\d+)?$/i.test(commit)
-    ) {
+    // Same ref validation as /api/git/show.
+    if (!commit || !isSafeGitRevision(commit)) {
       return c.json({ error: "Invalid commit reference" }, 400);
     }
     // After the ref check, before the git call: it may outlast Bun's 10 s
@@ -23454,12 +23441,8 @@ export function createWebApp(
     // and the ref is passed argv-style to `git show <ref>:<path>` — no shell).
     // Reject leading-dash refs so an option-shaped ref (e.g. "--stat", "-C")
     // can't be smuggled as a git argv flag even though the ref is spawned
-    // argv-style. `[\w\-\/.]+` permits an interior dash but never a leading one.
-    if (
-      !commit ||
-      commit.startsWith("-") ||
-      !/^([a-f0-9]{4,40}|HEAD|[\w\-\/.]+)(~\d+|\^\d+)?$/i.test(commit)
-    ) {
+    // argv-style. A range is no commit (isSafeGitRevision).
+    if (!commit || !isSafeGitRevision(commit)) {
       return c.json({ error: "Invalid commit reference" }, 400);
     }
 
@@ -23499,7 +23482,7 @@ export function createWebApp(
 
       if (!ok) {
         let failed = { code: exitCode, stderr };
-        if (gitRevisionMissing(stderr)) {
+        if (gitRevisionUnknown(stderr)) {
           // The file or the commit is not there. It is the file when git can
           // read the commit, its list of files and those of the folders on the
           // way; the index (":0") has no commit that could be missing.

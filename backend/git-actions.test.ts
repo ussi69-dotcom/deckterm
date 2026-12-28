@@ -2565,6 +2565,41 @@ test("commit-files rejects a dash-led commit ref (argv flag smuggling)", async (
   expect(res.status).toBe(400);
 });
 
+test("commit-files, show and diff take one commit, not a range, and every ordinary name of a commit", async () => {
+  const top = await patternRepo("one-commit", ["a.txt"]);
+  for (const text of ["two", "three"]) {
+    await writeFile(join(top, "a.txt"), `${text}\n`);
+    await git(top, "commit", "-q", "-am", text);
+  }
+  await git(top, "branch", "release/1.2.x");
+  await git(top, "tag", "v1.0.0");
+  const sha = (await git(top, "rev-parse", "HEAD")).trim();
+  const ask = async (commit: string) => {
+    const answers: unknown[] = [];
+    for (const route of ["commit-files", "show", "diff"]) {
+      const res = await getGit(`/api/git/${route}`, { cwd: top, commit, path: "a.txt" });
+      answers.push([route, res.status, ((await res.json()) as any).error]);
+    }
+    return { commit, answers };
+  };
+  const all = (status: number, error?: string) =>
+    ["commit-files", "show", "diff"].map((route) => [route, status, error]);
+  for (const commit of [
+    "main..",
+    "..main",
+    "HEAD~1..HEAD",
+    "v1.0.0..main",
+    "main...release/1.2.x",
+    `${sha}..${sha}`,
+    "..",
+  ]) {
+    expect(await ask(commit)).toEqual({ commit, answers: all(400, "Invalid commit reference") });
+  }
+  for (const commit of [sha, sha.slice(0, 8), "main", "release/1.2.x", "v1.0.0", "HEAD", "HEAD~2", "HEAD^", "HEAD^1"]) {
+    expect(await ask(commit)).toEqual({ commit, answers: all(200) });
+  }
+});
+
 test("status classifies every conflict XY shape as conflicted:true / section:merge", async () => {
   const shapes: Array<{
     path: string;
