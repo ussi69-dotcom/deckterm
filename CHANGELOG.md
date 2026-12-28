@@ -7,17 +7,18 @@ release candidate.
 
 ## [Unreleased]
 
-### Fixed
-
-- Git panel and IDE Source Control: with per-user isolation, Discard finds untracked files also where the repository's own setting `status.showUntrackedFiles` hides them. Before, that setting still counted there, and such a file stayed. An administrator does not have to do anything: this and the two repairs of the Git history below also work with the root helper that is already installed. For API users: a request that names an untracked folder removes the files in it and leaves the empty folder.
-- Git history: a folder that is named after a commit's id no longer breaks that commit's list of files. Before, the list showed a failure from Git.
-- Git history: with per-user isolation, the files of a merge are listed also in a repository with SHA-256 ids, and a file that is not there at a commit is told as that. Before, both failed.
-- Git history: with per-user isolation, the diff of one file of a commit is shown, also where the panel cannot show the file's two sides next to each other. Before, it said "Git diff failed" there. Unlike the repairs above, this one needs the root helper of this release: run the root step again to install it (install guide, section 7); until then this one view fails as before.
-- Git panel history and the diff tabs of IDE mode: when one side of a file's diff could not be read, the view says why. Before, it showed that side as empty, as if the commit had added or removed the whole file.
 ### Security
 
 - Git panel, IDE Source Control and quick open: nothing that they only read from a repository makes git fetch any more. In a repository that was cloned only in part (`git clone --filter`), git used to fetch a missing file in the middle of a diff, with the program and from the address that the repository's own settings name. The panel now shows only what is on the server's disk there; missing files are fetched with git in a terminal. For API users, `GET /api/git/show` answers 409 for a file that is missing on the disk. With per-user isolation, run the root step again to install the root helper of this release (install guide, section 7); until then this stays as it was there.
 - Tasks: when a judge starts, the status and the summary of changes in its prompt are read like those of the Git panel, so nothing that the repository's own settings name (`core.fsmonitor`, hooks, a diff program) is started for them.
+
+### Fixed
+
+- Git panel and IDE Source Control: with per-user isolation, Discard finds untracked files also where the repository's own setting `status.showUntrackedFiles` hides them. Before, that setting still counted there, and such a file stayed. An administrator does not have to do anything for this repair and the next two: they also work with the root helper that is already installed. For API users: with per-user isolation, a request that names an untracked folder removes the files in it and leaves the folder itself.
+- Git history: a folder that is named after a commit's id no longer breaks that commit's list of files. Before, the list showed a failure from Git.
+- Git history: with per-user isolation, the files of a merge are listed also in a repository with SHA-256 ids, and a file that is not there at a commit is told as that. Before, both failed.
+- Git history: with per-user isolation, the diff of one file of a commit is shown, also where the panel cannot show the file's two sides next to each other. Before, it said "Git diff failed" there. Unlike the three repairs above, this one needs the root helper of this release: run the root step again to install it (install guide, section 7); until then this one view fails as before.
+- Git panel history and the diff tabs of IDE mode: when one side of a file's diff could not be read, the view says why. Before, it showed that side as empty, as if the commit had added or removed the whole file.
 
 ## [1.0.0-rc.23] - 2026-12-28
 
