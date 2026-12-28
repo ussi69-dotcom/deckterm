@@ -2367,7 +2367,7 @@ describe("with the web server started", () => {
       // No code of its own: the page connects again as after any other close.
       expect([code, reason]).toEqual([1000, ""]);
       expect(received.text).not.toContain("os_mapping");
-      expect(received.text.split("Your Unix account link has changed; an administrator can say more.")).toHaveLength(2);
+      expect(received.text.split("The link to this terminal's Unix account has changed; an administrator can say more.")).toHaveLength(2);
     }, 15_000);
   }
 

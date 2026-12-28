@@ -11174,7 +11174,7 @@ async function stopSessionOfRevoked(term: Terminal): Promise<void> {
 // exited, a socket that is closed) must not skip those after it.
 
 const ACCOUNT_LINK_CHANGED_TEXT =
-  "\r\nYour Unix account link has changed; an administrator can say more.\r\n";
+  "\r\nThe link to this terminal's Unix account has changed; an administrator can say more.\r\n";
 
 function closeSocketsOfRevoked(term: Terminal, reason: string) {
   try {
