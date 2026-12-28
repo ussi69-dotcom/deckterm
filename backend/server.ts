@@ -22429,7 +22429,11 @@ export function createWebApp(
         if (statusExit === 0 && statusOut.trimStart().startsWith("??")) {
           // Resolve the absolute path for --no-index (git diff --no-index
           // expects real filesystem paths, not relative-to-cwd)
-          const absPath = path.startsWith("/") ? path : `${cwd}/${path}`;
+          const absPath = resolve(cwd, path);
+          // git compares what a link to a folder holds, so a link that
+          // leads out of the allowed roots is refused like every other path.
+          if ((await wayOfPath(absPath)).kind === "leaves")
+            return c.json(leavesRootsBody(absPath), 403);
           const noIndexRes = await runGit(g.git, [
             "diff",
             "--no-index",

@@ -7,8 +7,8 @@ import {
   GIT_TOP_UNKNOWN_MESSAGE,
 } from "./git-readonly";
 import { rmSync } from "node:fs";
-import { mkdir, mkdtemp, rm, writeFile, readFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { mkdir, mkdtemp, rm, symlink, writeFile, readFile } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import {
   bootstrapFirstAdmin,
   initializeFoundationState,
@@ -2168,6 +2168,66 @@ test("diff falls back to --no-index for an untracked file (was empty)", async ()
   expect(data.diff).toContain("brand new line");
   expect(data.diff).toContain("+brand new line");
   await rm(join(repo, "fresh-untracked.txt"), { force: true });
+});
+
+test("the diff of an untracked link that leads out of the roots is refused, whatever is outside", async () => {
+  const outside = await mkdtemp(join(process.env.HOME || "/tmp", ".deckterm-gitactions-outside-"));
+  const probe = join(outside, "probe");
+  const link = join(repo, "untracked-link");
+  const diff = async () => {
+    const res = await app.fetch(
+      new Request(
+        `http://deckterm.test/api/git/diff?cwd=${encodeURIComponent(repo)}&path=untracked-link`,
+      ),
+    );
+    return { status: res.status, body: await res.text() };
+  };
+  // git compares a folder's file "null" when it is given a folder there.
+  const folder = async () => {
+    await mkdir(probe);
+    await writeFile(join(probe, "null"), "outside words\n");
+  };
+  try {
+    // Written out, not joined: join() would take the ".." away.
+    for (const target of [probe, `${probe}/../../${basename(allowedRoot)}/repo/a.txt`]) {
+      await symlink(target, link);
+      const seen: Array<{ status: number; body: string }> = [];
+      for (const make of [folder, () => writeFile(probe, "outside words"), async () => {}]) {
+        await make();
+        seen.push(await diff());
+        await rm(probe, { recursive: true, force: true });
+      }
+      expect(seen[0].status).toBe(403);
+      expect(JSON.parse(seen[0].body)).toMatchObject({ reason: "no_matching_root", path: link });
+      expect(seen[0].body).not.toContain("outside words");
+      expect(seen[1]).toEqual(seen[0]);
+      expect(seen[2]).toEqual(seen[0]);
+      await rm(link);
+    }
+    // "link/.." is the folder of the link, for git's list and for the read.
+    await symlink(probe, link);
+    await mkdir(probe);
+    await writeFile(join(outside, "fresh.txt"), "outside words\n");
+    await writeFile(join(repo, "fresh.txt"), "inside words\n");
+    const back = await app.fetch(
+      new Request(
+        `http://deckterm.test/api/git/diff?cwd=${encodeURIComponent(repo)}&path=${encodeURIComponent("untracked-link/../fresh.txt")}`,
+      ),
+    );
+    const backBody = await back.text();
+    expect(backBody).not.toContain("outside words");
+    expect([back.status, backBody.includes("+inside words")]).toEqual([200, true]);
+    await rm(join(repo, "fresh.txt"));
+    await rm(link);
+    // A link to a place inside is shown as git shows it.
+    await symlink("a.txt", link);
+    const inside = await diff();
+    expect(inside.status).toBe(200);
+    expect(JSON.parse(inside.body).diff).toContain("+a.txt");
+  } finally {
+    await rm(link, { force: true });
+    await rm(outside, { recursive: true, force: true });
+  }
 });
 
 test("status -uall lists files inside an untracked directory individually", async () => {
