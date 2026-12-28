@@ -31,7 +31,7 @@ test("each listed route gets its own bound plus the margin", () => {
   expect(slowAnswerSeconds("GET /api/git/status")).toBe(41);
   expect(slowAnswerSeconds("GET /api/git/diff")).toBe(61);
   expect(slowAnswerSeconds("GET /api/git/log")).toBe(51);
-  expect(slowAnswerSeconds("GET /api/git/show")).toBe(41);
+  expect(slowAnswerSeconds("GET /api/git/show")).toBe(241);
   expect(slowAnswerSeconds("GET /api/git/commit-files")).toBe(31);
   for (const route of ["branches", "stash"])
     expect(slowAnswerSeconds(`GET /api/git/${route}`)).toBe(21);

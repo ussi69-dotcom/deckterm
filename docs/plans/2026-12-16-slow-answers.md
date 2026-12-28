@@ -120,6 +120,8 @@ nothing (to tell a missing file from a missing commit), so the limit of both is 
 
 Changed on 28 December 2026: with per-user isolation `show` may ask a third git call, for a missing file at a merge
 named by a long id or name, so its limit is 41 s.
+For a missing file in a folder `show` then asks for the folders of its path one by one, at most 20, so its limit is
+now 241 s (6 + 3 x 10 + 20 x 10 + 5).
 
 Changed on 24 December 2026: the end of a terminal answers only when the stop is proven, so its limit is 55 s: 25 s for
 the stop and the question whether the session is still there (15 + 2 x 5), as long again for another end or a restore of

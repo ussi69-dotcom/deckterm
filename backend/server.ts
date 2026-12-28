@@ -38,6 +38,7 @@ import {
   refusedRoute,
 } from "./services/disabled-person-gate";
 import {
+  GIT_SHOW_FOLDERS_AT_MOST,
   SLOW_ANSWER_MARGIN_SECONDS,
   allowAnswerWithin,
   allowSlowAnswer,
@@ -7424,6 +7425,11 @@ function gitRevisionMissing(stderr: string): boolean {
       gitFatalMessage(stderr).startsWith("fatal: Invalid revision range "))
   );
 }
+
+// The one failure of GET /api/git/show that is not git's own: see
+// gitFoldersUnreadable.
+const GIT_SHOW_TOO_DEEP_MESSAGE =
+  "This file lies in too many folders inside each other to tell whether it was there at that commit.";
 
 // The answer of GET /api/git/show when git failed for another reason than a
 // file that is not there. A commit or a repository that is not there is 404
@@ -21495,6 +21501,32 @@ export function createWebApp(
     return first.ok || !gitRevisionUnknown(first.stderr) ? first : own;
   }
 
+  // For a file that git did not find in a commit whose own list of files can be
+  // read: null when it is not there, else the failure that leaves this open. git
+  // says the same of a file that is not there and of one below a folder whose
+  // list it could not read, so the folder is asked for by itself. When it can be
+  // read, every list on the way was read. When git does not find the folder
+  // either, the one above it is asked, up to the top folder.
+  async function gitFoldersUnreadable(git: GitCwd, ref: string, path: string) {
+    let folder = path;
+    for (let asked = 0; folder.lastIndexOf("/") > 0; asked++) {
+      if (asked === GIT_SHOW_FOLDERS_AT_MOST) {
+        return { code: 128, stderr: GIT_SHOW_TOO_DEEP_MESSAGE };
+      }
+      folder = folder.slice(0, folder.lastIndexOf("/"));
+      const list = await gitShowAt(git, ref, folder);
+      if (list.ok) return null;
+      if (!gitRevisionMissing(list.stderr)) return list;
+    }
+    return null;
+  }
+
+  // What a commit or the index (":0") holds at a path: a file's text or a
+  // folder's list of names.
+  function gitShowAt(git: GitCwd, ref: string, path: string) {
+    return runGit(git, ["show", `${ref}:${path}`, "--"], undefined, GIT_PROBE_ENV);
+  }
+
   // The optional top folder a path call names (`gitTop`, see gitCwdAtTop):
   // absent or null is "not given"; any other value but a string is refused.
   function readSeenGitTop(
@@ -23404,26 +23436,23 @@ export function createWebApp(
         output: content,
         stderr,
         code: exitCode,
-      } = await runGit(
-        g.git,
-        ["show", `${ref}:${path}`, "--"],
-        undefined,
-        GIT_PROBE_ENV,
-      );
+      } = await gitShowAt(g.git, ref, path);
 
       if (!ok) {
         let failed = { code: exitCode, stderr };
         if (gitRevisionMissing(stderr)) {
           // The file or the commit is not there. It is the file when git can
-          // read the commit and its list of files; the index (":0") has no
-          // commit that could be missing.
-          const at = ref.startsWith(":")
-            ? null
-            : await gitCommitReadable(g.git, ref);
-          if (!at || at.ok) {
+          // read the commit, its list of files and those of the folders on the
+          // way; the index (":0") has no commit that could be missing.
+          let unreadable: typeof failed | null = null;
+          if (!ref.startsWith(":")) {
+            const at = await gitCommitReadable(g.git, ref);
+            unreadable = at.ok ? await gitFoldersUnreadable(g.git, ref, path) : at;
+          }
+          if (!unreadable) {
             return c.json({ error: "File not found at commit" }, 404);
           }
-          failed = at;
+          failed = unreadable;
         }
         const failure = classifyGitShowFailure(failed.code, failed.stderr);
         return c.json(failure.body, failure.status);

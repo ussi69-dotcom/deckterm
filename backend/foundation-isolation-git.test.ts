@@ -449,6 +449,18 @@ const ACCEPTED: Case[] = [
     status: 404,
   },
   {
+    name: "a file whose folders are not there at a commit",
+    route: "GET /api/git/show",
+    params: { commit: "files", path: "no such/deep/side.txt" },
+    sends: () => [
+      ["show", repo.files + ":no such/deep/side.txt", "--"],
+      [...CHANGED_FILES, repo.files + "^{commit}.." + repo.files + "^{commit}"],
+      ["show", repo.files + ":no such/deep", "--"],
+      ["show", repo.files + ":no such", "--"],
+    ],
+    status: 404,
+  },
+  {
     name: "the diff of a whole commit",
     route: "GET /api/git/diff",
     params: { commit: "files" },

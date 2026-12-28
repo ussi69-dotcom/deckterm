@@ -7,7 +7,7 @@ import {
   GIT_TOP_UNKNOWN_MESSAGE,
 } from "./git-readonly";
 import { rmSync } from "node:fs";
-import { mkdtemp, rm, writeFile, readFile } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile, readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import {
   bootstrapFirstAdmin,
@@ -2735,6 +2735,88 @@ test("show says 'File not found at commit' only when git says so of the path", a
   expect(await show("HEAD", "a.txt", plain)).toEqual([404, "Not a git repository"]);
 });
 
+test("show says 'File not found at commit' only when the lists of the folders on the way could be read", async () => {
+  const top = join(allowedRoot, "show-folders");
+  await git(allowedRoot, "init", "-b", "main", "show-folders");
+  await git(top, "config", "user.email", "test@deckterm.local");
+  await git(top, "config", "user.name", "DeckTerm Test");
+  await mkdir(join(top, "one/two"), { recursive: true });
+  for (const path of ["a.txt", "one/x.txt", "one/two/y.txt"]) await writeFile(join(top, path), path);
+  await git(top, "add", ".");
+  await git(top, "commit", "-m", "files");
+  // Each "git show" that the route started, by what it asked for.
+  let asked: string[] = [];
+  setGitCallSeamsForTests({
+    spawn: (argv, options) => {
+      if (argv.includes("show")) asked.push(argv.at(-2)!);
+      return Bun.spawn(argv, options as any) as any;
+    },
+  });
+  const show = async (path: string, commit = "main") => {
+    asked = [];
+    const res = await app.fetch(
+      new Request(
+        `http://deckterm.test/api/git/show?${new URLSearchParams({ cwd: top, commit, path })}`,
+      ),
+    );
+    const { error, message } = (await res.json()) as any;
+    return { status: res.status, error, message, folders: asked.slice(1) };
+  };
+  const noFile = (...folders: string[]) => ({
+    status: 404,
+    error: "File not found at commit",
+    message: undefined,
+    folders: folders.map((folder) => `main:${folder}`),
+  });
+  const failed = (message: string, ...folders: string[]) => ({
+    ...noFile(...folders),
+    status: 502,
+    error: "Git show failed",
+    message: expect.stringContaining(message),
+  });
+  const lose = async (folder: string) => {
+    const id = (await git(top, "rev-parse", `main:${folder}`)).trim();
+    const path = join(top, ".git/objects", id.slice(0, 2), id.slice(2));
+    const list = await readFile(path);
+    await rm(path, { force: true });
+    return () => writeFile(path, list);
+  };
+  try {
+    // Nothing is lost. A file in the top folder needs no further question.
+    expect(await show("gone.txt")).toEqual(noFile());
+    expect(await show("one/two/gone.txt")).toEqual(noFile("one/two"));
+    expect(await show("gone/y.txt")).toEqual(noFile("gone"));
+    expect(await show("gone/two/y.txt")).toEqual(noFile("gone/two", "gone"));
+    expect(await show("one/gone/y.txt")).toEqual(noFile("one/gone", "one"));
+    expect(await show("a.txt/y.txt")).toEqual(noFile("a.txt"));
+    expect(await show("gone/two/y.txt", "INDEX")).toEqual(noFile());
+    // At most 20 folders are asked for. Beyond them nobody knows.
+    const deep = (folders: number) => "d/".repeat(folders) + "y.txt";
+    expect(await show(deep(20))).toMatchObject({ status: 404, error: "File not found at commit" });
+    expect(asked).toHaveLength(1 + 20);
+    expect(await show(deep(21))).toMatchObject({
+      status: 502,
+      error: "Git show failed",
+      message:
+        "This file lies in too many folders inside each other to tell whether it was there at that commit.",
+    });
+    expect(asked).toHaveLength(1 + 20);
+
+    // The list of the file's own folder is lost, then the one above it.
+    const restore = await lose("one/two");
+    expect(await show("one/two/y.txt")).toEqual(failed("main:one/two", "one/two"));
+    expect(await show("one/two/gone.txt")).toEqual(failed("main:one/two", "one/two"));
+    expect((await show("one/x.txt")).status).toBe(200);
+    await restore();
+    await lose("one");
+    expect(await show("one/two/y.txt")).toEqual(failed("main:one", "one/two", "one"));
+    expect(await show("one/x.txt")).toEqual(failed("main:one", "one"));
+    expect(await show("gone/y.txt")).toEqual(noFile("gone"));
+  } finally {
+    setGitCallSeamsForTests({});
+  }
+});
+
 test("a git show that failed for another reason is not answered as a missing file", () => {
   const dubious = "fatal: detected dubious ownership in repository at '/x'";
   expect(classifyGitShowFailure(128, `${dubious}\n`)).toEqual({
@@ -2843,6 +2925,11 @@ for (const kind of GIT_KINDS) test(`in a repository that was cloned only in part
     expect((await ask("status")).status).toBe(200);
     expect((await ask("log", { path: "a.txt" })).body.commits).toHaveLength(2);
 
+    // The list of the folder that holds the file is missing.
+    partial.lose("main:sub");
+    expect(await ask("show", { commit: "main", path: "sub/b.txt" })).toEqual(
+      fails(partial.saysNotHere(kind, ["show"]) ? 409 : 502, "Git show failed", "show"),
+    );
     partial.lose("main^{tree}");
     expect(await ask("log", { path: "a.txt" })).toEqual(fails(400, "Git log failed", "log"));
     expect(await ask("status")).toEqual(fails(502, "Git status failed", "status"));
