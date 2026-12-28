@@ -225,6 +225,28 @@ export function localHelperEnv(
   return out;
 }
 
+/** The helper refuses "/" as the root of a request. When "/" is the allowed root
+ * it gets the deepest folder that holds every path of the request instead. An
+ * entry of "/" itself has no such folder, so its request stays refused. */
+function withRootBelowSlash(req: Record<string, unknown>): Record<string, unknown> {
+  if (req.root !== "/") return req;
+  const keys = ["path", "toPath", "quarantinePath"].filter((key) => typeof req[key] === "string");
+  const paths = keys.map((key) => (req[key] as string).split("/"));
+  const [first = []] = paths;
+  let shared = 0;
+  while (
+    shared < first.length - 1 &&
+    paths.every((names) => shared < names.length - 1 && names[shared] === first[shared])
+  )
+    shared++;
+  if (shared === 0) return req;
+  return {
+    ...req,
+    root: `/${first.slice(0, shared).join("/")}`,
+    ...Object.fromEntries(keys.map((key, i) => [key, paths[i]!.slice(shared).join("/")])),
+  };
+}
+
 /** Run the fd-contained helper directly as the service uid. This is used only
  * for operations whose legacy node:fs equivalent cannot provide an atomic
  * no-replace/CAS contract. It does not cross an OS privilege boundary. */
@@ -234,7 +256,7 @@ async function callLocalHelper(
   let proc: ReturnType<typeof Bun.spawn>;
   try {
     proc = Bun.spawn(["python3", LOCAL_FS_HELPER], {
-      stdin: Buffer.from(JSON.stringify(req), "utf8"),
+      stdin: Buffer.from(JSON.stringify(withRootBelowSlash(req)), "utf8"),
       stdout: "pipe",
       stderr: "pipe",
       env: localHelperEnv(process.env),

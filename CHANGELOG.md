@@ -11,6 +11,10 @@ release candidate.
 
 - Files, Git, search and terminals, without per-user isolation: when none of the folders in `ALLOWED_FILE_ROOTS` exists, every path is refused, and the server log says so once. Before, the service account's home folder took their place, which opened it where `DECKTERM_LEGACY_NO_BOOTSTRAP` is on; elsewhere a second check still refused it. A folder that appears later is used from the next request on; one that is set through a link needs a restart.
 
+### Fixed
+
+- Files, Git, search and terminals, without per-user isolation: `ALLOWED_FILE_ROOTS=/` (with `DECKTERM_ALLOW_ROOT_FILESYSTEM=1`) means every folder. Before, everything below `/` was refused. What needs the Trash (delete, replace in files, an upload over a file) works only in folders that the setting names beside `/`.
+
 ## [1.0.0-rc.24] - 2026-12-29
 
 ### Security

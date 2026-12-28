@@ -291,6 +291,23 @@ describe("LegacyFsExecutor never damages an existing file", () => {
     expect(readFileSync(join(base, "c.txt"), "utf8")).toBe("source");
   });
 
+  test('below "/" as the root an entry is made, renamed and never replaced; an entry of "/" itself is refused', async () => {
+    const ex = getFsExecutor({ kind: "legacy" });
+    const real = realpathSync(base);
+    const at = (name: string) => join(real, name).slice(1);
+    mkdirSync(join(real, "one"));
+    await ex.create("/", at("one/new.txt"), Buffer.from("new"));
+    await ex.rename("/", at("one/new.txt"), at("moved.txt"));
+    expect(readFileSync(join(real, "moved.txt"), "utf8")).toBe("new");
+    await ex.create("/", at("one/new.txt"), Buffer.from("second"));
+    await expect(ex.rename("/", at("one/new.txt"), at("moved.txt"))).rejects.toMatchObject({ code: "exists" });
+    await expect(ex.identity("/", "tmp")).rejects.toMatchObject({ code: "bad_request" });
+    await expect(ex.rename("/", at("moved.txt"), "deckterm-no-such-entry")).rejects.toMatchObject({
+      code: "bad_request",
+    });
+    expect(readFileSync(join(real, "moved.txt"), "utf8")).toBe("new");
+  });
+
   test("a save keeps the permission bits of the file it replaces", async () => {
     const ex = getFsExecutor({ kind: "legacy" });
     writeFileSync(join(base, "secret.env"), "A=1\n", { mode: 0o600 });

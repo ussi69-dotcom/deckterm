@@ -764,6 +764,7 @@ import {
   type AllowedRoot,
   type PathWay,
   followPathWay,
+  isAtOrBelow,
   pathText,
 } from "./forbidden-root";
 import {
@@ -5752,9 +5753,14 @@ async function getLinkedHome(): Promise<AllowedRoot | null> {
 }
 
 function isWithinAllowedRoots(pathValue: string, roots: string[]): boolean {
-  return roots.some(
-    (root) => pathValue === root || pathValue.startsWith(`${root}/`),
-  );
+  return roots.some((root) => isAtOrBelow(pathValue, root));
+}
+
+// The absolute path of a place in a root, spelled as in the request. The root
+// can be "/".
+function pathInRoot(root: string, relPath: string): string {
+  if (!relPath) return root;
+  return root === "/" ? `/${relPath}` : `${root}/${relPath}`;
 }
 
 // "…outside the allowed roots or does not exist" wording for a path refused by
@@ -6885,9 +6891,7 @@ export function normalizeBrokeredSearchPath(
   let rel = rawPath;
   if (rel === ".") rel = "";
   else if (rel.startsWith("./")) rel = rel.slice(2);
-  const base = reldir ? `${root}/${reldir}` : root;
-  if (!rel) return base;
-  return `${base}/${rel}`;
+  return pathInRoot(pathInRoot(root, reldir), rel);
 }
 
 // Rewrites a raw NUL-delimited grep result line ("relpath\0lineno:text") so its
@@ -6922,11 +6926,11 @@ function postFilterBrokeredMatches(
   root: string,
   reldir: string,
 ): ScopedSearchMatch[] {
-  const base = reldir ? `${root}/${reldir}` : root;
+  const base = pathInRoot(root, reldir);
   const filtered: ScopedSearchMatch[] = [];
   for (const m of matches) {
     if (isSecretSearchMatch(m.path)) continue;
-    if (m.path !== base && !m.path.startsWith(`${base}/`)) continue;
+    if (!isAtOrBelow(m.path, base)) continue;
     filtered.push(m);
   }
   return filtered;
@@ -7552,12 +7556,10 @@ async function canonicalReplaceCandidate(
   if (ctx.kind === "legacy") {
     // Also refuses the Trash, the state folder and a way that leaves the roots.
     const real = await resolveAllowedPath(absPath);
-    return real && (real === root || real.startsWith(`${root}/`)) ? real : null;
+    return real && isAtOrBelow(real, root) ? real : null;
   }
   const canon = canonicalizeLexical(absPath);
-  if (!canon) return null;
-  if (canon === root || canon.startsWith(`${root}/`)) return canon;
-  return null;
+  return canon && isAtOrBelow(canon, root) ? canon : null;
 }
 
 // BROKERED IDENTITY NOTE: scripts/broker/deckterm-fs-helper's `stat` op
@@ -7600,7 +7602,7 @@ async function buildReplacePreview(
   replacement: string,
   explicitPaths: string[] | null,
 ): Promise<{ status: number; body: Record<string, unknown> }> {
-  const resolvedDir = reldir ? `${root}/${reldir}` : root;
+  const resolvedDir = pathInRoot(root, reldir);
 
   let candidateAbsPaths: string[];
   let searchTruncated = false;
@@ -7614,7 +7616,7 @@ async function buildReplacePreview(
 
   if (explicitPaths && explicitPaths.length > 0) {
     candidateAbsPaths = explicitPaths.map((p) =>
-      p.startsWith("/") ? p : `${resolvedDir}/${p}`,
+      p.startsWith("/") ? p : pathInRoot(resolvedDir, p),
     );
   } else if (ctx.kind === "legacy") {
     const result = await runScopedSearch({
@@ -8421,7 +8423,7 @@ async function walkScopedFileTree(
   let scanned = 0;
   let dirsVisited = 0;
   const startedAt = Date.now();
-  const isRootOrInside = (p: string) => p === root || p.startsWith(`${root}/`);
+  const isRootOrInside = (p: string) => isAtOrBelow(p, root);
 
   type StackEntry = { dir: string; rel: string; depth: number };
   const stack: StackEntry[] = [{ dir: root, rel: "", depth: 0 }];
@@ -8630,7 +8632,7 @@ async function listGitScopedFiles(
   const entries = listing.stdout.split("\0");
   // A cut-off listing ends mid-path: drop the partial last entry.
   if (truncated) entries.pop();
-  const isInside = (p: string) => p === base || p.startsWith(`${base}/`);
+  const isInside = (p: string) => isAtOrBelow(p, base);
   const seen = new Set<string>();
   const files: ScopedTreeFile[] = [];
   // Where each folder of the listing leads, looked up once: git still names
@@ -8699,10 +8701,7 @@ function resolveFoundationRootIdForPath(
   pathValue: string,
 ): string | null {
   const matchingRoots = state.roots
-    .filter(
-      (root) =>
-        pathValue === root.path || pathValue.startsWith(`${root.path}/`),
-    )
+    .filter((root) => isAtOrBelow(pathValue, root.path))
     .sort((a, b) => b.path.length - a.path.length);
   return matchingRoots[0]?.id || null;
 }
@@ -19503,9 +19502,7 @@ export function createWebApp(
       return result;
     };
 
-    const displayPath = scoped.relPath
-      ? `${scoped.root}/${scoped.relPath}`
-      : scoped.root;
+    const displayPath = pathInRoot(scoped.root, scoped.relPath);
     try {
       return c.json(
         await readDirectory(scoped.root, scoped.relPath, displayPath),
@@ -19519,7 +19516,7 @@ export function createWebApp(
         const fb = await resolveScopedFsPath(c, execCtx.ctx, fallbackPath);
         if (fb.ok) {
           fellBack = true;
-          const fbDisplay = fb.relPath ? `${fb.root}/${fb.relPath}` : fb.root;
+          const fbDisplay = pathInRoot(fb.root, fb.relPath);
           return c.json(await readDirectory(fb.root, fb.relPath, fbDisplay));
         }
       }
@@ -20034,7 +20031,7 @@ export function createWebApp(
         );
       }
       return c.json({
-        path: scoped.relPath ? `${scoped.root}/${scoped.relPath}` : scoped.root,
+        path: pathInRoot(scoped.root, scoped.relPath),
         content: data.toString("utf8"),
         mtimeMs: fileStat.mtimeMs,
         size: fileStat.size,
@@ -20076,9 +20073,7 @@ export function createWebApp(
     if (!scoped.ok)
       return c.json(scoped.body, { status: scoped.status as any });
     const fx = getFsExecutor(execCtx.ctx);
-    const displayPath = scoped.relPath
-      ? `${scoped.root}/${scoped.relPath}`
-      : scoped.root;
+    const displayPath = pathInRoot(scoped.root, scoped.relPath);
 
     try {
       // "Keep mine" after a save conflict (audit R6): the version on disk
@@ -20865,7 +20860,7 @@ export function createWebApp(
         const savedRel = scoped.relPath
           ? `${scoped.relPath}/${savedName}`
           : savedName;
-        const destDisplay = `${scoped.root}/${savedRel}`;
+        const destDisplay = pathInRoot(scoped.root, savedRel);
         debug(`File uploaded: ${destDisplay}`);
 
         return c.json({
@@ -20907,9 +20902,7 @@ export function createWebApp(
     if (!scoped.ok)
       return c.json(scoped.body, { status: scoped.status as any });
     const fx = getFsExecutor(execCtx.ctx);
-    const dirDisplay = scoped.relPath
-      ? `${scoped.root}/${scoped.relPath}`
-      : scoped.root;
+    const dirDisplay = pathInRoot(scoped.root, scoped.relPath);
 
     const mkdirChange = await beginPanelChange(c, "file.mkdir", scoped.rootId, {
       brokered: fx.brokered,
@@ -20951,9 +20944,7 @@ export function createWebApp(
     // Security: never delete a root itself. The reconstructed abs path guards the
     // legacy realpath'd roots; brokered additionally can never target the root
     // (relPath === "" is refused by the helper) — belt and suspenders here.
-    const absPath = scoped.relPath
-      ? `${scoped.root}/${scoped.relPath}`
-      : scoped.root;
+    const absPath = pathInRoot(scoped.root, scoped.relPath);
     const protectedRoots = await getAllowedRealRoots();
     if (
       scoped.relPath === "" ||
