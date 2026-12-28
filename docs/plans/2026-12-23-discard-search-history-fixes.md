@@ -85,10 +85,22 @@ A `.git` folder that holds only `HEAD`, and a `.git` link that leads nowhere, ar
 the folder: the link's target may only be away for the moment. When a folder lists two names that differ only in case
 or in the Unicode form of their letters and the disk takes one of them for the tracked name, the request is refused,
 because DeckTerm cannot tell which one. With per-user isolation every folder on the way to a tracked path costs one
-call of the root helper, whose request takes one folder. The route tells git to list untracked folders whatever the
-repository's `status.showUntrackedFiles` says, but the root helper does not allow that argument: with per-user
-isolation and the value `no`, untracked paths are not found: the answer does not name them, and a request of nothing
-else is refused as `nothing_to_discard`.
+call of the root helper, whose request takes one folder.
+
+**An untracked folder with per-user isolation.** The route tells git to list untracked paths whatever the repository's
+`status.showUntrackedFiles` says. Without isolation it asks for `-unormal`, which lists an untracked folder as one entry.
+The root helper refuses that argument and takes `-uall`, in every release, so no administrator has to do anything; it
+lists the files of the folder one by one. For a file the result is the same. The page names files only, so the
+difference is for an API request that names a folder:
+
+- the files in it that git does not ignore are removed, and `discarded.untracked` names each of them. The folder itself
+  stays, with its subfolders, empty ones too, and with what git ignores. The answer has no `kept` then;
+- a repository in it, a bare one too, refuses the whole request as before, and the sentence names the repository. The
+  look at the folders above an untracked path finds it, because the path of each file is looked at;
+- each subfolder with such files costs a call of the root helper before anything is removed, and every file is an
+  argument of the one `git clean`. A folder with very many subfolders takes long, and one with so many files that
+  their names do not fit into one command (about 2 MB on Linux) cannot be discarded in one request: the call
+  fails before git starts, and nothing is removed.
 
 ## 2. Search: results lost to DeckTerm's own folder
 

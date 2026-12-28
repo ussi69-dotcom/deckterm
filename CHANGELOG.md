@@ -7,6 +7,10 @@ release candidate.
 
 ## [Unreleased]
 
+### Fixed
+
+- Git panel and IDE Source Control: with per-user isolation, Discard finds untracked files also where the repository's own setting `status.showUntrackedFiles` hides them. Before, that setting still counted there, and such a file stayed. An administrator does not have to do anything: it also works with the root helper that is already installed. For API users: a request that names an untracked folder removes the files in it and leaves the empty folder.
+
 ## [1.0.0-rc.23] - 2026-12-28
 
 ### Security

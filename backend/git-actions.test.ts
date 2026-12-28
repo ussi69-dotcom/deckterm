@@ -1502,7 +1502,7 @@ test("discard says when a part of an untracked folder stayed", async () => {
 test("untrackedMode gives the root helper no argument it refuses", async () => {
   const { untrackedMode } = await import("./git-discard-check");
   expect(untrackedMode("legacy")).toEqual(["-unormal"]);
-  expect(untrackedMode("brokered")).toEqual([]);
+  expect(untrackedMode("brokered")).toEqual(["-uall"]);
 });
 
 test("discard looks into untracked folders whatever the repository's own status.showUntrackedFiles says", async () => {

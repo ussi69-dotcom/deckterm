@@ -156,10 +156,14 @@ export async function checkDiscard(
   // With something new at the path of a staged deletion nobody can tell which
   // of the two is meant. The panel lists the new file in a row of its own; a
   // request from there names untracked files only and brings no tracked entry.
+  // A new folder there is one entry, or with -uall the files in it.
   const fresh = new Set(asked.untracked);
   const replaced = asked.tracked
     .filter(({ rawStatus }) => rawStatus === "D ")
-    .flatMap(({ path }) => [path, `${path}/`].filter((place) => fresh.has(place)));
+    .flatMap(({ path }) => [
+      ...(fresh.has(path) ? [path] : []),
+      ...(asked.untracked?.some((place) => place.startsWith(`${path}/`)) ? [`${path}/`] : []),
+    ]);
   if (replaced.length > 0) {
     return {
       reason: "staged_deletion",
@@ -479,13 +483,16 @@ export function stagedInPlaceOf(
 }
 
 /**
- * The argument that makes git status list an untracked folder as one entry,
- * whatever the repository's own status.showUntrackedFiles says: with "no" the
- * folder is not listed, so nobody would look into it. The root helper of
- * per-user isolation refuses this argument, so there the setting still counts.
+ * The argument that makes git status list what is untracked whatever the
+ * repository's own status.showUntrackedFiles says: with "no" nothing untracked
+ * is listed, and nobody would look into a folder. An untracked folder is one
+ * entry then. The root helper of per-user isolation refuses that argument and
+ * takes -uall, in every version that this server starts with: there a folder
+ * is listed as the files in it, so these are removed one by one and the folder
+ * itself stays.
  */
 export function untrackedMode(kind: "legacy" | "brokered"): string[] {
-  return kind === "brokered" ? [] : ["-unormal"];
+  return [kind === "brokered" ? "-uall" : "-unormal"];
 }
 
 /**
