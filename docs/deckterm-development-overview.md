@@ -139,8 +139,9 @@ impl plán `docs/plans/2026-06-16-vscode-phase3-explorer-git-timeline.md`):**
 - **Per-file timeline** (`8da0284`): „Timeline" tab v pravém panelu nad
   `GET /api/git/log?path=`; klik na commit → diff revize přes existující
   `renderMergeDiff`. Scope: current-path only; root/add diff fallbackuje na
-  prázdnou stranu (backend `show` regex odmítá `<sha>~1`/`^`, proto se jako prevRef
-  bere full hash předchozího log entry, root → empty-tree sha).
+  prázdnou stranu (jako prevRef se bere full hash předchozího log entry, root →
+  empty-tree sha). Stránka žádá o 50 commitů: má-li seznam plných 50, může pokračovat,
+  a poslední řádek se proto porovnává s rodičem commitu (`<sha>~1`), ne s empty tree.
 - Testy: `git-status-store.test.js`, `git-decorations.test.js`, `git-timeline.test.js`,
   `editor-git-gutter.test.js` (vše v `test:unit`), e2e `explorer-git-decorations.spec.ts`,
   `git-timeline.spec.ts`, `editor-git-gutter.spec.ts`. Full unit + 19 e2e zelené na 4174.

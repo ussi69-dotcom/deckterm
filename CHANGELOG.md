@@ -18,6 +18,9 @@ release candidate.
 - Git: `GET /api/git/commit-files`, `GET /api/git/show` and `GET /api/git/diff` answer a range (`a..b`) in the place of a commit with 400 "Invalid commit reference", and take `HEAD^` and `HEAD~` like `HEAD^1` and `HEAD~1`.
 - Terminals, with per-user isolation: when a person's link to their Unix account is suspended or removed, or the account has changed, their open terminals say so in one sentence. Before, an internal word such as `os_mapping_deleted` was printed after the prompt.
 - Server: when `HOME` is not set for the service, the home folder comes from the system's account database. Before, a fixed path was used.
+### Fixed
+
+- Git panel: in the history of a file with more than 50 commits, the oldest commit in the list shows what it changed. Before, it showed the whole file as added.
 
 ## [1.0.0-rc.24] - 2026-12-29
 

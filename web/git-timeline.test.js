@@ -1,6 +1,7 @@
 const { test, expect, describe } = require("bun:test");
 const {
   EMPTY_TREE_SHA,
+  TIMELINE_LIMIT,
   relativeDate,
   buildTimelineEntries,
   revPairForCommit,
@@ -52,6 +53,12 @@ describe("buildTimelineEntries", () => {
     expect(rows[2].isRoot).toBe(true);
   });
 
+  test("the last entry of a list as long as was asked for is not taken as the root commit", () => {
+    const list = Array.from({ length: TIMELINE_LIMIT }, (_, i) => ({ hash: `c${i}` }));
+    expect(buildTimelineEntries(list).some((row) => row.isRoot)).toBe(false);
+    expect(buildTimelineEntries(list.slice(1)).at(-1).isRoot).toBe(true);
+  });
+
   test("derives short hash from full hash when hash field missing", () => {
     const rows = buildTimelineEntries([
       { fullHash: "deadbeef0000000000000000000000000000beef", message: "x" },
@@ -85,7 +92,7 @@ describe("revPairForCommit", () => {
     expect(pair.prevRef).toBe("4b825dc642cb6eb9a060e54bf8d69288fbee4904");
   });
 
-  test("never uses ~1 / ^ parent expressions (backend rejects them)", () => {
+  test("a complete list never needs a parent expression", () => {
     const rows = buildTimelineEntries(LOG);
     for (let i = 0; i < rows.length; i++) {
       const pair = revPairForCommit(rows[i], rows[i].isRoot, rows[i + 1]);
@@ -94,10 +101,10 @@ describe("revPairForCommit", () => {
     }
   });
 
-  test("falls back to empty tree when prevCommit is missing on a non-root", () => {
+  test("the last row of a cut list diffs against the commit's parent", () => {
     const pair = revPairForCommit({ hash: "abc1234" }, false, undefined);
     expect(pair.ref).toBe("abc1234");
-    expect(pair.prevRef).toBe(EMPTY_TREE_SHA);
+    expect(pair.prevRef).toBe("abc1234~1");
   });
 });
 

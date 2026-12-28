@@ -1502,6 +1502,21 @@ test("Git panel history: a file that is not there at a commit, and the side befo
   expect(asked).toEqual(["old"]);
 });
 
+test("Git panel history: the last row of a list that may go on compares with the commit's parent", async () => {
+  for (const [parent, before] of [
+    [textAnswer("0"), "0"],
+    [NO_FILE, ""],
+    [NO_COMMIT, ""],
+  ]) {
+    const asked = [];
+    const { git, drawn } = historyDiff({ "old~1": parent, old: textAnswer("1") }, asked);
+    git.state.timelineEntries[1].isRoot = false;
+    await git.showTimelineDiff(1);
+    expect(asked).toEqual(["old~1", "old"]);
+    expect(drawn).toEqual([[before, "1", "a.txt"]]);
+  }
+});
+
 // The panel's ordinary diff of a.txt. `disk`: the answer of the files route,
 // null = no answer at all. `patch`: how often the view fell back to git's patch;
 // `broke`: how often it did so because something threw.

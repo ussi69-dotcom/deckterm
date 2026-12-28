@@ -5951,7 +5951,11 @@ class GitManager {
 
     container.innerHTML = '<p class="muted centered">Loading history…</p>';
     try {
-      const params = new URLSearchParams({ cwd, path: resolvedPath });
+      const params = new URLSearchParams({
+        cwd,
+        path: resolvedPath,
+        limit: window.GitTimeline.TIMELINE_LIMIT,
+      });
       withGitTopParam(params, seenTop);
       const res = await fetch(`/api/git/log?${params.toString()}`);
       const data = await res.json();
@@ -6041,7 +6045,8 @@ class GitManager {
     this.panel.querySelector("#git-diff-title").textContent =
       `${path} @ ${entry.shortHash}`;
 
-    // prevCommit = next-older revision of THIS file (or undefined at root).
+    // prevCommit = next-older revision of THIS file (undefined for the last
+    // row: the file's first commit, or the end of a list that was cut).
     const prevEntry = entries[index + 1];
     const { ref, prevRef } = window.GitTimeline.revPairForCommit(
       entry,
@@ -6051,7 +6056,7 @@ class GitManager {
 
     try {
       const [original, modified] = await Promise.all([
-        this.fetchRevisionContent(prevRef, path),
+        this.fetchRevisionContent(prevRef, path, { noCommitIsEmpty: !prevEntry }),
         this.fetchRevisionContent(ref, path),
       ]);
       const error = original.error || modified.error;
