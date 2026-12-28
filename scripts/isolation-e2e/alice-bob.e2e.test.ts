@@ -2995,3 +2995,44 @@ describe("a link swapped in before a start", () => {
     }
   }, 120000);
 });
+
+// ---------------------------------------------------------------------------
+// A repository whose own settings name a program for checking signatures.
+// State on entry: as the case above left it. State on exit: the same, plus one
+// more repository in alice's home.
+// ---------------------------------------------------------------------------
+describe("a repository that names a program", () => {
+  test("alice reads its history and a signed commit's diff, and the program is not started", async () => {
+    // Product rule: the root helper gives the git calls that only read no
+    // signature program (GIT_READ_OPTIONS in scripts/broker/deckterm-broker).
+    const asAlice = (script: string) =>
+      execFileSync("sudo", ["-n", "-u", "dtalice", "bash", "-c", `set -e; export HOME=${ALICE_HOME}; ${script}`], {
+        encoding: "utf8",
+      });
+    const repo = `${ALICE_HOME}/e2e-signed-${Date.now()}`;
+    const program = `${repo}/.git/program`;
+    const marker = `${repo}/.git/started`;
+    // The commit is written once more with a signature header; no gpg needed.
+    asAlice(`git init -q -b main ${repo}; cd ${repo}
+      git config user.name alice; git config user.email alice@example.test
+      echo one > a.txt; git add a.txt; git commit -q -m first
+      id=$({ git cat-file commit HEAD | sed '/^$/,$d'
+        printf 'gpgsig -----BEGIN PGP SIGNATURE-----\\n \\n AAAA\\n -----END PGP SIGNATURE-----\\n\\nsigned\\n'
+      } | git hash-object -t commit -w --stdin)
+      git update-ref refs/heads/main "$id"
+      printf '#!/bin/sh\\ntouch ${marker}\\nexit 1\\n' > ${program}; chmod 755 ${program}
+      git config log.showSignature true; git config gpg.program ${program}`);
+    // As it is, git does start it (rm fails when the marker is not there).
+    asAlice(`cd ${repo}; git log > /dev/null 2>&1; rm ${marker}`);
+
+    const read = (route: string) =>
+      h.fetchAs(PERSONAS.alice, `/api/git/${route}cwd=${encodeURIComponent(repo)}`);
+    const log = await read("log?");
+    expect(log.status).toBe(200);
+    expect((await log.json()).commits[0].message).toBe("signed");
+    const diff = await read("diff?commit=main&");
+    expect(diff.status).toBe(200);
+    expect((await diff.json()).diff).toContain("+one");
+    expect(asAlice(`test -e ${marker} && echo started || echo none`)).toBe("none\n");
+  }, 60000);
+});
