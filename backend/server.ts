@@ -744,6 +744,7 @@ import {
   entriesToDiscard,
   foldersLeft,
   isOnlyStaged,
+  nothingRefusal,
   onlyStagedRefusal,
   placesOf,
   repositoryInside,
@@ -23006,8 +23007,8 @@ export function createWebApp(
     } catch (err) {
       return fsErrorResponse(c, err, "Discard refused");
     }
-    if (!refusal && staged.length > 0 && entries.length === 0) {
-      refusal = onlyStagedRefusal(staged);
+    if (!refusal && entries.length === 0) {
+      refusal = staged.length > 0 ? onlyStagedRefusal(staged) : nothingRefusal(paths);
     }
     // The same for a repository deeper in an untracked folder. Git itself is
     // asked, in one call, however many folders there are.

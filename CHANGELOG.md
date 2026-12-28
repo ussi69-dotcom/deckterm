@@ -56,6 +56,7 @@ release candidate.
 - Recent folders: without tmux, a reload of the page no longer adds folders from a terminal's old output that arrives late.
 - Discard no longer removes a bare Git repository (a folder without `.git` that holds the repository itself), nor untracked files that belong to another repository made inside a folder with tracked files. It is refused and the message names the repository.
 - Discard of a submodule, or of a path inside one, is refused, and the message says that its changes are discarded inside it. Before, the answer said that it was discarded while nothing had changed, and with the Git setting `submodule.recurse` work inside the submodule could be overwritten.
+- Discard on a file that is no longer there, or that has no change any more, says that there was nothing to discard and reads the list again. Before, it looked as if the Discard had worked. For API users, `POST /api/git/discard` answers 409 with the reason `nothing_to_discard` when no path of the request can be discarded.
 
 ## [1.0.0-rc.22] - 2026-12-27
 

@@ -56,10 +56,13 @@ any git write):
 - A file whose changes are all staged is left as it is, because its text on the disk is the one in the index. A request
   that names nothing else is refused. Beside other paths it is left out, and the answer names it in `staged`, not
   among the `discarded` paths: nothing of it can be lost, and a folder with one staged file can still be discarded.
+- A request of which no path fits anything that can be discarded (ignored, not there, unchanged, or a tracked path with
+  `untracked: true`) is refused as `nothing_to_discard`, and the page reads the list again. When one path fits, the
+  others are only not named in the answer.
 - Each of these cases refuses the **whole** request with 409, a reason (`path_in_the_way`, `nested_repository`,
-  `staged_deletion`, `unresolved_conflict`, `intent_to_add`, `submodule`, `only_staged` when nothing else is named),
-  the paths and one sentence for the person. Nothing is restored and nothing is removed, also not the other paths of the same
-  request. A look that fails refuses too.
+  `staged_deletion`, `unresolved_conflict`, `intent_to_add`, `submodule`, `only_staged` when nothing else is named,
+  `nothing_to_discard`), the paths and one sentence for the person. Nothing is restored and nothing is removed, also
+  not the other paths of the same request. A look that fails refuses too.
 - A requested path that is exactly an untracked file or link means "remove this one". The tracked entries that
   status lists below that name (`docs/guide.md` for the file `docs`) are neither restored nor looked at, unless
   another requested path names them or a folder above them.
@@ -76,13 +79,16 @@ any git write):
 A submodule whose folder is missing has the status of a deleted file, so it is not refused: Git makes the folder again,
 empty (with `submodule.recurse`, with its files), and nothing is lost. A path inside an ignored repository is refused
 with the sentence for a submodule, because status lists neither.
+A file added with `git add -N` and then deleted has the status of any deleted file, so it is not refused, and Discard
+makes it again as an empty file, still added by name only. Its text went with the deletion, not with the Discard.
 A `.git` folder that holds only `HEAD`, and a `.git` link that leads nowhere, are refused although git would remove
 the folder: the link's target may only be away for the moment. When a folder lists two names that differ only in case
 or in the Unicode form of their letters and the disk takes one of them for the tracked name, the request is refused,
 because DeckTerm cannot tell which one. With per-user isolation every folder on the way to a tracked path costs one
 call of the root helper, whose request takes one folder. The route tells git to list untracked folders whatever the
 repository's `status.showUntrackedFiles` says, but the root helper does not allow that argument: with per-user
-isolation and the value `no`, untracked paths are not found and the answer does not name them.
+isolation and the value `no`, untracked paths are not found: the answer does not name them, and a request of nothing
+else is refused as `nothing_to_discard`.
 
 ## 2. Search: results lost to DeckTerm's own folder
 

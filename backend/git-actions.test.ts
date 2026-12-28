@@ -1821,6 +1821,38 @@ test("discard of changes that are all staged is refused, and beside other paths 
   );
 });
 
+test("discard of paths where nothing can be discarded is refused, and beside others they are left out", async () => {
+  const top = await patternRepo("nothing-there", ["clean.txt", "a.txt", "staged.txt"]);
+  await writeFile(join(top, ".git/info/exclude"), "*.log\n");
+  await writeFile(join(top, "keep.log"), "ignored\n");
+  await changeFiles(top, ["a.txt", "staged.txt"]);
+  await git(top, "add", "staged.txt");
+  for (const paths of [["keep.log"], ["gone.txt"], ["clean.txt"], ["keep.log", "gone.txt", "clean.txt"]]) {
+    const data = await refusedDiscard(top, paths);
+    expect({ reason: data.reason, paths: data.paths, message: data.message }).toEqual({
+      reason: "nothing_to_discard",
+      paths,
+      message: `There was nothing to discard at "${paths[0]}".`,
+    });
+  }
+  // Tracked files with changes, asked for as untracked ones.
+  for (const path of ["staged.txt", "a.txt"]) {
+    const res = await post("/api/git/discard", { cwd: top, paths: [path], untracked: true, confirm: true });
+    const { reason, paths } = (await res.json()) as any;
+    expect({ status: res.status, reason, paths }).toEqual({
+      status: 409,
+      reason: "nothing_to_discard",
+      paths: [path],
+    });
+  }
+  expect(await readFile(join(top, "keep.log"), "utf8")).toBe("ignored\n");
+  expect(await readFile(join(top, "a.txt"), "utf8")).toBe("changed\n");
+  expect(await discardOf(top, ["a.txt", "keep.log", "gone.txt"])).toEqual({
+    status: 200,
+    answer: { ok: true, discarded: { tracked: ["a.txt"], untracked: [] } },
+  });
+});
+
 test("foldersLeft names the folders that are still there, the same with and without per-user isolation, and lists a folder once", async () => {
   const { mkdir } = await import("node:fs/promises");
   const { foldersLeft } = await import("./git-discard-check");

@@ -1134,6 +1134,13 @@ test("app.js: the sentence of every discard refusal is shown in the panel and ha
     expect(shown.pop()).toEqual([`Discard refused: ${message}`, "error"]);
     expect(result).toEqual({ ok: false, error: `Discard refused: ${message}` });
   }
+  // The row was of an older list: that one is read again first.
+  answer = { error: "Discard refused", reason: "nothing_to_discard", paths: ["a.txt"], message };
+  const error = `Discard refused: ${message} The list was read again.`;
+  panel.refresh = async () => void shown.push("refresh");
+  expect(await discardFile.call(panel, { path: "a.txt", status: "M" })).toEqual({ ok: false, error });
+  expect(shown.splice(0)).toEqual(["refresh", [error, "error"]]);
+  panel.refresh = async () => {};
   answer = { ok: true };
   expect(await discardFile.call(panel, { path: "a.txt", status: "M" })).toEqual({ ok: true });
   expect(shown).toEqual([[""]]);

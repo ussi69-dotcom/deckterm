@@ -5481,7 +5481,12 @@ class GitManager {
       });
       const data = await res.json();
       if (data.error) {
-        const error = formatGitError(data, "Discard failed");
+        let error = formatGitError(data, "Discard failed");
+        // The row was of a list that is no longer right.
+        if (data.reason === "nothing_to_discard") {
+          await this.refresh();
+          error += " The list was read again.";
+        }
         this.showCommitStatus(error, "error");
         // Some files may be removed or restored already: the list is read
         // again, and the sentence does not wait for it.

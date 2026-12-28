@@ -789,6 +789,7 @@ const PINNED_VARIABLE_REASONS = [
   "intent_to_add",
   "submodule",
   "only_staged",
+  "nothing_to_discard",
   // The Unix account link routes: reactivate (drift, ineligible:<rule>) and
   // unlink (`reason: failure`).
   "drift",
@@ -821,6 +822,7 @@ const NOT_EXPLAINED_HERE = {
   intent_to_add: "server sentence",
   submodule: "server sentence",
   only_staged: "server sentence",
+  nothing_to_discard: "server sentence",
   // Test runs only (the Playwright actor namespace).
   e2e_run_actor: "tests only",
   e2e_run_cookie_invalid: "tests only",

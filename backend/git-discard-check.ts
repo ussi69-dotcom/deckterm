@@ -23,7 +23,8 @@ export type DiscardRefusal = {
     | "unresolved_conflict"
     | "intent_to_add"
     | "submodule"
-    | "only_staged";
+    | "only_staged"
+    | "nothing_to_discard";
   /** What the refusal is about, as git status writes it: a folder ends with a slash. */
   paths: string[];
   /** One sentence for the person; it names the first of the paths. */
@@ -60,6 +61,15 @@ export function onlyStagedRefusal(paths: string[]): DiscardRefusal {
     reason: "only_staged",
     paths,
     message: `The changes of "${paths[0]}" are staged, so nothing was discarded: unstage them first, then discard.`,
+  };
+}
+
+/** The refusal when nothing of a request can be discarded: ignored, not there, or without a change of the asked kind. */
+export function nothingRefusal(paths: string[]): DiscardRefusal {
+  return {
+    reason: "nothing_to_discard",
+    paths,
+    message: `There was nothing to discard at "${paths[0]}".`,
   };
 }
 
