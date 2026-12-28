@@ -98,8 +98,10 @@ const ACCEPT: Case[] = [
     "git",
     ["diff-tree", "--no-commit-id", "--name-status", "-r", "--root", "abc123"],
   ],
-  // The files of a merge commit: the same form, against its first parent
-  // (and a commit against itself, to tell whether it is there).
+  // The same form with a range. The routes send "<commit>^{commit}^-1" for the
+  // files of a merge commit against its first parent, and
+  // "<commit>^{commit}..<commit>^{commit}" to tell whether a commit and its own
+  // list of files can be read.
   [
     "diff_tree_first_parent",
     "git",
