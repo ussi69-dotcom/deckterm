@@ -5695,10 +5695,14 @@ async function getAllowedRoots(): Promise<AllowedRoot[]> {
   const roots: AllowedRoot[] = [];
   for (const root of ALLOWED_FILESYSTEM_ROOTS) {
     try {
-      roots.push({
-        configured: resolve(root),
-        real: await realPathOfSetFolder(root),
-      });
+      const real = await realPathOfSetFolder(root);
+      // The start checks "/" as it is set (settings of the registered roots);
+      // a folder that turns out to be a link to "/" needs the same switch.
+      if (real === "/" && process.env.DECKTERM_ALLOW_ROOT_FILESYSTEM !== "1") {
+        debug("Skipping an allowed root that leads to /:", root);
+        continue;
+      }
+      roots.push({ configured: resolve(root), real });
     } catch {
       debug("Skipping non-existent allowed root:", root);
     }
@@ -5709,7 +5713,7 @@ async function getAllowedRoots(): Promise<AllowedRoot[]> {
       if (!noAllowedRootSaid && !isOsIsolationEnabled(process.env)) {
         noAllowedRootSaid = true;
         console.error(
-          "[files] No folder of ALLOWED_FILE_ROOTS exists, so files and terminals are refused until one does and DeckTerm is restarted.",
+          "[files] No folder of ALLOWED_FILE_ROOTS exists, so files and terminals are refused until one does.",
         );
       }
       return roots;

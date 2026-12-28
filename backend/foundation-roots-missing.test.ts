@@ -24,6 +24,7 @@ const ENV_KEYS = [
   "DECKTERM_LEGACY_NO_BOOTSTRAP",
   "DECKTERM_OS_ISOLATION",
   "CF_ACCESS_REQUIRED",
+  "DECKTERM_ALLOW_ROOT_FILESYSTEM",
   "TMUX_BACKEND",
   "SHELL",
 ] as const;
@@ -53,6 +54,7 @@ beforeAll(async () => {
   delete process.env.DECKTERM_LEGACY_NO_BOOTSTRAP;
   delete process.env.DECKTERM_OS_ISOLATION;
   delete process.env.CF_ACCESS_REQUIRED;
+  delete process.env.DECKTERM_ALLOW_ROOT_FILESYSTEM;
 
   const state = await initializeFoundationState({
     stateDir,
@@ -139,8 +141,18 @@ test("no folder of the setting exists: every path is refused, one line says why,
     expect((await ask("GET", "/api/terminals")).body).toEqual([]);
     expect((await ask("GET", "/api/settings/env-info")).status).toBe(200);
     expect(lines()).toEqual([
-      "[files] No folder of ALLOWED_FILE_ROOTS exists, so files and terminals are refused until one does and DeckTerm is restarted.",
+      "[files] No folder of ALLOWED_FILE_ROOTS exists, so files and terminals are refused until one does.",
     ]);
+
+    // It appears as a link to "/": every folder is never opened that way, only
+    // with the switch for it (DECKTERM_ALLOW_ROOT_FILESYSTEM).
+    await symlink("/", late);
+    process.env.DECKTERM_LEGACY_NO_BOOTSTRAP = "1";
+    for (const path of [notes, late, join(late, notes)])
+      expect([path, (await ask("GET", `/api/files/content?path=${at(path)}`)).status]).toEqual([path, 403]);
+    expect((await ask("POST", "/api/terminals", { cwd: home, cols: 80, rows: 24 })).status).toBe(403);
+    delete process.env.DECKTERM_LEGACY_NO_BOOTSTRAP;
+    await rm(late);
 
     // The folder is mounted late, and the home folder is a link into it now.
     await mkdir(join(late, "home"), { recursive: true });
