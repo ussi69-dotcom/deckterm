@@ -20,6 +20,7 @@ release candidate.
 - Git history: with per-user isolation, the diff of one file of a commit is shown, also where the panel cannot show the file's two sides next to each other. Before, it said "Git diff failed" there. Unlike the three repairs above, this one needs the root helper of this release: run the root step again to install it (install guide, section 7); until then this one view fails as before.
 - Git panel history and the diff tabs of IDE mode: when one side of a file's diff could not be read, the view says why. Before, it showed that side as empty, as if the commit had added or removed the whole file. For API users: without per-user isolation, the refusal of `GET /api/files/content` has the field `missing` with the value `true` when the file is not there and the nearest folder above it that still exists lies inside an allowed root.
 - Git panel: when Discard cannot read the status because something is not on the server's disk (a repository cloned only in part), the answer is the plain sentence that the other views give. Before, it was git's own lines. Where git does not say that it did not fetch, git's own words stay.
+- Git panel: the ordinary diff of a file no longer shows a side as empty for every "not found" answer, for example in a folder that is not a repository. It then shows git's own patch view, which says why when there is no diff. A file that was deleted on the disk meanwhile is now an empty side.
 
 ## [1.0.0-rc.23] - 2026-12-28
 

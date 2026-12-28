@@ -994,7 +994,7 @@ test("nothing the person presses sends a request while the account is turned off
 test("a press in an open Git panel sends nothing while the account is turned off, and the panel's own reads show the sentence", () =>
   withFreshFlag(async () => {
     const GitScm = require("./git-scm.js");
-    const { formatGitError, gitShowSide } = require("./git-error.js");
+    const { formatGitError, gitDiskSide, gitShowSide } = require("./git-error.js");
     const { GitStatusStore } = require("./git-status-store.js");
     const asked = [];
     let explained = 0;
@@ -1024,6 +1024,7 @@ test("a press in an open Git panel sends nothing while the account is turned off
       {
         ...GitScm,
         formatGitError,
+        gitDiskSide,
         gitShowSide,
         fetch: answer,
         console: { error() {}, warn() {} },
@@ -1499,6 +1500,105 @@ test("Git panel history: a file that is not there at a commit, and the side befo
   await first.git.showTimelineDiff(1);
   expect(first.drawn).toEqual([["", "1", "a.txt"]]);
   expect(asked).toEqual(["old"]);
+});
+
+// The panel's ordinary diff of a.txt. `disk`: the answer of the files route,
+// null = no answer at all. `patch`: how often the view fell back to git's patch;
+// `broke`: how often it did so because something threw.
+async function panelDiff(mode, answers, { disk = textAnswer("disk"), file = { path: "a.txt" }, commit } = {}) {
+  const { gitDiskSide, gitShowSide } = require("./git-error.js");
+  const element = { innerHTML: "", textContent: "" };
+  const show = showRoute(answers);
+  const seen = { drawn: [], patch: 0, broke: 0 };
+  const git = buildMethods(
+    ["showDiff", "fetchDiffSource", "fetchRevisionContent", "statusAbsPath"],
+    {
+      ...require("./git-scm.js"),
+      gitDiskSide,
+      gitShowSide,
+      fetch: async (url) => {
+        if (!url.startsWith("/api/files/content?")) return show(url);
+        if (!disk) throw new TypeError("Failed to fetch");
+        return disk;
+      },
+      console: { error() {}, warn: () => void seen.broke++ },
+      window: { GitTimeline: require("./git-timeline.js") },
+    },
+    APP.indexOf("\nclass GitManager {"),
+  );
+  Object.assign(git, {
+    panel: { querySelector: () => element },
+    state: { cwd: "/x", root: "/x", diffMode: mode, selectedCommit: commit },
+    findFile: () => file,
+    escapeHtml: (text) => String(text),
+    renderMergeDiff: async (...args) => void seen.drawn.push(args),
+    showPatchDiff: async () => void seen.patch++,
+  });
+  await git.showDiff("a.txt");
+  return seen;
+}
+
+test("Git panel diff: a side that is no text and is not said to be missing goes to git's own patch, in every mode", async () => {
+  const patch = { drawn: [], patch: 1, broke: 0 };
+  for (const [mode, commits] of [
+    ["working", ["INDEX"]],
+    ["staged", ["HEAD", "INDEX"]],
+    ["commit", ["c1~1", "c1"]],
+    ["conflict", ["STAGE2", "STAGE3"]],
+  ]) {
+    for (const failing of commits) {
+      // Among them a 404 "Not a git repository" and a 409.
+      for (const [answer] of SHOW_CASES) {
+        const answers = Object.fromEntries(commits.map((commit) => [commit, textAnswer(commit)]));
+        const diff = await panelDiff(mode, { ...answers, [failing]: answer }, { commit: "c1" });
+        expect([mode, failing, diff]).toEqual([mode, failing, patch]);
+      }
+    }
+  }
+  // The commit itself is not there.
+  expect(await panelDiff("commit", { "c1~1": NO_COMMIT, c1: NO_COMMIT }, { commit: "c1" })).toEqual(patch);
+  // The file on the disk.
+  for (const disk of [
+    jsonAnswer(413, { error: "File too large to edit", maxBytes: 1 }),
+    jsonAnswer(415, { error: "Binary file cannot be edited" }),
+    jsonAnswer(403, { error: "Forbidden path", reason: "no_matching_root" }),
+    jsonAnswer(403, USER_DISABLED),
+    jsonAnswer(404, { error: "Not found" }),
+    null,
+  ]) {
+    expect(await panelDiff("working", { INDEX: textAnswer("old") }, { disk })).toEqual(patch);
+  }
+});
+
+test("Git panel diff: a changed submodule and an entry that is a folder are shown as git's own patch", async () => {
+  const disk = jsonAnswer(400, { error: "Not a file" });
+  const noCommitHere = jsonAnswer(502, { error: "Git show failed", message: "fatal: bad object :0:lib" });
+  const submodule = { INDEX: noCommitHere, HEAD: noCommitHere, "c1~1": noCommitHere, c1: noCommitHere };
+  for (const mode of ["working", "staged", "commit"]) {
+    expect(await panelDiff(mode, submodule, { disk, commit: "c1" })).toEqual({ drawn: [], patch: 1, broke: 0 });
+  }
+  const folder = await panelDiff("working", {}, { disk, file: { path: "a.txt", untracked: true } });
+  expect(folder).toEqual({ drawn: [], patch: 1, broke: 0 });
+});
+
+test("Git panel diff: a file that is not there, and the side before the first commit, stay empty", async () => {
+  const goneOnDisk = jsonAnswer(403, { error: "Forbidden path", reason: "no_matching_root", missing: true });
+  const notFound = jsonAnswer(404, { error: "Cannot read file", reason: "not_found" });
+  for (const [mode, answers, sides, options] of [
+    ["commit", { "c1~1": NO_FILE, c1: textAnswer("new") }, ["", "new"]],
+    ["commit", { "c1~1": textAnswer("old"), c1: NO_FILE }, ["old", ""]],
+    ["commit", { "c1~1": NO_COMMIT, c1: textAnswer("new") }, ["", "new"]],
+    ["staged", { HEAD: NO_COMMIT, INDEX: textAnswer("new") }, ["", "new"]],
+    ["staged", { HEAD: textAnswer("old"), INDEX: NO_FILE }, ["old", ""]],
+    ["conflict", { STAGE2: textAnswer("ours"), STAGE3: NO_FILE }, ["ours", ""]],
+    ["working", { INDEX: textAnswer("old") }, ["old", "disk"]],
+    ["working", { INDEX: textAnswer("old") }, ["old", ""], { disk: goneOnDisk }],
+    ["working", { INDEX: textAnswer("old") }, ["old", ""], { disk: notFound }],
+    ["working", {}, ["", "disk"], { file: { path: "a.txt", untracked: true } }],
+  ]) {
+    const diff = await panelDiff(mode, answers, { commit: "c1", ...options });
+    expect(diff).toEqual({ drawn: [[...sides, "a.txt"]], patch: 0, broke: 0 });
+  }
 });
 
 // `disk`: the answer of the files route, null = no answer at all. `status`: the
