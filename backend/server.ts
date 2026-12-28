@@ -5805,6 +5805,16 @@ async function holdsStateFolderPath(path: string): Promise<boolean> {
   return holdsStateFolder(path, await getStateFolderPaths());
 }
 
+// The answer to a path that is outside the allowed roots or whose way leaves
+// them: the same whatever is there.
+function leavesRootsBody(path: string): Record<string, unknown> {
+  return {
+    error: "Forbidden path",
+    reason: "no_matching_root",
+    ...forbiddenRootDetail({ path, subject: "path" }),
+  };
+}
+
 async function resolveAllowedPath(
   inputPath: string,
   opts: { allowMissing?: boolean } = {},
@@ -20658,6 +20668,15 @@ export function createWebApp(
           },
           403,
         );
+      // The name can also be a link that leads out of the allowed roots. The
+      // answers below say what has the name, so such a link is refused like
+      // every path whose way leaves the roots, whatever the choice.
+      const destPath = join(scoped.root, destRel);
+      if (
+        execFsCtx.kind === "legacy" &&
+        (await wayOfPath(destPath)).kind === "leaves"
+      )
+        return c.json(leavesRootsBody(destPath), 403);
 
       // A name that is already taken is never overwritten silently (audit
       // R6): without a choice the answer is 409 "upload_exists" and nothing

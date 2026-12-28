@@ -433,6 +433,27 @@ test("C2-1f: a link inside an allowed root to a place inside it works, whether s
   }
 });
 
+test("C2-1k: an upload never tells what a link of its name leads to outside", async () => {
+  const link = join(allowedRoot, "leads-out");
+  const probe = join(outsideRoot, "probe");
+  const uploadAs = (onExists: string) => {
+    const form = new FormData();
+    form.append("file", new Blob(["new"]), "leads-out");
+    return send("POST", `/api/files/upload?path=${encodeURIComponent(allowedRoot)}${onExists}`, form);
+  };
+  await symlink(probe, link);
+  for (const choice of ["", "&onExists=keep_both", "&onExists=replace"]) {
+    for (const make of [() => mkdir(probe), () => writeFile(probe, "there"), async () => {}]) {
+      await make();
+      const answer = await uploadAs(choice);
+      expect([choice, answer]).toEqual([choice, { status: 403, body: refusal(link, false).body }]);
+      expect(await readlink(link)).toBe(probe);
+      await rm(probe, { recursive: true, force: true });
+    }
+  }
+  await rm(link);
+});
+
 test("C2-1h: a new name may begin with two dots", async () => {
   const folder = join(allowedRoot, "dots");
   await mkdir(folder);
