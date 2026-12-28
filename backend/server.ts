@@ -5844,18 +5844,18 @@ async function resolveAllowedPath(
       ) {
         return null;
       }
-      const rel = relative(realParent, candidatePath);
-      if (!rel || rel.startsWith("..")) {
-        return null;
-      }
+      // The new entry: the last name of the path in the real folder. When a
+      // link that leads to nothing (inside the roots) has that name, it is
+      // the link that is meant, not the place it leads to.
+      const newPath = join(realParent, basename(candidatePath));
       // A new file or folder in the state folder, or the folder itself.
       if (
         isReservedStatePath(realParent, stateFolders, roots) ||
-        isReservedStatePath(join(realParent, rel), stateFolders, roots)
+        isReservedStatePath(newPath, stateFolders, roots)
       ) {
         return null;
       }
-      return candidatePath;
+      return newPath;
     } catch {
       return null;
     }

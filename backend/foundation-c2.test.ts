@@ -28,6 +28,10 @@ import {
 let stateDir: string;
 let allowedRoot: string;
 let outsideRoot: string;
+// A second allowed root that is set through a chain of two links.
+let linksDir: string;
+let linkedRoot: string;
+let linkedRealRoot: string;
 let app: { fetch: (req: Request) => Response | Promise<Response> };
 
 beforeAll(async () => {
@@ -36,9 +40,15 @@ beforeAll(async () => {
   allowedRoot = await mkdtemp(join(home, ".deckterm-c2-root-"));
   outsideRoot = await mkdtemp(join(home, ".deckterm-c2-outside-"));
   await writeFile(join(allowedRoot, "hello.txt"), "hi");
+  linksDir = await mkdtemp(join(home, ".deckterm-c2-links-"));
+  linkedRealRoot = join(linksDir, "real");
+  linkedRoot = join(linksDir, "set");
+  await mkdir(linkedRealRoot);
+  await symlink(linkedRealRoot, join(linksDir, "hop"));
+  await symlink("hop", linkedRoot);
 
   process.env.DECKTERM_STATE_DIR = stateDir;
-  process.env.ALLOWED_FILE_ROOTS = allowedRoot;
+  process.env.ALLOWED_FILE_ROOTS = `${allowedRoot},${linkedRoot}`;
   process.env.DECKTERM_RUNTIME_ENV = "development";
   process.env.CF_ACCESS_REQUIRED = "0";
   // Isolate ambient env so the gates run their real allow/deny + audit logic
@@ -57,7 +67,7 @@ beforeAll(async () => {
   // first admin, which seeds the default root.use grant.
   const state = await initializeFoundationState({
     stateDir,
-    allowedFileRoots: [allowedRoot],
+    allowedFileRoots: [allowedRoot, linkedRoot],
     env: {},
   });
   const token = (
@@ -86,7 +96,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   await Promise.all(
-    [stateDir, allowedRoot, outsideRoot].map((dir) =>
+    [stateDir, allowedRoot, outsideRoot, linksDir].map((dir) =>
       rm(dir, { recursive: true, force: true }),
     ),
   );
@@ -418,9 +428,60 @@ test("C2-1f: a link inside an allowed root to a place inside it works, whether s
     const over = await send("PUT", "/api/files/content", { path: at("link"), content: "new" });
     expect(JSON.parse(over.body)).toMatchObject({ ok: true, path: at("link") });
     expect((await lstat(at("link"))).isFile()).toBe(true);
-    expect(await readdir(folder)).toEqual(["link", "sub"]);
+    expect((await readdir(folder)).sort()).toEqual(["link", "sub"]);
     await rm(at("link"));
   }
+});
+
+test("C2-1h: a new name may begin with two dots", async () => {
+  const folder = join(allowedRoot, "dots");
+  await mkdir(folder);
+  const at = (name: string) => join(folder, name);
+  const save = await send("PUT", "/api/files/content", { path: at("..draft"), content: "draft" });
+  expect(JSON.parse(save.body)).toMatchObject({ ok: true, path: at("..draft") });
+  const made = await send("POST", `/api/files/mkdir?path=${encodeURIComponent(at("..."))}`);
+  expect(JSON.parse(made.body)).toEqual({ ok: true, path: at("...") });
+  const renamed = await send("POST", "/api/files/rename", { from: at("..draft"), to: at("..final") });
+  expect(JSON.parse(renamed.body)).toEqual({ ok: true });
+  expect((await readdir(folder)).sort()).toEqual(["...", "..final"]);
+  expect(await readFile(at("..final"), "utf8")).toBe("draft");
+});
+
+test("C2-1i: a new file and a new folder are made below a root that is set through links", async () => {
+  const at = (name: string) => join(linkedRoot, name);
+  const real = (name: string) => join(linkedRealRoot, name);
+  const made = await send("POST", `/api/files/mkdir?path=${encodeURIComponent(at("folder"))}`);
+  expect(JSON.parse(made.body)).toEqual({ ok: true, path: real("folder") });
+  const save = await send("PUT", "/api/files/content", { path: at("folder/new.txt"), content: "new" });
+  expect(JSON.parse(save.body)).toMatchObject({ ok: true, path: real("folder/new.txt") });
+  const renamed = await send("POST", "/api/files/rename", { from: at("folder/new.txt"), to: at("moved.txt") });
+  expect(JSON.parse(renamed.body)).toEqual({ ok: true });
+  const read = await send("GET", `/api/files/content?path=${encodeURIComponent(at("moved.txt"))}`);
+  expect(JSON.parse(read.body)).toMatchObject({ path: real("moved.txt"), content: "new" });
+  expect(await refusedRead(at("gone.txt"))).toEqual(refusal(at("gone.txt"), true, { missing: true }));
+  // The folder that holds the link of the root is no allowed folder.
+  expect(await refusedRead(linksDir)).toEqual(refusal(linksDir, false));
+  expect(await refusedRead(join(linksDir, "hop", "moved.txt"))).toEqual(
+    refusal(join(linksDir, "hop", "moved.txt"), false),
+  );
+});
+
+test("C2-1j: what is made through a link inside a root is named by its real place, in the answer and in the audit row", async () => {
+  const folder = join(allowedRoot, "made");
+  const real = (name: string) => join(folder, "real", name);
+  const at = (name: string) => join(folder, "link", name);
+  await mkdir(join(folder, "real"), { recursive: true });
+  await symlink("real", join(folder, "link"));
+  const save = await send("PUT", "/api/files/content", { path: at("a.txt"), content: "a" });
+  expect(JSON.parse(save.body)).toMatchObject({ ok: true, path: real("a.txt") });
+  expect(
+    queryAudit("action = ? and data_json like ?", "file.write", `%${real("a.txt")}%`).length,
+  ).toBe(1);
+  const made = await send("POST", `/api/files/mkdir?path=${encodeURIComponent(at("sub"))}`);
+  expect(JSON.parse(made.body)).toEqual({ ok: true, path: real("sub") });
+  const renamed = await send("POST", "/api/files/rename", { from: at("a.txt"), to: at("b.txt") });
+  expect(JSON.parse(renamed.body)).toEqual({ ok: true });
+  expect((await readdir(join(folder, "real"))).sort()).toEqual(["b.txt", "sub"]);
 });
 
 test("C2-2: task create with a forbidden root is denied and writes a foundation audit deny row", async () => {
