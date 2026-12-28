@@ -25,6 +25,12 @@ describe("hardenGitInvocation", () => {
       "log.showSignature=false",
       "-c",
       "diff.submodule=short",
+      "-c",
+      "gpg.program=/dev/null",
+      "-c",
+      "gpg.ssh.program=/dev/null",
+      "-c",
+      "gpg.x509.program=/dev/null",
       "status",
       "--porcelain",
       "-uall",
@@ -50,6 +56,12 @@ describe("hardenGitInvocation", () => {
       "log.showSignature=false",
       "-c",
       "diff.submodule=short",
+      "-c",
+      "gpg.program=/dev/null",
+      "-c",
+      "gpg.ssh.program=/dev/null",
+      "-c",
+      "gpg.x509.program=/dev/null",
       "diff",
       "--no-ext-diff",
       "--no-textconv",
@@ -67,6 +79,12 @@ describe("hardenGitInvocation", () => {
       "log.showSignature=false",
       "-c",
       "diff.submodule=short",
+      "-c",
+      "gpg.program=/dev/null",
+      "-c",
+      "gpg.ssh.program=/dev/null",
+      "-c",
+      "gpg.x509.program=/dev/null",
       "show",
       "--no-ext-diff",
       "--no-textconv",
@@ -170,8 +188,9 @@ describe("hardened git status in a hostile repository", () => {
 
 // The exact arguments of the server's reads (server.ts) in a repository whose
 // own settings name a program: for checking signatures (the history, a signed
-// commit, the stash list, the branch list sorted by signature), and as the
-// diff program of a repository inside it.
+// commit, the stash list, the branch list sorted by signature, a commit shown
+// in the repository's own format), and as the diff program of a repository
+// inside it.
 describe("hardened git reads in a repository that names a program", () => {
   let hostile: HostileGitRepo;
 
@@ -197,6 +216,7 @@ describe("hardened git reads in a repository that names a program", () => {
       ["show", "--format=", "--color=never", "main"],
       "+Subproject commit",
     ],
+    ["a file's path that is a submodule", ["show", "linked:lib", "--"], "first"],
   ];
   for (const [name, args, expected] of READS) {
     test.skipIf(!GIT_AVAILABLE)(`${name}: the repository's program is not started`, () => {

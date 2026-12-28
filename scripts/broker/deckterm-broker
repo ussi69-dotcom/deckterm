@@ -1087,7 +1087,7 @@ def build_git_argv(git_path, operands):
     sub = operands[0]
     rest = operands[1:]
     # Fixed hardening -c options prepended by the broker (B4 §3, D-B4-6): pager,
-    # fsmonitor, hooks, and the signature program that log.showSignature starts
+    # fsmonitor, hooks, and the signature check that log.showSignature asks for
     # (log, show, stash list) can execute commands from repo-local config;
     # neutralize them. diff.submodule=diff would start a git diff inside a
     # submodule without the two options below, so it is set to git's default.
@@ -1099,8 +1099,18 @@ def build_git_argv(git_path, operands):
             "-c", "core.hooksPath=/dev/null", "-c", "log.showSignature=false",
             "-c", "diff.submodule=short"]
 
+    # A read gets no signature program either, however the repository asks for
+    # the check (branch.sort=signature, %G? in format.pretty). Only the reads:
+    # a commit keeps the person's own signing program.
+    no_signature_program = ["-c", "gpg.program=/dev/null",
+                            "-c", "gpg.ssh.program=/dev/null",
+                            "-c", "gpg.x509.program=/dev/null"]
+
     def out(args):
         return base + args
+
+    def out_read(args):
+        return base + no_signature_program + args
 
     if sub == "status":
         argv = ["status"]
@@ -1117,7 +1127,7 @@ def build_git_argv(git_path, operands):
             i += 1
         if "--porcelain" not in argv:
             die("git status requires --porcelain")
-        return out(argv)
+        return out_read(argv)
     if sub == "rev-parse":
         # Two fixed forms, rebuilt from constants: the top folder alone, and
         # the four-line form of the Git panel's top-folder decision (inside a
@@ -1127,7 +1137,7 @@ def build_git_argv(git_path, operands):
                      ["--is-inside-work-tree", "--show-toplevel",
                       "--show-prefix", "--absolute-git-dir"]):
             if rest == form:
-                return out(["rev-parse"] + list(form))
+                return out_read(["rev-parse"] + list(form))
         die("git rev-parse form not allowed: %r" % rest)
     if sub == "diff":
         # --no-ext-diff/--no-textconv kill repo-local external diff/textconv
@@ -1148,13 +1158,13 @@ def build_git_argv(git_path, operands):
                 argv += ["--"] + [_git_relpath(p) for p in rest[i + 1:]]
             else:
                 die("git diff trailing arg not allowed: %r" % rest[i:])
-        return out(argv)
+        return out_read(argv)
     if sub == "show":
         if len(rest) >= 2 and rest[0] == "--format=":
             if rest[1] != "--color=never" or len(rest) != 3:
                 die("git show form not allowed: %r" % rest)
-            return out(["show", "--format=", "--color=never", "--no-ext-diff",
-                        "--no-textconv", _git_rev(rest[2])])
+            return out_read(["show", "--format=", "--color=never", "--no-ext-diff",
+                             "--no-textconv", _git_rev(rest[2])])
         if len(rest) == 2 and rest[1] == "--":
             combined = rest[0]
             if ":" not in combined:
@@ -1163,12 +1173,12 @@ def build_git_argv(git_path, operands):
             if ref != "" and (ref.startswith("-") or not GIT_REV_RE.match(ref)):
                 die("git show ref not allowed: %r" % ref)
             _git_relpath(path)
-            return out(["show", "--no-textconv", "%s:%s" % (ref, path), "--"])
+            return out_read(["show", "--no-textconv", "%s:%s" % (ref, path), "--"])
         die("git show form not allowed: %r" % rest)
     if sub == "diff-tree":
         if len(rest) == 5 and rest[:4] == ["--no-commit-id", "--name-status", "-r", "--root"]:
-            return out(["diff-tree", "--no-commit-id", "--name-status", "-r",
-                        "--root", _git_rev(rest[4])])
+            return out_read(["diff-tree", "--no-commit-id", "--name-status", "-r",
+                             "--root", _git_rev(rest[4])])
         die("git diff-tree form not allowed: %r" % rest)
     if sub == "add":
         return out(["add"] + _git_dashsep(rest))
@@ -1192,12 +1202,7 @@ def build_git_argv(git_path, operands):
         return out(argv)
     if sub == "branch":
         if rest == ["-a", "--format=%(refname:short)"]:
-            # branch.sort can name the signature as a sort key: the check then
-            # finds no program it could start.
-            return out(["-c", "gpg.program=/dev/null",
-                        "-c", "gpg.ssh.program=/dev/null",
-                        "-c", "gpg.x509.program=/dev/null",
-                        "branch", "-a", "--format=%(refname:short)"])
+            return out_read(["branch", "-a", "--format=%(refname:short)"])
         if len(rest) == 1:
             return out(["branch", _git_name(rest[0])])
         if len(rest) == 2 and rest[0] in ("-d", "-D"):
@@ -1233,11 +1238,11 @@ def build_git_argv(git_path, operands):
                 argv += ["--"] + [_git_relpath(p) for p in rest[i + 1:]]
             else:
                 die("git log trailing arg not allowed: %r" % rest[i:])
-        return out(argv)
+        return out_read(argv)
     if sub == "stash":
         if rest[:1] == ["list"]:
             if rest == ["list", "--format=%gd%x09%s"]:
-                return out(["stash", "list", "--format=%gd%x09%s"])
+                return out_read(["stash", "list", "--format=%gd%x09%s"])
             die("git stash list form not allowed: %r" % rest)
         if rest[:1] == ["push"]:
             argv = ["stash", "push"]

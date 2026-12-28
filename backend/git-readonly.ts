@@ -3,16 +3,15 @@
 //
 // A repository's own .git/config can name programs git runs during a plain
 // read — core.fsmonitor, hooks (post-index-change fires when `git status`
-// refreshes the index), external diff / textconv drivers, and the signature
-// program that log.showSignature has git start for every signed commit of a
-// history, a shown commit or the stash list (branch.sort can ask for the same
-// check in the branch list). With diff.submodule=diff, git also diffs inside a
-// submodule, where that repository's own diff drivers would run. The git panel
+// refreshes the index), external diff / textconv drivers, and the program that
+// checks signatures: log.showSignature, branch.sort and format.pretty can each
+// ask for that check in a read. With diff.submodule=diff, git also diffs inside
+// a submodule, where that repository's own diff drivers would run. The git panel
 // and the live-cwd follow run these reads in whatever directory a terminal
 // enters, so an extracted archive with a hostile .git/config must not get
 // code execution from them. This mirrors the broker's fixed git profile
-// (scripts/broker/deckterm-broker build_git_argv), which already applies the
-// same -c options to every brokered git call.
+// (scripts/broker/deckterm-broker build_git_argv), which applies the same -c
+// options to every brokered read.
 //
 // Writes (commit, push, pull, fetch, checkout, add, stash push, …) are left
 // alone: users rely on their hooks there. Clean/smudge filter drivers can still
@@ -45,12 +44,9 @@ const READ_ONLY_GIT_CONFIG = [
   // not get the --no-ext-diff and --no-textconv of the outer one.
   "-c",
   "diff.submodule=short",
-];
-
-// For the branch list: a repository's branch.sort can name the signature as a
-// sort key. The check then finds no program it could start; the list, and an
-// order by any other key, stay as they are.
-const NO_SIGNATURE_PROGRAM_CONFIG = [
+  // However a read is asked to check a signature (branch.sort=signature, %G?
+  // in format.pretty), the check finds no program it could start.
+  // log.showSignature=false above saves the tries of a history.
   "-c",
   "gpg.program=/dev/null",
   "-c",
@@ -68,7 +64,7 @@ export function isReadOnlyGitInvocation(args: string[]): boolean {
 
 /**
  * The argv (after `git`) and extra env for one legacy git run. Read-only
- * subcommands get fsmonitor, hooks and signature checks disabled, external
+ * subcommands get fsmonitor, hooks and signature programs disabled, external
  * diff / textconv drivers off, and GIT_OPTIONAL_LOCKS=0 (no opportunistic
  * index write); everything else is returned unchanged.
  */
@@ -78,15 +74,11 @@ export function hardenGitInvocation(args: string[]): {
 } {
   if (!isReadOnlyGitInvocation(args)) return { argv: args, env: {} };
   const [sub, ...rest] = args;
-  const config =
-    sub === "branch"
-      ? [...READ_ONLY_GIT_CONFIG, ...NO_SIGNATURE_PROGRAM_CONFIG]
-      : READ_ONLY_GIT_CONFIG;
   const subArgs = DIFF_RENDERING_SUBCOMMANDS.has(sub)
     ? [sub, "--no-ext-diff", "--no-textconv", ...rest]
     : args;
   return {
-    argv: [...config, ...subArgs],
+    argv: [...READ_ONLY_GIT_CONFIG, ...subArgs],
     env: { GIT_OPTIONAL_LOCKS: "0" },
   };
 }

@@ -224,6 +224,45 @@ const REFUSE: Case[] = [
   ["search_extra_arg", "search", ["-F", "a", "b"]],
 ];
 
+// The fixed options of every git call, and those that only the reads get.
+const GIT_BASE = [
+  "/usr/bin/git",
+  "-c",
+  "core.pager=cat",
+  "-c",
+  "core.fsmonitor=false",
+  "-c",
+  "core.hooksPath=/dev/null",
+  "-c",
+  "log.showSignature=false",
+  "-c",
+  "diff.submodule=short",
+];
+const GIT_READ_BASE = [
+  ...GIT_BASE,
+  "-c",
+  "gpg.program=/dev/null",
+  "-c",
+  "gpg.ssh.program=/dev/null",
+  "-c",
+  "gpg.x509.program=/dev/null",
+];
+// The accepted forms above that change something.
+const WRITES = new Set([
+  "add",
+  "restore_staged",
+  "restore_worktree",
+  "commit",
+  "commit_amend",
+  "branch_create",
+  "branch_del",
+  "checkout",
+  "checkout_b",
+  "stash_push",
+  "stash_pop",
+  "clean",
+]);
+
 describe("broker git/search schema — accepts canonical route argv", () => {
   const res = runMatrix(ACCEPT);
   for (const [name, , ops] of ACCEPT) {
@@ -236,23 +275,25 @@ describe("broker git/search schema — accepts canonical route argv", () => {
         expect(argv[0]).toBe("/usr/bin/grep");
         expect(argv).toContain("--exclude-dir=.git");
       } else {
-        expect(argv.slice(0, 11)).toEqual([
-          "/usr/bin/git",
-          "-c",
-          "core.pager=cat",
-          "-c",
-          "core.fsmonitor=false",
-          "-c",
-          "core.hooksPath=/dev/null",
-          "-c",
-          "log.showSignature=false",
-          "-c",
-          "diff.submodule=short",
-        ]);
-        // A caller-supplied -c can never appear (schema rebuilds argv).
-        expect(argv.slice(argv.indexOf(ops[0]!))).not.toContain("-c");
+        const fixed = WRITES.has(name) ? GIT_BASE : GIT_READ_BASE;
+        expect(argv.slice(0, fixed.length)).toEqual(fixed);
+        // The subcommand follows at once, and a caller-supplied -c can never
+        // appear (schema rebuilds argv).
+        expect(argv[fixed.length]).toBe(ops[0]!);
+        expect(argv.slice(fixed.length)).not.toContain("-c");
       }
     });
+  }
+});
+
+test("broker git schema — a commit keeps the person's own signing program", () => {
+  const res = runMatrix([
+    ["commit", "git", ["commit", "-m", "m"]],
+    ["amend", "git", ["commit", "--amend", "-m", "m"]],
+  ]);
+  for (const name of ["commit", "amend"]) {
+    expect(res[name]?.ok).toBe(true);
+    expect(res[name]!.argv!.filter((arg) => arg.startsWith("gpg."))).toEqual([]);
   }
 });
 
@@ -281,8 +322,8 @@ describe("broker git schema — rev-parse forms are rebuilt as fixed tokens", ()
     ],
   ]);
   test("each accepted form reaches git exactly as asked", () => {
-    expect(res.top?.argv?.slice(11)).toEqual(["rev-parse", "--show-toplevel"]);
-    expect(res.top_form?.argv?.slice(11)).toEqual([
+    expect(res.top?.argv?.slice(GIT_READ_BASE.length)).toEqual(["rev-parse", "--show-toplevel"]);
+    expect(res.top_form?.argv?.slice(GIT_READ_BASE.length)).toEqual([
       "rev-parse",
       "--is-inside-work-tree",
       "--show-toplevel",
@@ -305,6 +346,7 @@ describe.skipIf(!Bun.which("git"))(
       ["branch_list", "git", ["branch", "-a", "--format=%(refname:short)"]],
       ["diff_inner", "git", ["diff", "--color=never"]],
       ["show_inner", "git", ["show", "--format=", "--color=never", "main"]],
+      ["show_path_submodule", "git", ["show", "linked:lib", "--"]],
     ];
     const res = runMatrix(READS);
     let hostile: HostileGitRepo;

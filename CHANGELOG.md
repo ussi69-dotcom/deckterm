@@ -9,7 +9,7 @@ release candidate.
 
 ### Security
 
-- Git panel and IDE Source Control: showing a history, a commit's diff, the list of stashes or the branches no longer starts a program that the repository's own settings name for checking signatures (`log.showSignature` or `branch.sort` with `gpg.program`, `gpg.ssh.program` or `gpg.x509.program`), and a diff no longer starts one that a submodule names. A changed submodule is therefore always shown as its two commits, also where `diff.submodule` asks for more. With per-user isolation, run the root step again to install the root helper of this release (install guide, section 7); until then this stays as it was there.
+- Git panel and IDE Source Control: nothing that they only read from a repository (its status, history, diffs, files, stashes or branches) starts a program any more that the repository's own settings name for checking signatures (`gpg.program`, `gpg.ssh.program` or `gpg.x509.program`), and a diff no longer starts one that a submodule names. A changed submodule is therefore always shown as its two commits, also where `diff.submodule` asks for more. With per-user isolation, run the root step again to install the root helper of this release (install guide, section 7); until then this stays as it was there.
 
 ### Added
 

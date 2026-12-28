@@ -105,6 +105,13 @@ gpgsig -----BEGIN PGP SIGNATURE-----
   writeFileSync(join(repo, "inner", "b.txt"), "two\n");
   git("-C", "inner", "commit", "-qam", "two");
   git("config", "diff.submodule", "diff");
+  // A branch whose tree names the signed commit as a submodule: "git show" of
+  // that path shows the commit, in the repository's own format, and this one
+  // asks for the signature.
+  const linked = run(["mktree"], {}, `160000 commit ${git("rev-parse", "other").trim()}\tlib\n`);
+  if (linked.code !== 0) throw new Error(`git mktree: ${linked.stderr}`);
+  git("branch", "linked", git("commit-tree", "-m", "linked", linked.output.trim()).trim());
+  git("config", "format.pretty", "format:%G? %s");
 
   return {
     git,
