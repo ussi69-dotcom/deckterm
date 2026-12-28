@@ -21422,24 +21422,39 @@ export function createWebApp(
   // commit is spelled with "^{commit}", and a folder named after a commit's id
   // is in nobody's way. The helper takes at most 128 characters: where two
   // SHA-256 ids do not fit, "itself" is asked as the plain list, and a name
-  // that is too long even for that goes as it is.
+  // that is too long even for that goes as it is. Whoever wants to know that a
+  // commit can be read asks gitCommitReadable.
+  const gitRevisionFits = (git: GitCwd, text: string) =>
+    git.ctx.kind !== "brokered" || text.length <= 128;
+  const gitItself = (commit: string) => `${commit}^{commit}..${commit}^{commit}`;
   function gitChangedFiles(
     git: GitCwd,
     commit: string,
     against: "" | "^-1" | "itself" = "",
   ) {
-    const fits = (text: string) => git.ctx.kind !== "brokered" || text.length <= 128;
     const typed = `${commit}^{commit}`;
-    const twice = `${typed}..${typed}`;
-    let revision = fits(typed) ? typed : commit;
+    const twice = gitItself(commit);
+    let revision = gitRevisionFits(git, typed) ? typed : commit;
     if (against === "^-1") revision = `${typed}^-1`;
-    else if (against === "itself" && fits(twice)) revision = twice;
+    else if (against === "itself" && gitRevisionFits(git, twice)) revision = twice;
     return runGit(
       git,
       ["diff-tree", "--no-commit-id", "--name-status", "-r", "--root", revision],
       undefined,
       GIT_PROBE_ENV,
     );
+  }
+
+  // Whether the commit and its own list of files can be read: git's answer when
+  // it could, else the failed one. The plain list, asked where "itself" does
+  // not fit, says nothing of a merge and does not read the merge's own list;
+  // the difference to the first parent does. git does not know that revision
+  // when the commit has no parent: then the first answer stands.
+  async function gitCommitReadable(git: GitCwd, commit: string) {
+    const own = await gitChangedFiles(git, commit, "itself");
+    if (!own.ok || own.output || gitRevisionFits(git, gitItself(commit))) return own;
+    const first = await gitChangedFiles(git, commit, "^-1");
+    return first.ok || !gitRevisionUnknown(first.stderr) ? first : own;
   }
 
   // The optional top folder a path call names (`gitTop`, see gitCwdAtTop):
@@ -23366,7 +23381,7 @@ export function createWebApp(
           // commit that could be missing.
           const at = ref.startsWith(":")
             ? null
-            : await gitChangedFiles(g.git, ref, "itself");
+            : await gitCommitReadable(g.git, ref);
           if (!at || at.ok) {
             return c.json({ error: "File not found at commit" }, 404);
           }

@@ -118,6 +118,9 @@ tell a repository with no commit yet from a failure), so its limit is 51 s.
 Changed on 27 December 2026: `commit-files` asks a second git call for a merge commit, and `show` one when git found
 nothing (to tell a missing file from a missing commit), so the limit of both is 31 s.
 
+Changed on 28 December 2026: with per-user isolation `show` may ask a third git call, for a missing file at a merge
+named by a long id or name, so its limit is 41 s.
+
 Changed on 24 December 2026: the end of a terminal answers only when the stop is proven, so its limit is 55 s: 25 s for
 the stop and the question whether the session is still there (15 + 2 x 5), as long again for another end or a restore of
 the same session that has to finish first, and the 5 s margin ([2026-12-24-session-end-proof.md](2026-12-24-session-end-proof.md)).

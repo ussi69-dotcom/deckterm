@@ -154,9 +154,11 @@ shorter form: with a name of more than 116 characters the list of a merge fails.
 both. It asks for the commit compared with itself, `<commit>^{commit}..<commit>^{commit}`: that works when the commit
 and its own list of files can be read, and does not look at a parent. With per-user isolation this fits into the 128
 characters for a name of up to 54, so for every SHA-1 id; for a SHA-256 id or a longer name the route asks for the list
-of files as above. Two cases are not told apart there, both in a repository that lacks objects: a merge whose own list
-of files is missing is answered as "File not found at commit", and a commit whose parent's list is missing as a failure
-with git's words although the file is not there.
+of files as above and, where that list is empty (a merge, for which git does not read the merge's own list then), also
+for the difference to the first parent. A commit whose own list cannot be read is therefore a failure there too. One case
+stays: a commit whose parent's list of files is missing is answered as a failure with git's words although the file is
+not there. The same happens at a merge named by a branch or tag name of more than 116 characters, because the question
+about the first parent does not fit then.
 
 ## 5. Git history: a failure is shown as a failure
 

@@ -721,23 +721,38 @@ test.skipIf(!canMakeSha256)(
       files: ["A a b.txt", "A a.txt", "A gone.txt"],
     });
     expect(await filesOf(empty)).toEqual({ status: 200, files: [] });
-    for (const [commit, error] of [
-      [merge + "~1", "File not found at commit"],
-      [files + "~9", "Commit not found"],
-      ["12345678".repeat(8), "Commit not found"],
-    ] as const) {
-      const { status, answer, calls } = await ask("GET /api/git/show", { cwd: top, commit, path: "side.txt" });
-      expect({ commit, status, error: answer.error }).toEqual({ commit, status: 404, error });
-      expect(calls.some((call) => call.refused)).toBe(false);
-      // Twice in one revision the id does not fit; the name of the branch does.
-      expect(calls.at(-1)!.args.at(-1)).toBe(commit + "^{commit}");
-    }
+    // Twice in one revision the id does not fit; the name of the branch does.
+    // Where the plain list says nothing (a merge, a commit without a change),
+    // the difference to the first parent is asked as well.
+    const LIST = ["^{commit}"];
+    const LIST_AND_PARENT = ["^{commit}", "^{commit}^-1"];
+    const expectShow = async (commit: string, asked: string[], expected: { status: number; error: string }) => {
+      const { status, answer, calls } = await ask("GET /api/git/show", { cwd: top, commit, path: "none.txt" });
+      expect({ commit, status, error: answer.error }).toEqual({ commit, ...expected });
+      expect(calls).toEqual(
+        [["show", commit + ":none.txt", "--"], ...asked.map((end) => [...CHANGED_FILES, commit + end])].map(
+          (args) => ({ args, refused: false }),
+        ),
+      );
+    };
+    const noFile = { status: 404, error: "File not found at commit" };
+    const noCommit = { status: 404, error: "Commit not found" };
+    await expectShow(files, LIST, noFile);
+    await expectShow(merge + "~1", LIST, noFile);
+    await expectShow(merge, LIST_AND_PARENT, noFile);
+    await expectShow(empty, LIST_AND_PARENT, noFile);
+    await expectShow(files + "~9", LIST, noCommit);
+    await expectShow("12345678".repeat(8), LIST, noCommit);
     const byName = await ask("GET /api/git/show", { cwd: top, commit: "main", path: "gone" });
     expect(byName).toMatchObject({ status: 404, answer: { error: "File not found at commit" } });
     expect(byName.calls.at(-1)).toEqual({
       args: [...CHANGED_FILES, "main^{commit}..main^{commit}"],
       refused: false,
     });
+    // The merge's own list of files is gone: nobody knows what it holds.
+    const tree = git(top, "rev-parse", merge + "^{tree}");
+    rmSync(join(top, ".git/objects", tree.slice(0, 2), tree.slice(2)));
+    await expectShow(merge, LIST_AND_PARENT, { status: 502, error: "Git show failed" });
   },
 );
 
