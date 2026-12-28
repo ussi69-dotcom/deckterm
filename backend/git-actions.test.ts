@@ -1254,6 +1254,118 @@ test("discard of an untracked folder is refused when a repository lies deeper in
   expect(await readFile(join(top, "a.txt"), "utf8")).toBe("changed\n");
 });
 
+// A bare repository has no .git: HEAD, objects and refs lie at its top, and git
+// takes it for an ordinary folder.
+test("discard is refused for a bare repository, for what lies in it and for a folder around it", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  const top = await patternRepo("nested-bare", ["a.txt"]);
+  await changeFiles(top, ["a.txt"]);
+  await git(top, "init", "-q", "--bare", "bare.git");
+  await mkdir(join(top, "bare.git/hooks"), { recursive: true });
+  await writeFile(join(top, "bare.git/hooks/mine"), "mine\n");
+  await mkdir(join(top, "fresh"));
+  await writeFile(join(top, "fresh/mine.txt"), "mine\n");
+  await git(top, "init", "-q", "--bare", "fresh/deep.git");
+  expect(await git(top, "status", "--porcelain")).toBe(" M a.txt\n?? bare.git/\n?? fresh/\n");
+  for (const [paths, named, message] of [
+    [["a.txt", "bare.git/"], "bare.git/", '"bare.git" is a Git repository of its own, so Discard does not remove it.'],
+    [["bare.git"], "bare.git/", '"bare.git" is a Git repository of its own, so Discard does not remove it.'],
+    [
+      ["bare.git/hooks/mine"],
+      "bare.git/hooks/mine",
+      '"bare.git/hooks/mine" lies in "bare.git", which is a Git repository of its own, so Discard does not remove it.',
+    ],
+    [["a.txt", "fresh"], "fresh/deep.git/", '"fresh/deep.git" is a Git repository of its own inside the untracked folder "fresh", so nothing was discarded.'],
+  ] as const) {
+    const data = await refusedDiscard(top, [...paths]);
+    expect({ paths, reason: data.reason, named: data.paths }).toEqual({
+      paths,
+      reason: "nested_repository",
+      named: [named],
+    });
+    expect(data.message).toStartWith(message);
+  }
+  expect(await git(join(top, "bare.git"), "rev-parse", "--is-bare-repository")).toBe("true\n");
+  expect(await git(join(top, "fresh/deep.git"), "rev-parse", "--is-bare-repository")).toBe("true\n");
+  expect(await readFile(join(top, "bare.git/hooks/mine"), "utf8")).toBe("mine\n");
+  expect(await readFile(join(top, "fresh/mine.txt"), "utf8")).toBe("mine\n");
+  expect(await readFile(join(top, "a.txt"), "utf8")).toBe("changed\n");
+});
+
+test("discard is refused for untracked files in a repository made inside a tracked folder", async () => {
+  // The outer repository lists them as its own untracked files, and git clean
+  // removes them there, committed in the inner one or not.
+  const { mkdir } = await import("node:fs/promises");
+  const top = await patternRepo("nested-around", ["a.txt", "lib/anchor"]);
+  const lib = join(top, "lib");
+  await git(lib, "init", "-q", "-b", "main");
+  await writeFile(join(lib, "private"), "mine\n");
+  await mkdir(join(lib, "deep"));
+  await writeFile(join(lib, "deep/file"), "mine\n");
+  await changeFiles(top, ["a.txt", "lib/anchor"]);
+  expect(await git(top, "status", "--porcelain")).toBe(
+    " M a.txt\n M lib/anchor\n?? lib/deep/\n?? lib/private\n",
+  );
+  for (const [paths, named] of [
+    [["lib/private"], ["lib/private"]],
+    [["a.txt", "lib/deep/"], ["lib/deep/"]],
+    [["lib/deep/file"], ["lib/deep/file"]],
+    [["lib"], ["lib/deep/", "lib/private"]],
+  ]) {
+    const data = await refusedDiscard(top, paths);
+    expect({ paths, reason: data.reason, named: data.paths }).toEqual({
+      paths,
+      reason: "nested_repository",
+      named,
+    });
+  }
+  expect((await refusedDiscard(top, ["lib/private"])).message).toBe(
+    '"lib/private" lies in "lib", which is a Git repository of its own, so Discard does not remove it. Delete it in Files if you no longer need it.',
+  );
+  expect(await readFile(join(lib, "private"), "utf8")).toBe("mine\n");
+  expect(await readFile(join(lib, "deep/file"), "utf8")).toBe("mine\n");
+  // The outer repository tracks this one, so its change is discarded as before.
+  expect(await discardOf(top, ["lib/anchor"])).toEqual({
+    status: 200,
+    answer: { ok: true, discarded: { tracked: ["lib/anchor"], untracked: [] } },
+  });
+  expect(await readFile(join(lib, "anchor"), "utf8")).toBe("committed\n");
+});
+
+test("a repository without .git and one around an untracked path are found the same with and without per-user isolation", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  const { checkDiscard, executors } = await discardChecks();
+  const { bareRepositories } = await import("./git-discard-check");
+  const top = join(allowedRoot, "bare-rule");
+  const make = async (folder: string, parts: string[]) => {
+    await mkdir(join(top, folder), { recursive: true });
+    for (const part of parts) {
+      if (part === "HEAD") await writeFile(join(top, folder, part), "ref: refs/heads/main\n");
+      else await mkdir(join(top, folder, part));
+    }
+  };
+  await make("bare", ["HEAD", "objects", "refs"]);
+  await make("no-refs", ["HEAD", "objects"]);
+  await make("no-objects", ["HEAD", "refs"]);
+  await make("no-head", ["objects", "refs"]);
+  await make("in/bare", ["HEAD", "objects", "refs"]);
+  await git(top, "init", "-q", "around");
+  for (const fx of executors) {
+    const refusal = await checkDiscard(fx, allowedRoot, "bare-rule", {
+      tracked: [],
+      untracked: ["bare/", "no-refs/", "no-objects/", "no-head/", "in/bare/x", "around/deep/x", "file"],
+    });
+    expect({ brokered: fx.brokered, reason: refusal?.reason, paths: refusal?.paths }).toEqual({
+      brokered: fx.brokered,
+      reason: "nested_repository",
+      paths: ["bare/", "in/bare/x", "around/deep/x"],
+    });
+    expect(
+      await bareRepositories(fx, allowedRoot, "bare-rule", ["bare/HEAD", "bare/config", "no-refs/HEAD", "HEAD"]),
+    ).toEqual(["bare/"]);
+  }
+});
+
 test("discard says when a part of an untracked folder stayed", async () => {
   const { mkdir } = await import("node:fs/promises");
   const top = await patternRepo("untracked-kept", ["a.txt"]);

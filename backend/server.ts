@@ -739,6 +739,7 @@ import {
   hardenGitInvocation,
 } from "./git-readonly";
 import {
+  bareRepositories,
   checkDiscard,
   entriesToDiscard,
   foldersLeft,
@@ -23024,10 +23025,13 @@ export function createWebApp(
           400,
         );
       }
-      refusal = repositoryInside(
-        folders,
-        parseGitStatusPorcelainZ(inside.output).entries.map(({ path }) => path),
-      );
+      const listed = parseGitStatusPorcelainZ(inside.output).entries.map(({ path }) => path);
+      try {
+        const bare = await bareRepositories(fx, g.git.root, g.git.reldir, listed);
+        refusal = repositoryInside(folders, [...listed, ...bare]);
+      } catch (err) {
+        return fsErrorResponse(c, err, "Discard refused");
+      }
     }
     // The last look at a staged deletion that is to be brought back.
     const deleted = entries

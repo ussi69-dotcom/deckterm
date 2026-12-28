@@ -9,7 +9,8 @@ import { FsExecError, type DirEntry, type FsExecutor } from "./services/fs-execu
  * the person's own named "docs" is gone once docs/guide.md is restored, and so
  * is a folder with all its files (ignored ones too) in the place of a tracked
  * file. `git clean -f` is the opposite: it leaves an untracked folder that is
- * a repository of its own where it is and exits 0, as if it had removed it.
+ * a repository of its own where it is and exits 0, as if it had removed it,
+ * and it removes a bare one, which it does not take for a repository.
  * And neither can tell which one is meant when a deletion is staged and
  * something new is at the same path. So the route asks here first and refuses
  * the whole request.
@@ -318,23 +319,67 @@ export async function checkDiscard(
   // that git would remove are refused too (a .git link that leads nowhere is
   // one: its target may only be away for now). A repository deeper in an
   // untracked folder is found by repositoryInside().
-  const nested: string[] = [];
-  for (const path of asked.untracked ?? []) {
-    if (!path.endsWith("/")) continue; // a file
-    const folder = path.slice(0, -1);
+  const holdsRepository = async (folder: string): Promise<boolean> => {
     const dotGit = (await entriesOf(folder)).get(".git");
-    if (dotGit === undefined || dotGit === "other") continue;
-    if (dotGit === "dir" && !(await entriesOf(`${folder}/.git`)).has("HEAD")) continue;
-    nested.push(path);
+    if (dotGit === "dir") return (await entriesOf(`${folder}/.git`)).has("HEAD");
+    return dotGit !== undefined && dotGit !== "other";
+  };
+  // An untracked path can also lie inside a repository: git lists the files of
+  // one that was made in a folder with tracked files, or of a bare one, as
+  // untracked files of the outer repository, and git clean removes them.
+  const nested: Array<{ path: string; repository: string }> = [];
+  for (const path of asked.untracked ?? []) {
+    for (const folder of [...foldersAbove(path), ...(path.endsWith("/") ? [path.slice(0, -1)] : [])]) {
+      if (!looksBare(await entriesOf(folder)) && !(await holdsRepository(folder))) continue;
+      nested.push({ path, repository: folder });
+      break;
+    }
   }
   if (nested.length > 0) {
+    const [{ path, repository }] = nested;
+    const what =
+      path === `${repository}/`
+        ? `"${repository}" is`
+        : `"${path.replace(/\/$/, "")}" lies in "${repository}", which is`;
     return {
       reason: "nested_repository",
-      paths: nested,
-      message: `"${nested[0].slice(0, -1)}" is a Git repository of its own, so Discard does not remove it. Delete it in Files if you no longer need it.`,
+      paths: nested.map((each) => each.path),
+      message: `${what} a Git repository of its own, so Discard does not remove it. Delete it in Files if you no longer need it.`,
     };
   }
   return null;
+}
+
+/** Whether a folder with these entries is a bare repository: it has no .git, and git clean removes it. */
+function looksBare(entries: Map<string, Kind>): boolean {
+  const is = (name: string, kind: Kind) =>
+    entries.get(name) === kind || entries.get(name) === "symlink";
+  return is("HEAD", "file") && is("objects", "dir") && is("refs", "dir");
+}
+
+/**
+ * The bare repositories among the folders of the `listed` files, each with a
+ * slash at its end, for repositoryInside(): git status -uall enters such a
+ * folder and lists its files. Only the folder of a file "HEAD" is looked at.
+ */
+export async function bareRepositories(
+  fx: Pick<FsExecutor, "list">,
+  root: string,
+  top: string,
+  listed: string[],
+): Promise<string[]> {
+  const found: string[] = [];
+  for (const path of listed) {
+    if (!path.endsWith("/HEAD")) continue;
+    const folder = posix.dirname(path);
+    try {
+      const entries = await fx.list(root, [top, folder].filter(Boolean).join("/"));
+      if (looksBare(new Map(entries.map(({ name, kind }) => [name, kind])))) found.push(`${folder}/`);
+    } catch (err) {
+      throwUnlessMissing(err);
+    }
+  }
+  return found;
 }
 
 const foldersAbove = (path: string): string[] =>
@@ -385,8 +430,9 @@ export function untrackedMode(kind: "legacy" | "brokered"): string[] {
  * untracked `folders`: git clean would keep it, remove everything around it
  * and exit 0. `listed` is what `git status -uall` lists below them: every
  * file by its own path, so an entry that ends with a slash is a folder git
- * does not enter, which is such a repository. One in an ignored folder is not
- * listed; git clean keeps it with that folder (foldersLeft tells).
+ * does not enter, which is such a repository. The bare ones, which git enters
+ * and git clean removes, come from bareRepositories(). One in an ignored folder
+ * is not listed; git clean keeps it with that folder (foldersLeft tells).
  */
 export function repositoryInside(
   folders: string[],

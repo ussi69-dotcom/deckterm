@@ -19,9 +19,15 @@ any git write):
   top folder down. A leading part that exists and is not a real folder (a file, a symbolic link, a special file) is
   in the way. At the path itself a folder with something in it is in the way when the status says the file is
   deleted or changed its type in the work tree; a submodule, which is rightly a folder, is not.
-- An untracked folder is a repository of its own when its `.git` is a file or a link, or a folder that holds `HEAD`.
-- The same holds for a repository deeper inside an untracked folder: git would keep it and remove what is around it.
-  One `git status -uall` over the untracked folders of the request names such repositories.
+- An untracked folder is a repository of its own when its `.git` is a file or a link, or a folder that holds `HEAD`,
+  and also when it is a bare one: `HEAD`, `objects` and `refs` lie at its top. Git takes a bare one for an ordinary
+  folder, and `git clean` removes it.
+- An untracked path that lies inside such a repository is refused too. Git lists the files of a repository that was
+  made in a folder with tracked files as untracked files of the outer one, and `git clean` removes them. So the route
+  looks at every folder between the path and the top folder. A tracked file there is discarded as anywhere else.
+- The same holds for a repository deeper inside an untracked folder: git would keep it (a bare one it would remove)
+  and remove what is around it. One `git status -uall` over the untracked folders of the request names such
+  repositories, and for the bare ones the route looks into the folder of each listed file `HEAD`.
 - A deletion that is staged and a new file (or folder) at the same path are two rows of the panel with one path. The
   Untracked row sends `untracked: true`, which limits the request to untracked entries: the new file is removed and
   the deletion stays staged. Without it nobody can tell which of the two is meant, and the request is refused.
