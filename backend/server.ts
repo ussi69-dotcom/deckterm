@@ -7500,10 +7500,10 @@ export function classifyGitShowFailure(exitCode: number, stderr: string) {
   };
 }
 
-// Canonicalize + containment-verify a single replace candidate. Legacy: real
-// fs.realpath (the service account can read its own root — same trust model
-// as resolveAllowedPath). Brokered: LEXICAL canonicalization only, same
-// rationale as postFilterBrokeredMatches above — this process cannot
+// Canonicalize + containment-verify a single replace candidate. Legacy:
+// resolveAllowedPath, as for every other path of a request (the service
+// account can read its own root). Brokered: LEXICAL canonicalization only,
+// same rationale as postFilterBrokeredMatches above — this process cannot
 // fs.realpath a mapped user's files, so containment relies on the granted
 // root string + the broker's own fd-beneath resolution at read/write time.
 async function canonicalReplaceCandidate(
@@ -7513,15 +7513,9 @@ async function canonicalReplaceCandidate(
 ): Promise<string | null> {
   if (isReservedTrashPath(absPath)) return null;
   if (ctx.kind === "legacy") {
-    try {
-      const real = await realpath(absPath);
-      if (isReservedTrashPath(real)) return null;
-      if (await isReservedStateRealPath(real)) return null;
-      if (real === root || real.startsWith(`${root}/`)) return real;
-      return null;
-    } catch {
-      return null;
-    }
+    // Also refuses the Trash, the state folder and a way that leaves the roots.
+    const real = await resolveAllowedPath(absPath);
+    return real && (real === root || real.startsWith(`${root}/`)) ? real : null;
   }
   const canon = canonicalizeLexical(absPath);
   if (!canon) return null;
