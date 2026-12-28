@@ -353,6 +353,8 @@ type Case = {
   /** All git calls of the request, without the question for the top folder. */
   sends: () => string[][];
   status?: number;
+  /** What the answer has to say, where the git calls do not tell enough. */
+  says?: (answer: any) => void;
 };
 
 let repo: ReturnType<typeof mergedRepo>;
@@ -440,6 +442,18 @@ const ACCEPTED: Case[] = [
     route: "GET /api/git/diff",
     params: { commit: "files" },
     sends: () => [["show", "--format=", "--color=never", repo.files]],
+  },
+  {
+    // The Git panel asks for this one when it cannot show the two sides of a
+    // file next to each other. The commit changed three files.
+    name: "the diff of one file of a commit",
+    route: "GET /api/git/diff",
+    params: { commit: "files", path: "a.txt" },
+    sends: () => [["show", "--format=", "--color=never", repo.files, "--", "a.txt"]],
+    says: ({ diff }) => {
+      expect(diff.match(/^diff --git .*$/gm)).toEqual(["diff --git a/a.txt b/a.txt"]);
+      expect(diff).toEndWith("\n@@ -0,0 +1 @@\n+one\n");
+    },
   },
   {
     name: "the diff of the work tree",
@@ -590,15 +604,6 @@ const ACCEPTED: Case[] = [
 // starts to work it belongs into the list above.
 const REFUSED: Array<Case & { error: string }> = [
   {
-    // The Git panel asks for this one when it cannot show the two sides of a
-    // file next to each other; the person reads "Git diff failed".
-    name: "the diff of one file of a commit",
-    route: "GET /api/git/diff",
-    params: { commit: "files", path: "a.txt" },
-    sends: () => [["show", "--format=", "--color=never", repo.files, "--", "a.txt"]],
-    error: "Git diff failed",
-  },
-  {
     // On purpose: such a name could be read as an option. "Git add failed".
     name: "a file whose name starts with a dash",
     route: "POST /api/git/stage",
@@ -656,9 +661,10 @@ describe("the root helper accepts what the git routes send", () => {
 
   for (const each of ACCEPTED) {
     test(each.name, async () => {
-      const { status, calls } = await askCase(each);
+      const { status, answer, calls } = await askCase(each);
       expect(calls).toEqual(each.sends().map((args) => ({ args, refused: false })));
       expect(status).toBe(each.status ?? 200);
+      each.says?.(answer);
     });
   }
 

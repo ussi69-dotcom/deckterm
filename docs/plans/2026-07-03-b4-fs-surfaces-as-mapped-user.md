@@ -266,7 +266,7 @@ rebuilt by the broker, never caller strings passed through):
 | `branch`    | `[--list] [-a] [--show-current]` / create: `<name-token>`                            |
 | `checkout`  | `<name-token> [-b]` / `-- <relpaths…>`                                               |
 | `log`       | `[--oneline] [-n <int>] [--format=<fixed-fmt>] [--follow] [-- <relpaths…>]`          |
-| `show`      | `<rev-token>:<relpath>` / `<rev-token> [--stat] [--format=<fixed-fmt>]`              |
+| `show`      | `<rev-token>:<relpath> --` / `--format= --color=never <rev-token> [-- <relpath>]`    |
 | `stash`     | `list [--format=<fixed-fmt>]` / `push [-m <msg>] [-- <relpaths…>]` / `pop            | apply | drop [stash@{<int>}]` |
 | `clean`     | `-fd -- <relpaths…>` (discard-untracked path only)                                   |
 | `worktree`  | **not in 1.0 schema** (tasks denied, D-B4-2)                                         |

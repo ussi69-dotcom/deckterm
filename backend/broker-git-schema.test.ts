@@ -45,7 +45,7 @@ for name, kind, ops in cases:
                 'search_secret_excludes': ['.env', '*.pem'],
                 'search_exclude_dirs': ['.git', 'node_modules'],
             })
-        out[name] = {'ok': True, 'argv': argv}
+        out[name] = {'ok': True, 'argv': argv, 'reads': b.git_argv_reads(argv)}
     except Refused as e:
         out[name] = {'ok': False, 'reason': str(e)}
     except SystemExit as e:
@@ -54,7 +54,7 @@ sys.stdout.write(json.dumps(out))
 `;
 
 type Case = [string, "git" | "search", string[]];
-type Result = { ok: boolean; argv?: string[]; reason?: string };
+type Result = { ok: boolean; argv?: string[]; reads?: boolean; reason?: string };
 
 function runMatrix(cases: Case[]): Record<string, Result> {
   const proc = Bun.spawnSync(["python3", "-c", DRIVER], {
@@ -89,6 +89,7 @@ const ACCEPT: Case[] = [
   ],
   ["diff_staged", "git", ["diff", "--staged", "--color=never", "--", "x/y.ts"]],
   ["show_diffroute", "git", ["show", "--format=", "--color=never", "HEAD~1"]],
+  ["show_diffroute_path", "git", ["show", "--format=", "--color=never", "HEAD~1", "--", "x/a b.ts"]],
   ["show_file", "git", ["show", "HEAD:a.txt", "--"]],
   ["show_index", "git", ["show", ":0:a.txt", "--"]],
   [
@@ -312,6 +313,50 @@ describe("broker git/search schema — refuses injection / escape vectors", () =
   }
 });
 
+describe("broker git schema — the diff of a commit takes one path at most", () => {
+  const SHOW = ["show", "--format=", "--color=never"];
+  const refused: Array<[string, string[]]> = [
+    ["a second path", [...SHOW, "main", "--", "a.txt", "b.txt"]],
+    ["a path without --", [...SHOW, "main", "a.txt"]],
+    ["two words without --", [...SHOW, "main", "a.txt", "b.txt"]],
+    ["-- without a path", [...SHOW, "main", "--"]],
+    ["no revision", [...SHOW, "--", "a.txt"]],
+    ["a second revision", [...SHOW, "main", "other", "--", "a.txt"]],
+    ["another flag before the revision", [...SHOW, "--stat", "main", "--", "a.txt"]],
+    ["another flag after the revision", [...SHOW, "main", "--stat", "--", "a.txt"]],
+    ["another flag in the place of --", [...SHOW, "main", "--stat", "a.txt"]],
+    ["another flag in the place of --color=never", ["show", "--format=", "--stat", "main", "--", "a.txt"]],
+    ["no --color=never", ["show", "--format=", "main", "--", "a.txt"]],
+    ["another format", ["show", "--format=%H", "--color=never", "main", "--", "a.txt"]],
+    ["a revision with a dash in front", [...SHOW, "--output=x", "--", "a.txt"]],
+    ["a revision with a colon", [...SHOW, "main:a.txt", "--", "a.txt"]],
+    ["an empty revision", [...SHOW, "", "--", "a.txt"]],
+    ["a revision that is too long", [...SHOW, "b".repeat(129), "--", "a.txt"]],
+    ["a path with a dash in front", [...SHOW, "main", "--", "-x"]],
+    ["a path with a colon in front", [...SHOW, "main", "--", ":(top)a.txt"]],
+    ["an absolute path", [...SHOW, "main", "--", "/etc/passwd"]],
+    ["a path that leads up", [...SHOW, "main", "--", "x/../../a.txt"]],
+    ["the folder itself", [...SHOW, "main", "--", "."]],
+    ["an empty path", [...SHOW, "main", "--", ""]],
+    ["a path with a zero byte", [...SHOW, "main", "--", "a\0b"]],
+  ];
+  const res = runMatrix([
+    ["whole", "git", [...SHOW, "main"]],
+    ["one path", "git", [...SHOW, "main", "--", "x/a b.ts"]],
+    ...refused.map(([name, ops]): Case => [name, "git", ops]),
+  ]);
+  test("both forms are rebuilt with the same options, as reads", () => {
+    const built = [...GIT_READ_BASE, ...SHOW, "--no-ext-diff", "--no-textconv", "main"];
+    expect(res.whole).toEqual({ ok: true, argv: built, reads: true });
+    expect(res["one path"]).toEqual({ ok: true, argv: [...built, "--", "x/a b.ts"], reads: true });
+  });
+  for (const [name] of refused) {
+    test(name + " is refused", () => {
+      expect(res[name]?.ok).toBe(false);
+    });
+  }
+});
+
 describe("broker git schema — rev-parse forms are rebuilt as fixed tokens", () => {
   const res = runMatrix([
     ["top", "git", ["rev-parse", "--show-toplevel"]],
@@ -352,6 +397,8 @@ describe.skipIf(!Bun.which("git"))(
       ["branch_list", "git", ["branch", "-a", "--format=%(refname:short)"]],
       ["diff_inner", "git", ["diff", "--color=never"]],
       ["show_inner", "git", ["show", "--format=", "--color=never", "main"]],
+      ["show_signed_path", "git", ["show", "--format=", "--color=never", "other", "--", "a.txt"]],
+      ["show_inner_path", "git", ["show", "--format=", "--color=never", "main", "--", "inner"]],
       ["show_path_submodule", "git", ["show", "linked:lib", "--"]],
     ];
     const res = runMatrix(READS);
@@ -434,6 +481,7 @@ describe.skipIf(!Bun.which("git"))("broker git schema — a read never fetches",
     ["diff", "git", ["diff", "--color=never"]],
     ["diff_path", "git", ["diff", "--color=never", "--", "a.txt"]],
     ["show_commit", "git", ["show", "--format=", "--color=never", "main"]],
+    ["show_commit_path", "git", ["show", "--format=", "--color=never", "main", "--", "a.txt"]],
     ["show_commit_typed", "git", ["show", "--format=", "--color=never", "main^{commit}"]],
     ["show_file", "git", ["show", "main~1:a.txt", "--"]],
     ["show_file_typed", "git", ["show", "main~1^{commit}:a.txt", "--"]],
