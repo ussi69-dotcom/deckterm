@@ -10,6 +10,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
+import { hardenGitInvocation } from "./git-readonly";
 import { getAgentHarness } from "./services/agent-harnesses";
 import {
   RemoveTreeError,
@@ -53,6 +54,8 @@ export interface RunCommandInput {
   cwd: string;
   args: string[];
   timeoutMs?: number;
+  /** Added to the sanitized environment. */
+  env?: Record<string, string>;
 }
 
 export interface TaskControlFiles {
@@ -252,12 +255,13 @@ export async function defaultRunCommand({
   cwd,
   args,
   timeoutMs = TASK_CHECK_TIMEOUT_MS,
+  env = {},
 }: RunCommandInput): Promise<CommandResult> {
   const proc = Bun.spawn(args, {
     cwd,
     stdout: "pipe",
     stderr: "pipe",
-    env: sanitizeTerminalEnv(process.env),
+    env: { ...sanitizeTerminalEnv(process.env), ...env },
   });
   const timeout = setTimeout(() => proc.kill(), timeoutMs);
   const [stdout, stderr, exitCode] = await Promise.all([
@@ -1315,16 +1319,19 @@ export function createTaskRunner(options: TaskRunnerOptions) {
     ): Promise<string> {
       const task = await loadTask(id, actor.ownerId);
       await requireVerifiedFolder(task, verifiedFolder);
-      const status = await runCommand({
-        cwd: verifiedFolder ?? task.workingDirectory,
-        args: ["git", "status", "--porcelain", "-b"],
-        timeoutMs: 10_000,
-      }).catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
-      const diffStat = await runCommand({
-        cwd: verifiedFolder ?? task.workingDirectory,
-        args: ["git", "diff", "--stat"],
-        timeoutMs: 10_000,
-      }).catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
+      // Hardened like the Git panel's reads (git-readonly.ts): no fsmonitor,
+      // hook or diff program of the repository starts here.
+      const readGit = (args: string[]) => {
+        const { argv, env } = hardenGitInvocation(args);
+        return runCommand({
+          cwd: verifiedFolder ?? task.workingDirectory,
+          args: ["git", ...argv],
+          env,
+          timeoutMs: 10_000,
+        }).catch(() => ({ exitCode: 1, stdout: "", stderr: "" }));
+      };
+      const status = await readGit(["status", "--porcelain", "-b"]);
+      const diffStat = await readGit(["diff", "--stat"]);
 
       // Render the base prompt fresh (not from the file on disk): the judge
       // route overwrites judgePromptFile with THIS composed output, so
