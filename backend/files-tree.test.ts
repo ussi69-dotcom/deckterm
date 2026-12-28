@@ -13,6 +13,7 @@ import {
   bootstrapFirstAdmin,
   initializeFoundationState,
 } from "./services/foundation-state";
+import { makePartialGitRepo } from "./test-support/hostile-git-repo";
 
 // GET /api/files/tree is the quick-open (Ctrl+P) file enumeration surface: a
 // bounded recursive FILE listing scoped to allowed roots. It shares the
@@ -230,6 +231,27 @@ test("path escape: /etc is denied (403)", async () => {
 test("bound: an over-length cwd is rejected (400)", async () => {
   const res = await tree(allowedRoot + "/" + "a".repeat(5000));
   expect(res.status).toBe(400);
+});
+
+// A folder that git keeps in its index as one entry is listed from the
+// repository's objects. In a repository that was cloned only in part git
+// fetches a missing one, with the program that the repository's settings name.
+test("the listing of a repository that was cloned only in part fetches nothing", async () => {
+  const partial = makePartialGitRepo(allowedRoot);
+  try {
+    partial.git("sparse-checkout", "set", "--cone", "--sparse-index", "elsewhere");
+    partial.lose("main:sub");
+    // As it is, git does fetch: the repository really asks for it.
+    expect(partial.probe(["ls-files"]).started).toBe(true);
+    const res = await tree(partial.repo);
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as any).files.map((f: any) => f.relativePath)).toEqual([
+      "a.txt",
+    ]);
+    expect(partial.started()).toBe(false);
+  } finally {
+    partial.remove();
+  }
 });
 
 test("missing cwd query param is denied (403, not a crash)", async () => {

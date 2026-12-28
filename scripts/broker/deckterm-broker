@@ -1081,6 +1081,20 @@ def _git_dashsep(rest):
     return ["--"] + [_git_relpath(p) for p in rest[1:]]
 
 
+# What only the forms that read get. No signature program, however the repository
+# asks for the check (branch.sort=signature, %G? in format.pretty): a commit
+# keeps the person's own signing program.
+GIT_READ_OPTIONS = ["-c", "gpg.program=/dev/null",
+                    "-c", "gpg.ssh.program=/dev/null",
+                    "-c", "gpg.x509.program=/dev/null"]
+# And no fetch: in a repository that was cloned only in part git fetches a
+# missing object in the middle of a read, with the program and from the address
+# that the repository's config names. The same two variables as in
+# backend/git-readonly.ts, which says why there are two and why that name. A
+# form that writes (a checkout, a restore) may fetch what it needs.
+GIT_READ_ENV = {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "no_protocol"}
+
+
 def build_git_argv(git_path, operands):
     if not operands:
         die("git requires a subcommand")
@@ -1099,18 +1113,11 @@ def build_git_argv(git_path, operands):
             "-c", "core.hooksPath=/dev/null", "-c", "log.showSignature=false",
             "-c", "diff.submodule=short"]
 
-    # A read gets no signature program either, however the repository asks for
-    # the check (branch.sort=signature, %G? in format.pretty). Only the reads:
-    # a commit keeps the person's own signing program.
-    no_signature_program = ["-c", "gpg.program=/dev/null",
-                            "-c", "gpg.ssh.program=/dev/null",
-                            "-c", "gpg.x509.program=/dev/null"]
-
     def out(args):
         return base + args
 
     def out_read(args):
-        return base + no_signature_program + args
+        return base + GIT_READ_OPTIONS + args
 
     if sub == "status":
         argv = ["status"]
@@ -1272,6 +1279,17 @@ def build_git_argv(git_path, operands):
             return out(["clean", "-f", "--"] + [_git_relpath(p) for p in rest[2:]])
         die("git clean form not allowed: %r" % rest)
     die("git subcommand not allowed: %r" % sub)
+
+
+def git_argv_reads(argv):
+    """Whether build_git_argv made this argument list with out_read(). The
+    options stand before the subcommand, where no token of a request can be."""
+    i = 1
+    while argv[i:i + 1] == ["-c"]:
+        if argv[i + 1] == GIT_READ_OPTIONS[1]:
+            return True
+        i += 2
+    return False
 
 
 def build_git_env(cfg, pw, root_abs):
@@ -1922,11 +1940,14 @@ def do_spawn(cfg, args, is_exec):
         # the client.
         if kind == "tmux" and unit.startswith("deckterm-%s" % args.session):
             unit = "deckterm-%s-%s.scope" % (args.session, secrets.token_hex(4))
+        env = child_env
+        if kind == "git" and git_argv_reads(argv):
+            env = dict(child_env, **GIT_READ_ENV)
         extra = dict(record_extra)
         if kind == "tmux" and starts:
             extra["ensure_socket_dirs"] = True
         token = write_drop_record(
-            cfg, args.session, unit, pw, args.gid, groups, cwd, argv, child_env,
+            cfg, args.session, unit, pw, args.gid, groups, cwd, argv, env,
             profile.get("nofile"), extra=extra,
         )
         _log(verb="exec" if is_exec else "spawn", session=args.session,

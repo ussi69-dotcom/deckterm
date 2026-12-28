@@ -6,12 +6,16 @@
 // refreshes the index), external diff / textconv drivers, and the program that
 // checks signatures: log.showSignature, branch.sort and format.pretty can each
 // ask for that check in a read. With diff.submodule=diff, git also diffs inside
-// a submodule, where that repository's own diff drivers would run. The git panel
-// and the live-cwd follow run these reads in whatever directory a terminal
+// a submodule, where that repository's own diff drivers would run. And where the
+// configuration marks a remote as the place of missing objects (a repository
+// that was cloned only in part), git fetches one that a read needs: it starts
+// the program named for that remote and calls the address named there. The git
+// panel and the live-cwd follow run these reads in whatever directory a terminal
 // enters, so an extracted archive with a hostile .git/config must not get
-// code execution from them. This mirrors the broker's fixed git profile
-// (scripts/broker/deckterm-broker build_git_argv), which applies the same -c
-// options to every brokered read.
+// code execution from them. A read therefore never fetches: what is not on the
+// disk makes it fail, and git in a terminal fetches it. This mirrors the
+// broker's fixed git profile (scripts/broker/deckterm-broker build_git_argv),
+// which applies the same -c options and variables to every brokered read.
 //
 // Writes (commit, push, pull, fetch, checkout, add, stash push, …) are left
 // alone: users rely on their hooks there. Clean/smudge filter drivers can still
@@ -55,6 +59,18 @@ const READ_ONLY_GIT_CONFIG = [
   "gpg.x509.program=/dev/null",
 ];
 
+// A read never fetches. GIT_NO_LAZY_FETCH ends it before anything is started.
+// An older git does not know that variable: it starts its own "git fetch", and
+// GIT_ALLOW_PROTOCOL then leaves no protocol to fetch with, whatever
+// protocol.<name>.allow says. The one name that stays allowed must mean nothing:
+// git runs "git remote-<name>" for it, and an alias of the repository could be
+// that command. No alias can hold the "_".
+const READ_ONLY_GIT_ENV = {
+  GIT_OPTIONAL_LOCKS: "0",
+  GIT_NO_LAZY_FETCH: "1",
+  GIT_ALLOW_PROTOCOL: "no_protocol",
+};
+
 export function isReadOnlyGitInvocation(args: string[]): boolean {
   // Of stash and branch only the lists are reads (a stash list is a log).
   if (args[0] === "stash") return args[1] === "list";
@@ -65,8 +81,9 @@ export function isReadOnlyGitInvocation(args: string[]): boolean {
 /**
  * The argv (after `git`) and extra env for one legacy git run. Read-only
  * subcommands get fsmonitor, hooks and signature programs disabled, external
- * diff / textconv drivers off, and GIT_OPTIONAL_LOCKS=0 (no opportunistic
- * index write); everything else is returned unchanged.
+ * diff / textconv drivers off, and an environment without optional locks (no
+ * opportunistic index write) and without a fetch; everything else is returned
+ * unchanged. A caller must use both, the argv and the env.
  */
 export function hardenGitInvocation(args: string[]): {
   argv: string[];
@@ -79,7 +96,7 @@ export function hardenGitInvocation(args: string[]): {
     : args;
   return {
     argv: [...READ_ONLY_GIT_CONFIG, ...subArgs],
-    env: { GIT_OPTIONAL_LOCKS: "0" },
+    env: { ...READ_ONLY_GIT_ENV },
   };
 }
 
@@ -144,6 +161,24 @@ export const GIT_STATE_FOLDER_INSIDE_MESSAGE =
   "This repository lies in DeckTerm's own state folder, which the Git panel does not open.";
 export const GIT_STATE_FOLDER_SUBMODULE_MESSAGE =
   "The folder of this repository holds DeckTerm's own state folder inside one of its submodules, so the Git panel does not work here. Open the Git panel in a repository that does not hold the state folder, or use git in a terminal.";
+
+/** Whether a read failed for an object that is not on the disk and that git
+ * would otherwise have fetched (the repository was cloned only in part): git's
+ * warning that it does not fetch, or, from a git that does not know
+ * GIT_NO_LAZY_FETCH, its refusal of the protocol. The calls run with
+ * LC_ALL=C. */
+export function gitObjectNotHere(stderr: unknown): boolean {
+  return (
+    typeof stderr === "string" &&
+    /^(?:warning: lazy fetching disabled;|fatal: transport '[^'\n]*' not allowed$)/m.test(
+      stderr,
+    )
+  );
+}
+
+/** What a person reads then, in place of git's own lines. */
+export const GIT_OBJECT_NOT_HERE_MESSAGE =
+  "This repository was cloned only in part and something that is needed here is not on the server's disk: ask git for the same in a terminal, which fetches it, and then try again.";
 
 /** git's own statement that a path lies inside a submodule of the repository
  * it was asked in (`git check-ignore` then exits 128): the first line of its

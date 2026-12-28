@@ -1,6 +1,12 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { join } from "node:path";
-import { makeHostileGitRepo, type HostileGitRepo } from "./test-support/hostile-git-repo";
+import { gitObjectNotHere } from "./git-readonly";
+import {
+  makeHostileGitRepo,
+  makePartialGitRepo,
+  type HostileGitRepo,
+  type PartialGitRepo,
+} from "./test-support/hostile-git-repo";
 
 /**
  * B4-S2 broker git/search SCHEMA tests. These exercise the broker's pure argv
@@ -368,3 +374,117 @@ describe.skipIf(!Bun.which("git"))(
     }
   },
 );
+
+// What the helper starts git with, argument list and environment, taken from
+// the record it writes for the start: the whole request is worked through, and
+// only the steps that need root are replaced (as in broker-child-env.test.ts).
+const START_DRIVER = `
+import importlib.machinery, json, os, sys
+b = importlib.machinery.SourceFileLoader('b', ${JSON.stringify(BROKER)}).load_module()
+class Pw:
+    pw_name = 'someone'
+    pw_uid = os.getuid()
+    pw_gid = os.getgid()
+    pw_dir = '/nonexistent-home'
+    pw_shell = '/bin/bash'
+class Started(Exception):
+    pass
+seen = {}
+def record(cfg, session, unit, pw, gid, groups, cwd, argv, env, nofile, extra=None):
+    seen.update(argv=argv, env=env)
+    return '0' * 32
+def started(path, argv):
+    raise Started()
+b.write_drop_record = record
+b.gc_stale_units = lambda cfg: None
+b.resolve_and_check_identity = lambda cfg, name, uid, gid: (Pw(), [gid])
+b._log = lambda **fields: None
+b.os.execv = started
+req = json.load(sys.stdin)
+out = {}
+for name, kind, ops in req['cases']:
+    args = b.build_parser().parse_args([
+        'exec', '--session', 'git0123456789', '--username', 'someone',
+        '--uid', str(os.getuid()), '--gid', str(os.getgid()),
+        '--cwd', req['cwd'], '--profile', 'git', '--'] + ops)
+    try:
+        b.do_spawn({'profiles': {'git': {'kind': 'git'}}}, args, True)
+    except Started:
+        out[name] = dict(seen)
+sys.stdout.write(json.dumps(out))
+`;
+
+type Start = { argv: string[]; env: Record<string, string> };
+
+function startsOf(cwd: string, cases: Case[]): Record<string, Start> {
+  const proc = Bun.spawnSync(["python3", "-I", "-c", START_DRIVER], {
+    stdin: Buffer.from(JSON.stringify({ cwd, cases }), "utf8"),
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  if (proc.exitCode !== 0) throw new Error(`driver failed: ${proc.stderr.toString()}`);
+  return JSON.parse(proc.stdout.toString()) as Record<string, Start>;
+}
+
+// git fetches a missing object of a repository that was cloned only in part
+// in the middle of a read (the cases of git-readonly.test.ts).
+describe.skipIf(!Bun.which("git"))("broker git schema — a read never fetches", () => {
+  const FILES = ["diff-tree", "--no-commit-id", "--name-status", "-r", "--root"];
+  const FETCHING_READS: Case[] = [
+    ["diff", "git", ["diff", "--color=never"]],
+    ["diff_path", "git", ["diff", "--color=never", "--", "a.txt"]],
+    ["show_commit", "git", ["show", "--format=", "--color=never", "main"]],
+    ["show_commit_typed", "git", ["show", "--format=", "--color=never", "main^{commit}"]],
+    ["show_file", "git", ["show", "main~1:a.txt", "--"]],
+    ["show_file_typed", "git", ["show", "main~1^{commit}:a.txt", "--"]],
+    ["show_index", "git", ["show", ":0:a.txt", "--"]],
+    ["files", "git", [...FILES, "other"]],
+    ["files_typed", "git", [...FILES, "other^{commit}"]],
+    ["files_range", "git", [...FILES, "other^1..other"]],
+    ["files_range_short", "git", [...FILES, "other^-1"]],
+  ];
+  const NO_FETCH = { GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "no_protocol" };
+  let partial: PartialGitRepo;
+  let starts: Record<string, Start>;
+
+  beforeAll(() => {
+    partial = makePartialGitRepo();
+    starts = startsOf(partial.repo, [
+      ...FETCHING_READS,
+      ...ACCEPT.filter(([, kind]) => kind === "git"),
+    ]);
+  });
+
+  afterAll(() => partial?.remove());
+
+  for (const [name, , args] of FETCHING_READS) {
+    test(`${name}: nothing is fetched, and the read fails`, () => {
+      expect(partial.probe(args).started).toBe(true);
+      const { argv, env } = starts[name]!;
+      const res = partial.probe(argv.slice(1), env);
+      expect(res.started).toBe(false);
+      expect(res.code).toBe(128);
+      expect(res.output).toBe("");
+      expect(gitObjectNotHere(res.stderr)).toBe(true);
+    });
+  }
+
+  for (const [name, kind] of ACCEPT) {
+    if (kind !== "git") continue;
+    test(`${name}: ${WRITES.has(name) ? "a write may fetch" : "a read may not fetch"}`, () => {
+      const { GIT_NO_LAZY_FETCH, GIT_ALLOW_PROTOCOL, ...rest } = starts[name]!.env;
+      expect({ GIT_NO_LAZY_FETCH, GIT_ALLOW_PROTOCOL }).toEqual(
+        WRITES.has(name)
+          ? ({ GIT_NO_LAZY_FETCH: undefined, GIT_ALLOW_PROTOCOL: undefined } as never)
+          : NO_FETCH,
+      );
+      // Everything else is the same for both.
+      expect(rest).toEqual(starts.restore_worktree!.env);
+    });
+  }
+
+  test("a restore still fetches what it needs", () => {
+    const { argv, env } = starts.restore_worktree!;
+    expect(partial.probe(argv.slice(1), env).started).toBe(true);
+  });
+});

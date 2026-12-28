@@ -464,10 +464,12 @@ the person's own account under isolation, or are refused:
   confinement inside the granted folder.** The root helper runs git with global and system
   configuration, pager, fsmonitor, hooks, external diff and textconv switched off, also for
   the diff of a submodule (`diff.submodule` stays at `short`), with no program for checking
-  signatures in any call that only reads (a commit keeps the person's own), and the
-  repository search capped at the granted folder's parent (`GIT_CEILING_DIRECTORIES`), and
-  rebuilds every argument list from a fixed schema (no `-c`, `--exec`, `--no-index` or pathspec
-  magic). But changing into a folder is not a chroot: a determined repository configuration
+  signatures in any call that only reads (a commit keeps the person's own), with no fetch in
+  such a call either (`GIT_NO_LAZY_FETCH=1`, and `GIT_ALLOW_PROTOCOL` with a name that is no
+  protocol: in a repository that was cloned only in part, a read that needs a missing object
+  fails, and git in a terminal fetches it), and the repository search capped at the granted
+  folder's parent (`GIT_CEILING_DIRECTORIES`), and rebuilds every argument list from a fixed
+  schema (no `-c`, `--exec`, `--no-index` or pathspec magic). But changing into a folder is not a chroot: a determined repository configuration
   could still reach paths the _person's own account_ can read outside the granted folder. The
   hard boundary is that Alice's account cannot reach Bob's files.
 - **Concurrency is capped** per person and for the whole server (`DECKTERM_ISOLATION_PER_UID_CAP`,

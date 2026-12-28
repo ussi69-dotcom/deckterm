@@ -722,9 +722,11 @@ import {
 import {
   decideGitTop,
   gitNoWorkTreeMessage,
+  gitObjectNotHere,
   gitPathInSubmoduleMessage,
   gitStatusRoot,
   GIT_NO_WORK_TREE_EXIT,
+  GIT_OBJECT_NOT_HERE_MESSAGE,
   GIT_STATE_FOLDER_CALL_MS,
   GIT_STATE_FOLDER_HELD_MESSAGE,
   GIT_STATE_FOLDER_INSIDE_MESSAGE,
@@ -7312,6 +7314,14 @@ export function parseGitNameStatus(
   return files;
 }
 
+// What a person reads of a failed read: git's own words, or one plain sentence
+// where the object is not on the disk (a read does not fetch it).
+function gitReadFailure(stderr: string, fallback: string): string {
+  return gitObjectNotHere(stderr)
+    ? GIT_OBJECT_NOT_HERE_MESSAGE
+    : stderr.trim() || fallback;
+}
+
 export function classifyGitStatusFailure(exitCode: number, stderr: string) {
   const message = stderr.trim() || "git status failed";
   // The root helper refused the granted folder before git started: a link on
@@ -7347,7 +7357,10 @@ export function classifyGitStatusFailure(exitCode: number, stderr: string) {
   }
   return {
     status: 502 as const,
-    body: { error: "Git status failed", message },
+    body: {
+      error: "Git status failed",
+      message: gitReadFailure(stderr, "git status failed"),
+    },
   };
 }
 
@@ -7360,10 +7373,14 @@ function gitFatalMessage(stderr: string): string {
 // Whether git says that a name it was asked for leads to nothing: a commit or,
 // for `git show <commit>:<path> --`, the commit or the file (the same words).
 // "ambiguous argument" alone is not that: git also says it of a revision that
-// is the name of a file in the work tree.
+// is the name of a file in the work tree. git uses the words also where it did
+// not look further because the object is not on the disk: then nobody knows.
 function gitRevisionUnknown(stderr: string): boolean {
-  return /^fatal: (?:(?:invalid object name|bad revision) '|ambiguous argument '[\s\S]*': unknown revision )/.test(
-    gitFatalMessage(stderr),
+  return (
+    !gitObjectNotHere(stderr) &&
+    /^fatal: (?:(?:invalid object name|bad revision) '|ambiguous argument '[\s\S]*': unknown revision )/.test(
+      gitFatalMessage(stderr),
+    )
   );
 }
 
@@ -7372,7 +7389,8 @@ function gitRevisionUnknown(stderr: string): boolean {
 function gitRevisionMissing(stderr: string): boolean {
   return (
     gitRevisionUnknown(stderr) ||
-    gitFatalMessage(stderr).startsWith("fatal: Invalid revision range ")
+    (!gitObjectNotHere(stderr) &&
+      gitFatalMessage(stderr).startsWith("fatal: Invalid revision range "))
   );
 }
 
@@ -7385,6 +7403,13 @@ export function classifyGitShowFailure(exitCode: number, stderr: string) {
   }
   if (gitNoWorkTreeMessage(stderr) === "not_a_repository") {
     return { status: 404 as const, body: { error: "Not a git repository" } };
+  }
+  // Not a 404, which the page shows as an empty side of the diff.
+  if (gitObjectNotHere(stderr)) {
+    return {
+      status: 409 as const,
+      body: { error: "Git show failed", message: GIT_OBJECT_NOT_HERE_MESSAGE },
+    };
   }
   const message = stderr.trim() || "git show failed";
   if (message.startsWith(`${BROKER_LINK_UNTRUSTED_REASON}:`)) {
@@ -8435,7 +8460,8 @@ async function runTreeGit(
 ): Promise<{ code: number | null; stdout: string; truncated: boolean }> {
   let proc;
   try {
-    proc = Bun.spawn(["git", "-c", "core.fsmonitor=false", ...args], {
+    const hardened = hardenGitInvocation(args);
+    proc = Bun.spawn(["git", ...hardened.argv], {
       cwd,
       stdin: "ignore",
       stdout: "pipe",
@@ -8443,7 +8469,7 @@ async function runTreeGit(
       env: {
         ...sanitizeTerminalEnv(process.env),
         GIT_TERMINAL_PROMPT: "0",
-        GIT_OPTIONAL_LOCKS: "0",
+        ...hardened.env,
       },
     });
   } catch {
@@ -22211,11 +22237,16 @@ export function createWebApp(
         args.push("--", ...gitPathspecs(g.git.ctx.kind, [path]));
       }
 
-      const { output, stderr, code: exitCode } = await runGit(g.git, args);
+      const { output, stderr, code: exitCode } = await runGit(
+        g.git,
+        args,
+        undefined,
+        GIT_PROBE_ENV,
+      );
 
       if (exitCode !== 0) {
         return c.json(
-          { error: "Git diff failed", message: stderr.trim() || "git failed" },
+          { error: "Git diff failed", message: gitReadFailure(stderr, "git failed") },
           400,
         );
       }
@@ -22663,13 +22694,18 @@ export function createWebApp(
         "--",
       ];
       if (path) args.push(...gitPathspecs(g.git.ctx.kind, [path]));
-      const { ok, output, stderr } = await runGit(g.git, args);
+      const { ok, output, stderr } = await runGit(
+        g.git,
+        args,
+        undefined,
+        GIT_PROBE_ENV,
+      );
       if (!ok) {
         // git log fails in a repository that has no commit yet; that is an
         // empty history. Any other failure is answered as one.
         if (await gitHasNoCommitYet(g.git)) return c.json({ commits: [], cwd });
         return c.json(
-          { error: "Git log failed", message: stderr.trim() || "git failed" },
+          { error: "Git log failed", message: gitReadFailure(stderr, "git failed") },
           400,
         );
       }
@@ -22742,7 +22778,7 @@ export function createWebApp(
     }
     if (!res.ok) {
       return c.json(
-        { error: "Git diff-tree failed", message: res.stderr.trim() },
+        { error: "Git diff-tree failed", message: gitReadFailure(res.stderr, "") },
         400,
       );
     }

@@ -75,7 +75,8 @@ session).
 - Read-only git calls (status, diff, log, ls-files, show, rev-parse, stash list, branch
   list) run with `core.fsmonitor=false`, `core.hooksPath=/dev/null`, `log.showSignature=false`,
   `diff.submodule=short`, no signature program (`gpg.program`, `gpg.ssh.program` and
-  `gpg.x509.program` are `/dev/null`), `GIT_OPTIONAL_LOCKS=0`, and the UI no longer runs git
+  `gpg.x509.program` are `/dev/null`), `GIT_OPTIONAL_LOCKS=0`, no fetch of a missing object
+  (`GIT_NO_LAZY_FETCH=1`, `GIT_ALLOW_PROTOCOL=no_protocol`), and the UI no longer runs git
   automatically in a directory the user merely `cd`-ed into (repo-local config could otherwise run
   code).
 - Root denials name the rejected path and the governing setting without becoming an existence oracle for

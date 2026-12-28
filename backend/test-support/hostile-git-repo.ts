@@ -14,18 +14,24 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 export type HostileGitRepo = {
+  /** The repository's folder, and the program its settings name. */
+  repo: string;
+  program: string;
+  /** Whether the program was started since the last call of this or of probe(). */
+  started: () => boolean;
   /** Runs git in the repository; throws when it fails. */
   git: (...args: string[]) => string;
   /** Runs git with these arguments and says whether the program was started. */
   probe: (
     argv: string[],
     extraEnv?: Record<string, string>,
-  ) => { code: number; output: string; started: boolean };
+  ) => { code: number; output: string; stderr: string; started: boolean };
   remove: () => void;
 };
 
-export function makeHostileGitRepo(): HostileGitRepo {
-  const dir = mkdtempSync(join(tmpdir(), "deckterm-git-hostile-"));
+/** The folders, the program and the ways to run git that both repositories share. */
+function newRepo(parent: string) {
+  const dir = mkdtempSync(join(parent, "deckterm-git-hostile-"));
   const repo = join(dir, "repo");
   const home = join(dir, "home");
   const program = join(dir, "program");
@@ -64,6 +70,28 @@ export function makeHostileGitRepo(): HostileGitRepo {
     if (res.code !== 0) throw new Error(`git ${args.join(" ")}: ${res.stderr}`);
     return res.output;
   };
+  const started = () => {
+    const was = existsSync(marker);
+    rmSync(marker, { force: true });
+    return was;
+  };
+  const hostile: HostileGitRepo = {
+    repo,
+    program,
+    started,
+    git,
+    probe: (argv, extraEnv) => {
+      started();
+      const { code, output, stderr } = run(argv, extraEnv);
+      return { code, output, stderr, started: started() };
+    },
+    remove: () => rmSync(dir, { recursive: true, force: true }),
+  };
+  return { repo, program, run, git, hostile };
+}
+
+export function makeHostileGitRepo(): HostileGitRepo {
+  const { repo, program, run, git, hostile } = newRepo(tmpdir());
   // The commit that `ref` names, once more with a signature header.
   const sign = (ref: string) => {
     const raw = git("cat-file", "commit", ref);
@@ -113,13 +141,48 @@ gpgsig -----BEGIN PGP SIGNATURE-----
   git("branch", "linked", git("commit-tree", "-m", "linked", linked.output.trim()).trim());
   git("config", "format.pretty", "format:%G? %s");
 
-  return {
-    git,
-    probe: (argv, extraEnv) => {
-      rmSync(marker, { force: true });
-      const { code, output } = run(argv, extraEnv);
-      return { code, output, started: existsSync(marker) };
-    },
-    remove: () => rmSync(dir, { recursive: true, force: true }),
+  return hostile;
+}
+
+/** A repository that was cloned only in part, as its own settings have it: they
+ * mark a remote as the place of missing objects and name the program above for
+ * its transport, so a git call that needs a missing object starts the program.
+ * Missing are both texts of a.txt on main (the newest commit changed it), and
+ * the folder list of the last commit but one on the branch "other". a.txt is
+ * changed in the work tree. */
+export type PartialGitRepo = HostileGitRepo & {
+  /** Removes one more object from the store. */
+  lose: (revision: string) => void;
+};
+
+export function makePartialGitRepo(parent = tmpdir()): PartialGitRepo {
+  const { repo, program, git, hostile } = newRepo(parent);
+  const lose = (revision: string) => {
+    const id = git("rev-parse", "--verify", revision).trim();
+    rmSync(join(repo, ".git", "objects", id.slice(0, 2), id.slice(2)));
   };
+  const change = (path: string, text: string, message: string) => {
+    writeFileSync(join(repo, path), text);
+    git("add", path);
+    git("commit", "-qm", message);
+  };
+  git("init", "-q", "-b", "main");
+  mkdirSync(join(repo, "sub"));
+  change("sub/b.txt", "b one\n", "begin");
+  change("a.txt", "one\n", "first");
+  change("a.txt", "two\n", "second");
+  git("checkout", "-q", "-b", "other");
+  change("sub/b.txt", "b two\n", "third");
+  change("sub/b.txt", "b three\n", "fourth");
+  git("checkout", "-q", "main");
+  writeFileSync(join(repo, "a.txt"), "kept\n");
+  git("stash", "push", "-m", "kept");
+  writeFileSync(join(repo, "a.txt"), "three\n");
+  for (const revision of ["main~1:a.txt", "main:a.txt", "other~1^{tree}"]) lose(revision);
+  git("config", "core.repositoryFormatVersion", "1");
+  git("config", "extensions.partialClone", "origin");
+  git("config", "remote.origin.promisor", "true");
+  git("config", "remote.origin.url", join(repo, "..", "nowhere"));
+  git("config", "remote.origin.uploadpack", program);
+  return { ...hostile, lose };
 }

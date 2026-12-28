@@ -2,6 +2,7 @@ import { ApiRequest as Request } from "./test-support/api-request";
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import {
+  GIT_OBJECT_NOT_HERE_MESSAGE,
   GIT_TOP_CHANGED_MESSAGE,
   GIT_TOP_UNKNOWN_MESSAGE,
 } from "./git-readonly";
@@ -13,6 +14,7 @@ import {
   initializeFoundationState,
 } from "./services/foundation-state";
 import { CommandStartError, runCommandGroup } from "./services/bounded-command";
+import { makePartialGitRepo } from "./test-support/hostile-git-repo";
 
 // Git action endpoints (push/pull/fetch/discard/stash/branch) share the
 // module-level foundation-state singleton, so this file runs as its own
@@ -2692,6 +2694,81 @@ test("a git show that failed for another reason is not answered as a missing fil
     status: 404,
     body: { error: "Commit not found" },
   });
+});
+
+test("in a repository that was cloned only in part, a read of a missing object says so and fetches nothing", async () => {
+  // Nothing of this machine's own git setup is read.
+  const pinned = ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"].map(
+    (name) => [name, process.env[name]] as const,
+  );
+  for (const [name] of pinned) process.env[name] = "/dev/null";
+  const partial = makePartialGitRepo(allowedRoot);
+  const ask = async (route: string, params: Record<string, string> = {}) => {
+    const query = new URLSearchParams({ cwd: partial.repo, ...params });
+    const res = await app.fetch(
+      new Request(`http://deckterm.test/api/git/${route}?${query}`),
+    );
+    return { status: res.status, body: (await res.json()) as any };
+  };
+  const says = (status: number, error: string) => ({
+    status,
+    body: { error, message: GIT_OBJECT_NOT_HERE_MESSAGE },
+  });
+  try {
+    partial.started();
+    expect(await ask("diff")).toEqual(says(400, "Git diff failed"));
+    expect(await ask("diff", { path: "a.txt" })).toEqual(says(400, "Git diff failed"));
+    expect(await ask("diff", { commit: "main" })).toEqual(says(400, "Git diff failed"));
+    // The text of the file is missing, the staged one too, and the folder list
+    // of a commit. A 404 would be shown as an empty side of the diff.
+    for (const [commit, path] of [
+      ["main~1", "a.txt"],
+      ["INDEX", "a.txt"],
+      ["other~1", "sub/b.txt"],
+    ] as const) {
+      expect(await ask("show", { commit, path })).toEqual(says(409, "Git show failed"));
+    }
+    expect(await ask("commit-files", { commit: "other" })).toEqual(
+      says(400, "Git diff-tree failed"),
+    );
+    // A merge whose first parent is missing: not a commit without files.
+    const tree = partial.git("rev-parse", "main^{tree}").trim();
+    const commit = (...parents: string[]) =>
+      partial
+        .git("commit-tree", ...parents.flatMap((parent) => ["-p", parent]), "-m", "x", tree)
+        .trim();
+    const parent = commit("main");
+    const merge = commit(parent, "other");
+    partial.lose(parent);
+    expect(await ask("commit-files", { commit: merge })).toEqual(
+      says(400, "Git diff-tree failed"),
+    );
+
+    // What is on the disk is answered as before.
+    expect((await ask("commit-files", { commit: "main" })).body.files).toEqual([
+      { status: "M", path: "a.txt" },
+    ]);
+    expect((await ask("show", { commit: "main", path: "sub/b.txt" })).body.content).toBe(
+      "b one\n",
+    );
+    expect(await ask("show", { commit: "main", path: "gone.txt" })).toEqual({
+      status: 404,
+      body: { error: "File not found at commit" },
+    });
+    expect((await ask("status")).status).toBe(200);
+    expect((await ask("log", { path: "a.txt" })).body.commits).toHaveLength(2);
+
+    partial.lose("main^{tree}");
+    expect(await ask("log", { path: "a.txt" })).toEqual(says(400, "Git log failed"));
+    expect(await ask("status")).toEqual(says(502, "Git status failed"));
+    expect(partial.started()).toBe(false);
+  } finally {
+    partial.remove();
+    for (const [name, value] of pinned) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
 });
 
 test("show still rejects a dash-led ref even though STAGE2/STAGE3 sentinels are now accepted", async () => {
