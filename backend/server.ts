@@ -5708,22 +5708,34 @@ async function rejectedPathMayBeMissingForRoots(
 }
 
 // Whether a path refused by resolveAllowedPath is one whose name is not there,
-// in a folder that resolveAllowedPath allows. Everything else is false, so the
-// answer tells nothing of a place outside the allowed roots: another folder, a
-// link (also one that leads nowhere), a folder that may not be entered.
+// and the nearest folder above it that is there (its own may be gone too) is
+// one that resolveAllowedPath allows. Everything else is false, so the answer
+// tells nothing of a place outside the allowed roots: another folder, a link
+// that leads outside or nowhere, a file in the place of a folder, a folder that
+// may not be entered.
 async function isMissingInAllowedFolder(inputPath: string): Promise<boolean> {
-  const path = resolve(inputPath);
-  const folder = await resolveAllowedPath(dirname(path));
-  if (!folder) return false;
-  const place = join(folder, basename(path));
-  if (await isReservedStateRealPath(place)) return false;
   const fs = await import("fs/promises");
-  try {
-    await fs.lstat(place);
-    return false;
-  } catch (err: unknown) {
-    return (err as { code?: string }).code === "ENOENT";
+  const lookUp = async (place: string): Promise<string | undefined> => {
+    try {
+      await fs.lstat(place);
+      return "there";
+    } catch (err: unknown) {
+      return (err as { code?: string }).code;
+    }
+  };
+  const path = resolve(inputPath);
+  let folder = dirname(path);
+  let found = await lookUp(folder);
+  while (found === "ENOENT") {
+    folder = dirname(folder);
+    found = await lookUp(folder);
   }
+  // A link is "there" also when it leads nowhere; it is resolved here.
+  const realFolder = found === "there" ? await resolveAllowedPath(folder) : null;
+  if (!realFolder) return false;
+  const place = join(realFolder, relative(folder, path));
+  if (await isReservedStateRealPath(place)) return false;
+  return (await lookUp(place)) === "ENOENT";
 }
 
 // The state folder as it is set and with its links resolved (the two can

@@ -167,11 +167,12 @@ const refusal = (path: string, mayBeMissing: boolean, more = {}) => ({
   }),
 });
 
-test("C2-1c: a read says 'missing' only for a name that is not there in a folder inside an allowed root", async () => {
+test("C2-1c: a read says 'missing' only for a name that is not there below a folder inside an allowed root", async () => {
   const at = (...parts: string[]) => join(allowedRoot, "missing", ...parts);
   const outside = join(outsideRoot, "missing");
   await mkdir(at("folder"), { recursive: true });
-  await mkdir(outside);
+  await mkdir(join(outside, "deep"), { recursive: true });
+  await writeFile(join(outside, "deep", "there.txt"), "there");
   await writeFile(join(outside, "there.txt"), "there");
   await writeFile(at("file.txt"), "file");
   await symlink(at("folder"), at("link-inside"));
@@ -186,6 +187,10 @@ test("C2-1c: a read says 'missing' only for a name that is not there in a folder
     [at("folder", "gone.txt"), true],
     [at("link-inside", "gone.txt"), true],
     [join(outside, "link-back", "gone.txt"), false],
+    // The folder is gone as well, or the one above it.
+    [at("no-folder", "gone.txt"), true],
+    [at("no-folder", "deep", "gone.txt"), true],
+    [at("link-inside", "no-folder", "gone.txt"), true],
   ] as const) {
     expect(await refusedRead(path)).toEqual(refusal(path, words, { missing: true }));
   }
@@ -195,13 +200,19 @@ test("C2-1c: a read says 'missing' only for a name that is not there in a folder
   for (const [path, words] of [
     [join(outside, "there.txt"), false],
     [join(outside, "gone.txt"), false],
+    [join(outside, "no-folder", "gone.txt"), false],
     [at("link-to-file"), false],
     [at("link-outside", "there.txt"), false],
     [at("link-outside", "gone.txt"), true],
+    [at("link-outside", "deep", "there.txt"), false],
+    [at("link-outside", "deep", "gone.txt"), true],
+    [at("link-outside", "no-folder", "gone.txt"), true],
     [at("link-to-nothing"), true],
     [at("link-to-nothing-outside"), true],
-    [at("no-folder", "gone.txt"), true],
+    [at("link-to-nothing", "gone.txt"), true],
+    [at("link-to-nothing-outside", "deep", "gone.txt"), true],
     [at("file.txt", "gone.txt"), true],
+    [at("file.txt", "no-folder", "gone.txt"), true],
   ] as const) {
     expect(await refusedRead(path)).toEqual(refusal(path, words));
   }
@@ -220,7 +231,7 @@ test.skipIf(process.getuid?.() === 0)(
     await writeFile(join(locked, "there.txt"), "there");
     await chmod(locked, 0o000);
     try {
-      for (const name of ["there.txt", "gone.txt"]) {
+      for (const name of ["there.txt", "gone.txt", "no-folder/gone.txt"]) {
         const path = join(locked, name);
         expect(await refusedRead(path)).toEqual(refusal(path, true));
       }
