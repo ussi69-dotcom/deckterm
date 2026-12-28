@@ -1655,7 +1655,7 @@
         line: line?.key ?? null,
         look: line ? { token: line.style.token, sample: line.sample } : null,
         who: holderText(run, { short: true }),
-        cards: cardsText(run.cards),
+        cards: shortCards(run.cards),
         place,
         state: times.state,
         before: run.firstSeenS < range.fromS,
@@ -1671,7 +1671,7 @@
   }
 
   // "GPU 0 to 3", "GPU 0, 2": the cards of a run where there is little room.
-  function cardsText(indexes) {
+  function shortCards(indexes) {
     const sorted = [...indexes].sort((a, b) => a - b);
     if (sorted.length === 0) return NOT_REPORTED;
     const inRow = sorted.length > 2 && sorted.at(-1) - sorted[0] === sorted.length - 1;
