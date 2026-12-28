@@ -53,6 +53,7 @@ release candidate.
 - Git panel: the message of an action that failed goes away when the next one works. Before, an old refusal stayed there as if the next action had failed too. After a Discard that failed, the list of changes is read again, because some files may already be removed or restored.
 - IDE Source Control: when stage, unstage, stash, pull, push, fetch or the resolving of a conflict fails, the view says why. Before, the message went to the hidden Git panel. When the server gives no answer to a Discard, a stage or a stash, the Git panel and the view say so too.
 - While an account is turned off, an open Monitor, the command palette and the Files panel no longer send requests that the server refuses, the badge of the app's icon loses its number, and a Settings tab that was open in IDE mode does not come back when you return to it.
+- Recent folders: without tmux, a reload of the page no longer adds folders from a terminal's old output that arrives late.
 
 ## [1.0.0-rc.22] - 2026-12-27
 

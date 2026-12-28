@@ -16216,9 +16216,12 @@ class TerminalManager {
       const t = this.terminals.get(id);
       if (window.LiveCwd?.acceptsOsc7Cwd?.(t?.backendMode || null) === false)
         return true;
+      // Old output that the server sends again (marked until it is parsed,
+      // see handleReconnectLifecycle) names old folders, also after the
+      // server's first answer.
       this.applyLiveCwd(id, cwd, {
         source: "osc7",
-        moved: Boolean(t?.telemetrySeen),
+        moved: Boolean(t?.telemetrySeen) && !t?.clipboardReplaying,
       });
       if (DEBUG) dbg("osc7 cwd", { id, cwd });
       return true;

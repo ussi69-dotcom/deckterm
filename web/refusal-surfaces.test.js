@@ -1329,6 +1329,21 @@ test("the page start saves no default folder and no recent folder; what the pers
   expect(page.terminals.get("t3").cwd).toBe("/work/c/before");
   expect(writes).toEqual([]);
 
+  // Old output that arrives only after the server's first answer: the server
+  // marks it as a replay, and its folders are no recent ones either.
+  rows = [{ id: "t3", cwd: "/work/c", backendMode: "raw" }];
+  page.activeId = "t3";
+  await page.refreshTerminalTelemetry();
+  page.terminals.get("t3").clipboardReplaying = true;
+  osc7("t3", "/work/c/long-ago");
+  expect(page.terminals.get("t3").cwd).toBe("/work/c/long-ago");
+  expect(writes).toEqual([]);
+  page.terminals.get("t3").clipboardReplaying = false;
+  osc7("t3", "/work/c/now");
+  expect(writes).toEqual([["recent", "/work/c/now"]]);
+  writes.length = 0;
+  page.activeId = "t2";
+
   // The person changes the folder in the shell, then goes to another terminal.
   rows = [{ id: "t2", cwd: "/work/b/next", backendMode: "tmux" }];
   await page.refreshTerminalTelemetry();
