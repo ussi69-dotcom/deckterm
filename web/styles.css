@@ -5934,6 +5934,135 @@ body.touch-input-mode .xterm .composition-view.active {
     grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
   }
 }
+
+/* Which model ran when, under the engines' chart: a row per run, with the sample of its
+   line above and a bar for its time in the range. */
+.host-monitor-engine-runs {
+  flex: 0 0 auto;
+  min-width: 0;
+  padding: 6px 0 0;
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.host-monitor-engine-runs-header {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-3);
+  padding: 0 var(--space-3);
+}
+
+.host-monitor-engine-runs-title {
+  margin: 0;
+  font-size: var(--type-small-size);
+  font-weight: var(--weight-strong);
+}
+
+.host-monitor-engine-runs-note {
+  color: var(--muted);
+}
+
+:is(.host-monitor-engine-runs-table, .host-monitor-engine-runs-head, .host-monitor-engine-runs-list) {
+  display: block;
+}
+
+:is(.host-monitor-engine-runs-names, .host-monitor-engine-run) {
+  display: grid;
+  grid-template-columns: 23px minmax(0, 4fr) 84px minmax(60px, 3fr) 92px 92px 84px 92px 92px;
+  gap: 4px var(--space-3);
+  align-items: center;
+  padding: 5px var(--space-3);
+}
+
+.host-monitor-engine-run {
+  border-top: 1px solid var(--border);
+}
+
+.host-monitor-engine-run:hover {
+  background: var(--surface-3);
+}
+
+.host-monitor-engine-runs-table :is(th, td) {
+  display: block;
+  min-width: 0;
+  padding: 0;
+  overflow: hidden;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.host-monitor-engine-runs-table th {
+  color: var(--muted);
+  font-weight: inherit;
+}
+
+.host-monitor-engine-runs-table th[data-part="look"] {
+  visibility: hidden;
+}
+
+.host-monitor-engine-runs-table :is([data-part="mean"], [data-part="highest"]) {
+  text-align: right;
+}
+
+.host-monitor-engine-run-who {
+  font-weight: var(--weight-strong);
+}
+
+.host-monitor-engine-run-look .host-monitor-legend-sample {
+  display: block;
+}
+
+.host-monitor-engine-runs-table .host-monitor-engine-run-when {
+  position: relative;
+  height: 10px;
+  background: var(--surface-2);
+  border-radius: var(--radius-sm);
+}
+
+.host-monitor-engine-run-bar {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  min-width: 3px;
+  background: currentColor;
+  border-radius: var(--radius-sm);
+}
+
+@container host-monitor (max-width: 899px) {
+  /* Read out, never seen: every figure carries its own label. */
+  .host-monitor-engine-runs-head {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .host-monitor-engine-run {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px var(--space-3);
+  }
+
+  .host-monitor-engine-runs-table td:is([data-part="who"], [data-part="when"]) {
+    grid-column: 1 / -1;
+  }
+
+  .host-monitor-engine-runs-table td[data-part="look"] {
+    display: none;
+  }
+
+  .host-monitor-engine-runs-table td:is([data-part="mean"], [data-part="highest"]) {
+    text-align: left;
+  }
+
+  .host-monitor-engine-runs-table td:not([data-part="who"], [data-part="when"])::before {
+    display: block;
+    color: var(--muted);
+    content: attr(data-label);
+  }
+}
 /* ===== end HOST MONITOR holders ===== */
 
 /* ===== HOST MONITOR: who uses the server (web/host-monitor-view.js) =====
@@ -6520,7 +6649,7 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 /* Runs of the range before, until the new ones are here. */
-.host-monitor-view[data-waiting-runs="true"] :is(.host-monitor-run-track, .host-monitor-earlier-table, .host-monitor-compare-models, .host-monitor-overview-run) {
+.host-monitor-view[data-waiting-runs="true"] :is(.host-monitor-run-track, .host-monitor-earlier-table, .host-monitor-engine-runs-table, .host-monitor-compare-models, .host-monitor-overview-run) {
   opacity: 0.4;
 }
 

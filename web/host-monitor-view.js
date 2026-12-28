@@ -1692,7 +1692,7 @@
         // Who has reserved the cards is told also while there are no runs.
         measuring: [view.buildReserved("measuring"), buildEmpty("measuring"), view.buildRuns()],
         // What it says while nobody holds a card stands where the holders do.
-        services: [view.buildProduction(), buildEmpty("services"), view.buildHolders(), view.ui.enginePanels],
+        services: [view.buildProduction(), buildEmpty("services"), view.buildHolders(), view.ui.enginePanels, view.buildEngineRuns()],
         cards: [view.ui.tileRow, view.ui.gpuPanels],
         server: [view.buildServer(), view.buildEnergy()],
         events: [buildEmpty("events"), view.buildLook(), view.buildEvents()],
@@ -1888,13 +1888,16 @@
       const serverEnlarged = view.enlarged !== null && data.isServerPanel(data.panelForSeries(view.enlarged));
       const noTiles = none || view.enlarged !== null;
       const noHolders = noTiles || view.ui.rows.size === 0;
+      const noEngineRuns = view.enlarged !== null || view.ui.engineRuns.rows.size === 0;
       const noProduction = view.enlarged !== null || !tellsServices();
       // Before they are hidden: a browser may take the focus away with that.
       if (noTiles) view.leavePlace(view.ui.tileRow);
       if (noHolders) view.leavePlace(view.ui.holders);
+      if (noEngineRuns) view.leavePlace(view.ui.engineRuns.el);
       if (noProduction) view.leavePlace(view.ui.production.el);
       view.ui.tileRow.hidden = noTiles;
       view.ui.holders.hidden = noHolders;
+      view.ui.engineRuns.el.hidden = noEngineRuns;
       view.ui.production.el.hidden = noProduction;
       view.ui.compareToggle.hidden = view.ui.compared === null;
       view.ui.compareToggle.setAttribute("aria-expanded", String(view.compareOpen));

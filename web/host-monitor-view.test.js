@@ -1334,7 +1334,7 @@ describe("runs over time", () => {
       expect(order).toEqual([
         ["overview", "empty", "reserved", "overview-cards", "overview-running", "overview-look", "overview-server"],
         ["measuring", "reserved", "empty", "runs"],
-        ["services", "production", "empty", "holders", "engine-panels"],
+        ["services", "production", "empty", "holders", "engine-panels", "engine-runs"],
         ["cards", "tiles", "gpu-panels"],
         ["server", "server", "panel"],
         ["events", "empty", "look", "events"],
@@ -3729,19 +3729,51 @@ describe("the engines' own figures", () => {
       expect(labels(page)).toEqual([]);
     });
 
-    test("a port that several engines had says how many, and names them in the title", async () => {
+    test("a port that several engines had: the line has the name of the one that wrote what is drawn", async () => {
       const page = onServices({
         summaries: [told([figures()])],
         runs: (rangeS) => (rangeS === 900 ? runsReply(rangeS, [run(8000, { model: "example-org/old-model" })]) : reply(500, {})),
       });
       await page.open();
-      expect(labels(page)).toEqual(["port 8000 · 2 engines"]);
+      expect(labels(page)).toEqual(["vLLM · example-model-70b"]);
       const [label] = page.panel(PANEL).find("host-monitor-legend-label");
-      expect(label.title).toBe("vLLM · example-org/example-model-70b; vLLM · example-org/old-model");
-      expect(page.chartOf(PANEL).inputs.at(-1).series[0].label).toBe("port 8000 · 2 engines");
+      expect(label.title).toBe("vLLM · example-org/example-model-70b");
+      expect(page.chartOf(PANEL).inputs.at(-1).series[0].label).toBe("vLLM · example-model-70b");
+      // The other one has a row that says when it was there.
+      expect(page.all("engine-run").map((row) => part(row, "who").textContent)).toEqual(["vLLM · old-model"]);
       // The runs of another range say nothing of this one.
       await page.click(page.rangeButton("1 h"));
       expect(labels(page)).toEqual(["vLLM · example-model-70b"]);
+    });
+
+    test("engines that followed each other on a port: a line for each, and a row that says when it ran and how fast", async () => {
+      const t = [780, 660, 420, 60].map((ago) => NOW_S - ago);
+      const old = run(8000, { model: "example-org/old-model", usage: { tokensOutPerS: 25 } });
+      const own = run(8000, { id: "c:one", firstSeenS: NOW_S - 500, lastSeenS: NOW_S - 5, endedAtS: null, cards: [1], usage: null });
+      const page = onServices({
+        summaries: [told([figures()])],
+        runs: (rangeS) => runsReply(rangeS, [old, own, run(null, { id: "c:unread" })]),
+        history: (keys) => reply(200, { t, stepS: 60, series: keys.map((key) => ({ key, avg: [20, 30, 140, 150], max: [22, 33, 145, 160], min: [18, 27, 130, 140] })) }),
+      });
+      await page.open();
+      expect(labels(page)).toEqual(["vLLM · old-model", "vLLM · example-model-70b"]);
+      const drawn = page.chartOf(PANEL).inputs.at(-1).series;
+      expect(drawn.map(({ values }) => values)).toEqual([[20, 30, null, null], [null, null, 140, 150]]);
+      expect(new Set(drawn.map(({ color }) => color)).size).toBe(2);
+      // A run whose engine was not read has no row here.
+      const rows = page.all("engine-run");
+      const cell = (row, name) => part(row, name).textContent;
+      expect(page.one("engine-runs").hidden).toBe(false);
+      expect(rows.map((row) => ["who", "cards", "to", "mean", "highest"].map((name) => cell(row, name)))).toEqual([
+        ["vLLM · example-model-70b", "GPU 1", "still running", "n/a", "160 tokens/s"],
+        ["vLLM · old-model", "GPU 0", cell(rows[1], "to"), "25 tokens/s", "33 tokens/s"],
+      ]);
+      rows[1].fire("mouseenter");
+      expect(page.chartOf(PANEL).highlights).toEqual([drawn[0].key]);
+      rows[1].fire("mouseleave");
+      expect(page.chartOf(PANEL).highlights.at(-1)).toBeNull();
+      await page.click(page.panel(PANEL).find("host-monitor-enlarge")[0]);
+      expect(page.one("engine-runs").hidden).toBe(true);
     });
 
     test("the legend shows the pattern of each line, and the other panels keep their marks", async () => {
