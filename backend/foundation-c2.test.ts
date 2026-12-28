@@ -360,6 +360,36 @@ test.each([
   }
 }, 60_000);
 
+test("C2-1g: a link whose target is not valid UTF-8 never opens the entry that its text form names", async () => {
+  // As text the one byte 0xFF becomes the replacement character, so two
+  // different entries of the folder get one name.
+  const oddName = Buffer.from([0xff]);
+  const link = join(allowedRoot, "odd-link");
+  const lookalike = join(allowedRoot, "\ufffd");
+  const secret = join(outsideRoot, "secret.txt");
+  await writeFile(Buffer.concat([Buffer.from(`${allowedRoot}/`), oddName]), "odd");
+  await symlink(oddName, link);
+  await symlink(secret, lookalike);
+  const seen: Array<Awaited<ReturnType<typeof answersFor>>> = [];
+  try {
+    for (const make of [() => writeFile(secret, "outside words"), () => rm(secret)]) {
+      await make();
+      const answers = await answersFor(link);
+      for (const [route, { status, body }] of Object.entries(answers)) {
+        expect([route, status]).toEqual([route, 403]);
+        expect(body).not.toContain("outside words");
+      }
+      expect((await readdir(outsideRoot)).includes("secret.txt")).toBe(seen.length === 0);
+      if (seen.length === 0) expect(await readFile(secret, "utf8")).toBe("outside words");
+      seen.push(answers);
+    }
+  } finally {
+    await rm(Buffer.concat([Buffer.from(`${allowedRoot}/`), oddName]), { force: true });
+    await rm(link, { force: true });
+    await rm(lookalike, { force: true });
+  }
+});
+
 test("C2-1f: a link inside an allowed root to a place inside it works, whether something is there or not", async () => {
   const folder = join(allowedRoot, "links");
   const at = (name: string) => join(folder, name);
