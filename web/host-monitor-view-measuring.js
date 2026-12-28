@@ -244,6 +244,7 @@
       });
       drawCompare(drawn && data.compareRuns(answer, { figure: view.compareFigure, references, range: drawn }));
       view.drawHolderUsage();
+      view.drawEngineRuns(drawn);
       // Nothing says that the pointer or the focus left a run that is gone.
       if (!view.ui.runTexts.has(view.hoveredRun)) view.hoveredRun = null;
       if (!view.ui.runTexts.has(view.focusedRun)) view.focusedRun = null;

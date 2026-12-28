@@ -218,3 +218,15 @@ provider has example figures of its own and never asks anything, whatever this s
   a run's tokens.
 - The page: the holder's line, the panel, the run's figures, "n/a", an older server (without the
   port on this server a holder or a run has none, whatever its port setting says).
+
+## Which model ran when
+
+A port is used by one engine after another, so in a range of hours a line of the panel was "port 8000 · 4 engines" and said
+nothing of the models. Where several engines had a port in the range, each now has a line of its own.
+
+- A step of the history belongs to the run that holds most of it, else to the nearest one within a step (at least a minute).
+  Steps in which nobody is known keep the name of the port. Nothing is stored for it: the runs already know their port.
+- Then every line of the panel has a colour of its own, whichever card it was on: models follow each other on the same cards.
+- Below the chart stands a row for each run whose engine was read, the newest first: the sample of its line, the model, its
+  cards, a bar for its time in the range, from when to when, how long, the mean over the whole run and the highest step in the
+  range. At most twelve; the rest is under Measuring. Pointing at a row lifts its line in the chart, its name opens the run.

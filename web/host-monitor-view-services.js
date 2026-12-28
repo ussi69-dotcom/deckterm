@@ -26,6 +26,19 @@
     ["strip", "Each card"],
   ];
 
+  // The table of the models under the engines' chart. When: a bar over the range.
+  const ENGINE_RUN_COLUMNS = [
+    ["look", "Line"],
+    ["who", "Model"],
+    ["cards", "Cards"],
+    ["when", "When"],
+    ["from", "From"],
+    ["to", "To"],
+    ["length", "Duration"],
+    ["mean", "Mean"],
+    ["highest", "Highest"],
+  ];
+
   function servicesPart(view, kit) {
     const {
       doc, data, USAGE_PARTS, element, button, cardName, onPoint, arrange, write, buildSection, buildTable,
@@ -198,7 +211,57 @@
       }
     }
 
-    return { buildHolders, drawHolderSettings, drawHolders, showUsage, drawHolderUsage };
+    // ------------------------------------------------- which model ran when
+
+    function buildEngineRuns() {
+      const { el, header } = buildSection("engine-runs", "Which model ran when", "Which model ran when, and how fast it wrote");
+      const note = element("span", "engine-runs-note");
+      header.append(note);
+      const { table, list } = buildTable("engine-runs", "engine-run-name", "Which model ran when", ENGINE_RUN_COLUMNS);
+      el.append(table);
+      view.ui.engineRuns = { el, list, note, rows: new Map() };
+      return el;
+    }
+
+    function buildEngineRun(key) {
+      const row = buildRow("engine-run", "engine-run", ENGINE_RUN_COLUMNS, { focusable: false });
+      const sample = element("span", "legend-sample");
+      const bar = element("span", "engine-run-bar");
+      row.look.append(sample);
+      row.when.append(bar);
+      Object.assign(row, { key, open: null, line: null, sample, bar });
+      // The line of the row that is pointed at stands out in the chart above.
+      onPoint(row.el, (on) => view.ui.panels.get(data.ENGINE_PANEL.series)?.chart?.highlight(on ? row.line : null));
+      return row;
+    }
+
+    // range: the charts' own, as the runs of the tab Measuring have it; null without an answer.
+    function drawEngineRuns(range) {
+      const { list, note, rows } = view.ui.engineRuns;
+      const answer = range && view.readsEngines ? view.shownRuns() : null;
+      const keys = view.keysNow()[data.ENGINE_PANEL.series] ?? [];
+      const told = data.engineRuns(answer, { ...range, keys, history: view.history, summary: view.summary });
+      if (told.rows.length === 0) view.leavePlace(view.ui.engineRuns.el);
+      const drawn = arrange(list, rows, told.rows.map(({ key }) => key), buildEngineRun);
+      told.rows.forEach((run, at) => {
+        const row = drawn[at];
+        row.line = run.line;
+        view.writeWho(row, run.who, view.refOf(run.key), { place: "engine-run" });
+        for (const part of ["cards", "from", "to", "length", "mean", "highest"]) write(row[part], run[part]);
+        const colour = run.look ? `var(${run.look.token})` : "var(--secondary)";
+        row.sample.style.color = colour;
+        row.sample.style.background = run.look?.sample || "currentColor";
+        row.bar.style.color = colour;
+        row.bar.style.left = `min(${run.place.left}%, 100% - 3px)`;
+        row.bar.style.width = `${run.place.width}%`;
+        row.bar.dataset.state = run.state;
+        row.el.title = run.text;
+      });
+      const more = `${told.more}${told.cut ? "+" : ""} more under Measuring`;
+      write(note, told.more > 0 ? more : told.cut ? "Not every run of this range is shown: choose a shorter range." : "");
+    }
+
+    return { buildHolders, drawHolderSettings, drawHolders, showUsage, drawHolderUsage, buildEngineRuns, drawEngineRuns };
   }
 
   if (typeof window !== "undefined") {
