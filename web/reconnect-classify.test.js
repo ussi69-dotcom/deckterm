@@ -319,11 +319,67 @@ test("app.js: a socket closed with 1012 reconnects at once and a failed try duri
   // The new server is not up yet: the connect fails.
   for (let i = 0; i < 12; i++) {
     Socket.made.at(-1).closeWith(1006);
+    await Bun.sleep(1);
   }
   expect(rws.retryCount).toBe(0);
   expect(statuses).not.toContain("failed");
   expect(rws.reconnectTimer).not.toBe(null);
   rws.close();
+});
+
+// The person's account is turned off: the server closes their sockets with
+// 4403. The status decides (onAccountOff), and until it has answered the
+// terminal is not tried again.
+test("4403 is an account that was turned off; every other code is not, and the server's code is the page's", async () => {
+  const { isAccountOffClose } = ReconnectClassifyModule;
+  const { ACCOUNT_OFF_CLOSE } = await import("../backend/services/disabled-person-gate");
+  expect(isAccountOffClose(ACCOUNT_OFF_CLOSE.code)).toBe(true);
+  for (const code of [1000, 1001, 1006, 1012, 1013, 4401, undefined]) {
+    expect(isAccountOffClose(code)).toBe(false);
+  }
+});
+
+test("app.js: a socket closed with 4403 asks for the status first; an account that is off ends it, another answer reconnects", async () => {
+  const run = (isOff) => {
+    const { Rws, Socket } = loadReconnectingWebSocket(async () => {
+      throw new Error("the socket itself asks nothing");
+    });
+    const statuses = [];
+    const answer = Promise.withResolvers();
+    let asked = 0;
+    const rws = new Rws("ws://h/ws/terminals/t1", "t1", {
+      onMessage: () => {},
+      onStatusChange: (status) => statuses.push(status),
+      // As the page does (noteAccountRefused): it stops the terminals itself.
+      onAccountOff: async () => {
+        asked++;
+        await answer.promise;
+        if (isOff) rws.stopForAccountOff();
+      },
+    });
+    rws.startHeartbeat = () => {};
+    Socket.made[0].open();
+    statuses.length = 0;
+    Socket.made[0].closeWith(4403);
+    return { rws, Socket, statuses, answer, asked: () => asked };
+  };
+  for (const [isOff, status] of [[true, "refused"], [false, "reconnecting"]]) {
+    const { rws, Socket, statuses, answer, asked } = run(isOff);
+    await Bun.sleep(5);
+    expect([asked(), statuses, rws.reconnectTimer]).toEqual([1, [], null]);
+    answer.resolve();
+    await Bun.sleep(5);
+    expect(statuses).toEqual([status]);
+    expect(rws.reconnectTimer === null).toBe(isOff);
+    expect(Socket.made).toHaveLength(1);
+    rws.close();
+  }
+});
+
+test("app.js: both ways to open a terminal ask for the status when a socket closes with 4403", () => {
+  const source = readFileSync(join(import.meta.dir, "app.js"), "utf8");
+  expect(source.match(/new ReconnectingWebSocket\(/g)).toHaveLength(2);
+  expect(source.match(/onAccountOff: \(\) => this\.noteAccountRefused\(\),/g)).toHaveLength(2);
 });
 
 // Limits S11: a socket closed for falling behind on output (1013) reconnects
@@ -1107,6 +1163,19 @@ test("waiting: one try every 30 seconds for 60 minutes, and none of the ten trie
   expect(over).toEqual({ giveUp: true, delay: null, waitingSince: null, retryCount: 10 });
 });
 
+test("waiting while the server is still bringing the session back: the first two tries come after 3 seconds, then every 30", () => {
+  const plan = (elapsed, restoring) =>
+    ReconnectClassifyModule.planWaitingTry({
+      waitingSince: 5000,
+      now: 5000 + elapsed,
+      retryCount: 3,
+      maxRetries: 10,
+      restoring,
+    }).delay;
+  expect([0, 3000, 6000, 60_000].map((elapsed) => plan(elapsed, true))).toEqual([3000, 3000, 30_000, 30_000]);
+  expect([0, 3000].map((elapsed) => plan(elapsed, false))).toEqual([30_000, 30_000]);
+});
+
 test("a Retry while waiting asks the server after its first failed try; any other Retry starts from zero", () => {
   expect(ReconnectClassifyModule.retryStartCount({ waiting: true })).toBe(2);
   expect(ReconnectClassifyModule.retryStartCount({ waiting: false })).toBe(0);
@@ -1239,6 +1308,79 @@ test("app.js: a session that cannot be opened right now is asked for every 30 se
   expect(run.rws.waiting).toBe(false);
   expect(run.rws.waitingSince).toBe(null);
   run.rws.close();
+});
+
+test("app.js: while the server says that it is bringing the session back, the page tries sooner", async () => {
+  const run = waitingRun({ answer: { status: 503, body: { ...UNAVAILABLE, restoring: true } } });
+  await run.failThree();
+  expect([run.statuses.at(-1), run.extras.at(-1)]).toEqual(["waiting", { delay: 3000 }]);
+  run.clock.advance(3000);
+  await run.fail();
+  expect([run.statuses.at(-1), run.extras.at(-1)]).toEqual(["waiting", { delay: 3000 }]);
+  // It was not brought back: the usual pace.
+  run.server.answer = unavailable;
+  run.clock.advance(3000);
+  await run.fail();
+  expect([run.statuses.at(-1), run.extras.at(-1)]).toEqual(["waiting", { delay: 30_000 }]);
+  run.rws.close();
+});
+
+// The server closed the socket for a restart (1012); the first try is made.
+function restartedRun(answer) {
+  const run = waitingRun({ answer });
+  run.Socket.made[0].open();
+  run.Socket.made[0].closeWith(1012);
+  run.clock.advance(0);
+  expect(run.Socket.made).toHaveLength(2);
+  return run;
+}
+
+test("app.js: a session that a restarted server cannot open yet is waited for at once, not after the minute of quick tries", async () => {
+  const run = restartedRun("offline");
+  // The new server is not up yet.
+  for (let i = 0; i < 3; i++) {
+    const sockets = run.Socket.made.length;
+    await run.fail();
+    expect(run.statuses.at(-1)).toBe("reconnecting");
+    expect(run.extras.at(-1)).toMatchObject({ delay: 500, restarting: true });
+    run.clock.advance(500);
+    expect(run.Socket.made).toHaveLength(sockets + 1);
+  }
+  // It is up, and says so.
+  run.server.answer = unavailable;
+  await run.fail();
+  for (let i = 0; i < 3; i++) {
+    expect([run.statuses.at(-1), run.extras.at(-1)]).toEqual(["waiting", { delay: 30_000 }]);
+    const sockets = run.Socket.made.length;
+    run.clock.advance(29_999);
+    expect(run.Socket.made).toHaveLength(sockets);
+    run.clock.advance(1);
+    expect(run.Socket.made).toHaveLength(sockets + 1);
+    await run.fail();
+  }
+  expect(run.rws.retryCount).toBe(2);
+  run.clock.advance(30_000);
+  run.Socket.made.at(-1).open();
+  expect(run.rws.waiting).toBe(false);
+  run.rws.close();
+});
+
+test("app.js: any other answer after a restart keeps the quick tries", async () => {
+  for (const answer of [
+    { status: 200, body: { ok: true } },
+    { status: 502, body: {} },
+    { status: 503, body: { reason: "audit_unavailable" } },
+  ]) {
+    const run = restartedRun(answer);
+    for (let i = 0; i < 5; i++) {
+      await run.fail();
+      expect(run.extras.at(-1)).toMatchObject({ delay: 500, restarting: true });
+      run.clock.advance(500);
+    }
+    expect(run.Socket.made).toHaveLength(7);
+    expect(run.rws.retryCount).toBe(0);
+    run.rws.close();
+  }
 });
 
 test("app.js: after 60 minutes of waiting the terminal says Connection lost, and Retry starts again", async () => {
@@ -1415,4 +1557,46 @@ test("the overlay of an ended session says when it was ended for being idle", ()
   expect(parts[".overlay-actions"].innerHTML).toContain('data-overlay-action="new-terminal"');
   page.updateOverlay("t", "dead");
   expect(parts[".overlay-message"].textContent).toBe("Terminal no longer exists");
+});
+
+// The replay after a reconnect clears the scrollback and writes it again
+// (backend/services/terminal-replay.ts). The view of somebody who had
+// scrolled back would be left at the top of it.
+function replayInto(view, { hasTouch = false, linesAfter = view.baseY } = {}) {
+  const page = new Function(
+    "window",
+    "platformDetector",
+    "return ({\n" + appMethodSource("handleReconnectLifecycle") + "\n});",
+  )({}, { hasTouch });
+  const scrolledTo = [];
+  const buffer = { active: { ...view } };
+  const terminal = {
+    buffer,
+    write: (_data, done) => done?.(),
+    scrollToLine: (line) => scrolledTo.push(line),
+  };
+  Object.assign(page, {
+    terminals: new Map([["t", { terminal }]]),
+    activeId: "other",
+    getWorkspaceTab: () => null,
+    updatePaneControls() {},
+    performReconnectLayoutSync() {},
+  });
+  page.handleReconnectLifecycle("t", { phase: "replay-start" });
+  buffer.active = { baseY: linesAfter, viewportY: 0 };
+  page.handleReconnectLifecycle("t", { phase: "replay-complete" });
+  page.handleReconnectLifecycle("t", { phase: "ready" });
+  return scrolledTo;
+}
+
+test("app.js: a reader who scrolled back is as far from the end after a replay as before it", () => {
+  expect(replayInto({ baseY: 500, viewportY: 470 })).toEqual([470]);
+  // Repeated lines are gone, or new ones came.
+  expect(replayInto({ baseY: 500, viewportY: 470 }, { linesAfter: 300 })).toEqual([270]);
+  expect(replayInto({ baseY: 500, viewportY: 100 }, { linesAfter: 300 })).toEqual([0]);
+});
+
+test("app.js: a view at the end, and a touch device, are left to follow the replay", () => {
+  expect(replayInto({ baseY: 500, viewportY: 500 })).toEqual([]);
+  expect(replayInto({ baseY: 500, viewportY: 470 }, { hasTouch: true })).toEqual([]);
 });

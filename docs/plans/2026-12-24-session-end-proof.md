@@ -224,12 +224,14 @@ disabled person gets 403 for every terminal id, known or not.
 
 An upgrade waits at most 8 seconds for the session to come back. The page gives up on its question after 5 seconds, so
 the server waits at most 2.5 seconds before it answers that one. The attempt goes on in both cases, and the next
-connection uses it.
+connection uses it. While it goes on, the answer to the question has `restoring: true`.
 
 ## 8. The page
 
 - **Waiting.** On `session_unavailable` the page tries again every 30 seconds for up to 60 minutes, and at once when the
-  browser is online again or the page becomes visible. The overlay says "This session is still running, but DeckTerm
+  browser is online again or the page becomes visible. With `restoring: true` the tries of the first 6 seconds come after
+  3 seconds. After a restart of the server the page asks after each failed quick try, so the wait starts with the new
+  server's first such answer. The overlay says "This session is still running, but DeckTerm
   cannot open it right now. Trying again in 30 s.", counts down, and offers Retry and Close. The wait uses none of the
   ten tries of an ordinary outage. Only a 404 makes the terminal one that no longer exists; after the hour the overlay
   says "Connection lost" with Retry. When the question gets no usable answer, a session listed as `detached` is waited

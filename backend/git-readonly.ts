@@ -3,16 +3,19 @@
 //
 // A repository's own .git/config can name programs git runs during a plain
 // read — core.fsmonitor, hooks (post-index-change fires when `git status`
-// refreshes the index), external diff / textconv drivers. The git panel and
-// the live-cwd follow run these reads in whatever directory a terminal
+// refreshes the index), external diff / textconv drivers, and the program that
+// checks signatures: log.showSignature, branch.sort and format.pretty can each
+// ask for that check in a read. With diff.submodule=diff, git also diffs inside
+// a submodule, where that repository's own diff drivers would run. The git panel
+// and the live-cwd follow run these reads in whatever directory a terminal
 // enters, so an extracted archive with a hostile .git/config must not get
 // code execution from them. This mirrors the broker's fixed git profile
-// (scripts/broker/deckterm-broker build_git_argv), which already applies the
-// same -c options to every brokered git call.
+// (scripts/broker/deckterm-broker build_git_argv), which applies the same -c
+// options to every brokered read.
 //
-// Writes (commit, push, pull, fetch, checkout, add, …) are left alone: users
-// rely on their hooks there. Clean/smudge filter drivers can still run during
-// status; the frontend only refreshes git while the panel is visible.
+// Writes (commit, push, pull, fetch, checkout, add, stash push, …) are left
+// alone: users rely on their hooks there. Clean/smudge filter drivers can still
+// run during status; the frontend only refreshes git while the panel is visible.
 
 const READ_ONLY_GIT_SUBCOMMANDS = new Set([
   "status",
@@ -35,17 +38,35 @@ const READ_ONLY_GIT_CONFIG = [
   "core.fsmonitor=false",
   "-c",
   "core.hooksPath=/dev/null",
+  "-c",
+  "log.showSignature=false",
+  // git's own default; "diff" starts a git diff in the submodule that does
+  // not get the --no-ext-diff and --no-textconv of the outer one.
+  "-c",
+  "diff.submodule=short",
+  // However a read is asked to check a signature (branch.sort=signature, %G?
+  // in format.pretty), the check finds no program it could start.
+  // log.showSignature=false above saves the tries of a history.
+  "-c",
+  "gpg.program=/dev/null",
+  "-c",
+  "gpg.ssh.program=/dev/null",
+  "-c",
+  "gpg.x509.program=/dev/null",
 ];
 
 export function isReadOnlyGitInvocation(args: string[]): boolean {
+  // Of stash and branch only the lists are reads (a stash list is a log).
+  if (args[0] === "stash") return args[1] === "list";
+  if (args[0] === "branch") return args[1] === "-a";
   return READ_ONLY_GIT_SUBCOMMANDS.has(args[0] ?? "");
 }
 
 /**
  * The argv (after `git`) and extra env for one legacy git run. Read-only
- * subcommands get fsmonitor and hooks disabled, external diff / textconv
- * drivers off, and GIT_OPTIONAL_LOCKS=0 (no opportunistic index write);
- * everything else is returned unchanged.
+ * subcommands get fsmonitor, hooks and signature programs disabled, external
+ * diff / textconv drivers off, and GIT_OPTIONAL_LOCKS=0 (no opportunistic
+ * index write); everything else is returned unchanged.
  */
 export function hardenGitInvocation(args: string[]): {
   argv: string[];

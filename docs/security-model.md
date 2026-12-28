@@ -446,9 +446,9 @@ in it.
 - A signed-in person who knows the id of somebody else's session can tell an active session (403)
   from one that has ended or never existed (404).
 - A session that takes longer than 8 seconds to come back is answered 503 once or more while the
-  attempt goes on, and the page tries again, with 30 seconds between such tries. Bun's own 10-second
-  limit does not end an upgrade (seen with Bun 1.4.5: still waiting after 20 seconds); DeckTerm's 8
-  seconds do.
+  attempt goes on, and the page tries again, once or twice after 3 seconds and then with 30 seconds
+  between such tries. Bun's own 10-second limit does not end an upgrade (seen with Bun 1.4.5: still
+  waiting after 20 seconds); DeckTerm's 8 seconds do.
 
 ### 8.1 Files, git and execution under isolation
 
@@ -462,7 +462,9 @@ the person's own account under isolation, or are refused:
   server's own path check is policy only, never the boundary.
 - **Git is a hardened execution surface, and its guarantee is isolation between user ids, not
   confinement inside the granted folder.** The root helper runs git with global and system
-  configuration, pager, fsmonitor, hooks, external diff and textconv switched off and the
+  configuration, pager, fsmonitor, hooks, external diff and textconv switched off, also for
+  the diff of a submodule (`diff.submodule` stays at `short`), with no program for checking
+  signatures in any call that only reads (a commit keeps the person's own), and the
   repository search capped at the granted folder's parent (`GIT_CEILING_DIRECTORIES`), and
   rebuilds every argument list from a fixed schema (no `-c`, `--exec`, `--no-index` or pathspec
   magic). But changing into a folder is not a chroot: a determined repository configuration

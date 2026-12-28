@@ -69,8 +69,11 @@ Both live only in the browser's local storage, shared by everyone who uses that 
 - Recent folders (palette "Workspaces" rows): key `deckterm.recentWorkspaces.v1`
   (`web/navigation-surface.js` 6, 278-306), read and written through `window.localStorage` in
   `web/app.js` 11531-11573, shown by the provider at `web/app.js` 12244-12270. At most 10 entries.
-- The launcher's "Recent directories" (`web/workspace-launcher.js` 127-140) is built from the
-  server's session list, which is already per person; it does not read local storage.
+- The launcher's "Recent directories" (`web/workspace-launcher.js`, `planRecentDirectories()`) is
+  built from the page's current directory, the server's session list, which is already per
+  person, and the recent folders of the person's settings. The browser's own record of sessions (local storage `deckterm-session-registry`) is no
+  source for it; a page start removes from that record what the server does not list for the
+  person who is signed in.
 
 The settings client keeps a copy of all settings in local storage
 (`deckterm.settings.cache.v1`, `web/settings-store.js` 10, 38-59) and falls back to it whenever
@@ -212,11 +215,13 @@ a login that resolves to nobody are never copied anywhere.
 - The browser's offline copy of the settings (`deckterm.settings.cache.v1`) never holds the two
   lists: they are left out when the copy is written and when it is read (an older copy that still
   holds them yields nothing). Offline the lists are of no use anyway (a saved command needs a
-  terminal, a recent folder the server).
+  terminal, a recent folder the server). Beside the settings the copy holds the owner tag of the
+  person it was made for (field `deckterm.copyOwner`, never handed out as a setting); what that
+  tag decides is in 2.6a.
 - The owner tag: the server sends an opaque `owner` tag (a hash of the settings key) with every
-  settings answer. The store keeps it in memory only. Every successful answer goes through one
-  owner check (the load, the flush's read, `refresh`, the answer of a PUT): the first that names an
-  owner sets it, a different one stops the store. Every PUT carries the tag once known, and the
+  settings answer. Every successful answer goes through one owner check (the load, the flush's
+  read, `refresh`, the answer of a PUT): the first that names an owner sets it, a different one
+  stops the store. Every PUT carries the tag, and none goes out before it is known (2.6a). The
   server refuses a PUT whose tag is not the resolved owner's (409 `settings_owner_changed`, nothing
   written).
 - The store's invariant (written at the top of `web/settings-store.js`): a change to one of the two
@@ -232,7 +237,8 @@ a login that resolves to nobody are never copied anywhere.
   until the page has reached the server; remembering a recent folder is skipped. The store tries
   the load again in the background after 5 s, 15 s, 30 s and then every 60 s, at most 10 tries; a
   try that succeeds checks the owner and takes the two lists (only them) into the cache, from then
-  on list changes are taken; a refused try stops the retries.
+  on list changes are taken; a refused try stops the retries. What such an answer means for the
+  other settings is in 2.6a.
 
 ### 2.5 Several tabs and devices of one person
 
@@ -288,9 +294,42 @@ Every tab or device holds the lists it loaded, so a tab never writes its whole c
 - No tombstones: a key a person deleted before they first use a second login comes back from that
   second login's old rows when it is carried over (the neighbouring case, "the login used first
   wins a key both had", is in 2.2).
-- An ordinary setting (not one of the two lists) written while the owner is still unknown is sent
-  without an owner tag; the answer of that PUT then sets the owner. That is the behaviour of every
-  setting before this slice; only the two lists are held back.
+
+### 2.6a A first settings load without an answer
+
+When the first `GET /api/settings` gets no answer or a 5xx, the page shows the browser's copy of
+the settings and does not know yet who is signed in. Two rules hold until an answer names the
+owner (the background retry, a `refresh`, another load, or the read described in the first rule):
+
+- No setting is written. A flush first reads the settings, which names the owner, and only then
+  sends its PUT, with the tag. A read that fails, is refused or names no owner sends nothing and
+  leaves the changes queued for the next try, as any failed flush does. Once an answer has named
+  the owner, the changes that may be sent go out by themselves.
+- What was changed before the answer that names the owner is sent only when the browser's copy
+  carries the same owner tag as that answer:
+  - the same tag: the page goes on with what it shows, and only the keys changed meanwhile are
+    sent. No other key is written, so newer values from another device stay on the server;
+  - anything else (a copy made for another person, a copy without a tag, no copy at all): the page
+    cannot tell who made the changes, because the person at the browser may have changed before
+    the answer came. They are dropped, not sent, the store's settings become the server's, and
+    the page takes the new values over (`onCopyReplaced`, `showReplacedSettings()` in
+    `web/app.js`): the settings with an effect, the working directory, the "seen" marks and the
+    editor tabs. An editor tab with unsaved changes stays open. When changes were dropped, one
+    notice says that the settings were read from the server just now and that changes made before
+    that were not saved ("seen" marks alone raise none, the page sets them by itself).
+
+  A copy without a tag was written by an earlier release, or during an outage in a browser that
+  had none. A change made while the first load is still on its way follows the same rule.
+
+What the page does by itself at its start is no change of the person's: the version stamp of the
+layout and the empty tab list are written only once the owner is known, and restoring the editor
+tabs writes nothing, so tabs that could not be opened again during the outage are not saved as
+closed.
+
+Limit: during an outage of the first load the page shows the browser's copy, whoever is signed in,
+until an answer names the owner. The copy keeps all the keys it had (the default folder and the
+editor tabs among them), because the person it belongs to must still find their own settings
+there. Signing out removes the copy.
 
 ### 2.6b The first-owner setup in a page that stays open
 
@@ -321,5 +360,7 @@ it shows the reload notice.
   bounds.
 - `backend/foundation-person-settings.test.ts` (HTTP, its own `bun test` run): the routes keyed
   by the person in tunnel mode, the owner tag, the bounds.
+- `web/settings-store.test.js` (the page's store): among others the first load without an answer
+  (2.6a), for the same person, for another one, for a copy without a tag and without a copy.
 - `web/person-lists.test.js` (page modules): two people on one browser, the import, the offline
   copy (never the lists), several tabs, the two-tab race, another person signed in.

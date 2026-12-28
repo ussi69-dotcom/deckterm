@@ -719,6 +719,129 @@ test("onTreeClick dispatches accept-current/incoming/both to gm.resolveConflict 
   ]);
 });
 
+test("onTreeClick discards the file of the pressed row when two rows have one path", async () => {
+  // A staged deletion with a new file at the same path.
+  const staged = { path: "a.txt", status: "D", stagedStatus: "D", staged: true };
+  const untracked = { path: "a.txt", status: "??", untracked: true };
+  const gm = makeFakeGm({ files: { staged: [staged], changes: [], untracked: [untracked] } });
+  const { ctl } = makeScmController({ gm });
+  ctl.render = () => {};
+  const discarded = [];
+  gm.discardFile = async (file) => {
+    discarded.push(file);
+  };
+  for (const section of ["untracked", "staged", "changes"]) {
+    ctl.onTreeClick({
+      target: {
+        closest(sel) {
+          if (sel === ".ide-scm-file") return { dataset: { path: "a.txt", section } };
+          if (sel === ".ide-scm-file-action") return { dataset: { fileAction: "discard" } };
+          return null;
+        },
+      },
+      stopPropagation() {},
+    });
+  }
+  await new Promise((r) => setTimeout(r, 0));
+  expect(discarded).toEqual([untracked, staged]);
+});
+
+// The Git panel's own status line is hidden while the IDE view is open.
+test("a refused discard shows its sentence in the view, and the next one that works clears it", async () => {
+  const gm = makeFakeGm({
+    files: { staged: [], changes: [{ path: "a.txt", status: "M" }], untracked: [] },
+  });
+  const { ctl, container } = makeScmController({ gm });
+  ctl.mount(container);
+  const statusEl = makeFakeEl();
+  ctl.root._subs[".ide-scm-commit-status"] = statusEl;
+  const press = async (result) => {
+    gm.discardFile = async () => result;
+    ctl.onTreeClick({
+      target: {
+        closest(sel) {
+          if (sel === ".ide-scm-file") return { dataset: { path: "a.txt", section: "changes" } };
+          if (sel === ".ide-scm-file-action") return { dataset: { fileAction: "discard" } };
+          return null;
+        },
+      },
+      stopPropagation() {},
+    });
+    await new Promise((r) => setTimeout(r, 0));
+  };
+  await press({ ok: false, error: "Discard refused: What to do." });
+  expect(statusEl.textContent).toBe("Discard refused: What to do.");
+  await press(undefined); // the question was answered with no
+  expect(statusEl.textContent).toBe("Discard refused: What to do.");
+  await press({ ok: true });
+  expect(statusEl.textContent).toBe("");
+});
+
+test("every action of the view shows the sentence of its failure, and the next one that works clears it", async () => {
+  const gm = makeFakeGm({
+    files: { staged: [], changes: [{ path: "a.txt", status: "M" }], untracked: [] },
+  });
+  const { ctl, container } = makeScmController({ gm });
+  ctl.mount(container);
+  ctl.refresh = () => {};
+  const statusEl = makeFakeEl();
+  ctl.root._subs[".ide-scm-commit-status"] = statusEl;
+  const press = (parts) => ({ target: { closest: (sel) => parts[sel] ?? null }, stopPropagation() {} });
+  const row = (section) => ({ dataset: { path: "a.txt", section } });
+  const fileButton = (fileAction, section = "changes") => () =>
+    ctl.onTreeClick(press({ ".ide-scm-file": row(section), ".ide-scm-file-action": { dataset: { fileAction } } }));
+  const presses = [
+    ["syncAction", () => ctl.onAction("pull")],
+    ["syncAction", () => ctl.onAction("push")],
+    ["syncAction", () => ctl.onAction("fetch")],
+    ["stashPush", () => ctl.onAction("stash")],
+    ["stagePaths", () => ctl.onTreeClick(press({ ".ide-scm-group-action": { dataset: { group: "changes", groupAction: "stage-all" } } }))],
+    ["toggleStage", fileButton("stage")],
+    ["discardFile", fileButton("discard")],
+    ["resolveConflict", fileButton("accept-current", "merge")],
+    ["stashAction", () => ctl.onSectionsClick(press({
+      ".ide-scm-stash-action": { dataset: { stashAction: "pop" }, closest: () => ({ dataset: { index: "0" } }) },
+    }))],
+  ];
+  const settle = () => new Promise((r) => setTimeout(r, 0));
+  for (const [name, run] of presses) {
+    gm[name] = async () => ({ ok: false, error: `${name} failed` });
+    run();
+    await settle();
+    expect(statusEl.textContent).toBe(`${name} failed`);
+    gm[name] = async () => undefined; // answered with no
+    run();
+    await settle();
+    expect(statusEl.textContent).toBe(`${name} failed`);
+    gm[name] = async () => ({ ok: true });
+    run();
+    await settle();
+    expect([name, statusEl.textContent]).toEqual([name, ""]);
+  }
+  statusEl.textContent = "Stage failed";
+  gm.switchBranch = async () => ({ ok: true });
+  ctl.onSectionsClick(press({ ".ide-scm-branch-item:not(.current)": { dataset: { branch: "next" } } }));
+  await settle();
+  expect(statusEl.textContent).toBe("");
+});
+
+test("an action that worked leaves the sentence of another one that failed meanwhile", async () => {
+  const gm = makeFakeGm();
+  const { ctl, container } = makeScmController({ gm });
+  ctl.mount(container);
+  const statusEl = makeFakeEl();
+  ctl.root._subs[".ide-scm-commit-status"] = statusEl;
+  let finishPull;
+  gm.syncAction = (op) =>
+    op === "pull" ? new Promise((r) => (finishPull = r)) : Promise.resolve({ ok: false, error: "Push failed" });
+  ctl.onAction("pull");
+  ctl.onAction("push");
+  await new Promise((r) => setTimeout(r, 0));
+  finishPull({ ok: true });
+  await new Promise((r) => setTimeout(r, 0));
+  expect(statusEl.textContent).toBe("Push failed");
+});
+
 // ── Git UX pass: rows, keyboard, not-a-repository state ──────────────────────
 
 const scmHelpers = require("./git-scm.js");
@@ -1091,4 +1214,92 @@ test("a mounted file history keeps the top folder its path was named from when t
   } finally {
     global.fetch = ORIGINAL_FETCH;
   }
+});
+
+// ── A failed history is asked for again by a refresh ─────────────────────────
+
+test("a refresh after a failed history asks again and shows the answer, also when the status did not change", async () => {
+  let asked = 0;
+  let answer = { ok: false, status: 400, body: { error: "Git log failed" } };
+  global.fetch = async (url) => {
+    if (String(url).includes("/api/git/log")) asked += 1;
+    const { ok, status, body } = answer;
+    return { ok, status, json: async () => body };
+  };
+  try {
+    const { ctl, body } = makeHistoryCtl({}, null);
+    ctl.root = makeFakeEl();
+    ctl.historyScope = "repo";
+    const settle = () => new Promise((r) => setTimeout(r, 20));
+    const html = () => body.children.at(-1).innerHTML;
+    ctl.render();
+    await settle();
+    expect(asked).toBe(1);
+    expect(html()).toContain("Git log failed");
+
+    // It fails again: one request for one refresh, not a loop.
+    await ctl.refresh();
+    await settle();
+    expect(asked).toBe(2);
+    expect(html()).toContain("Git log failed");
+
+    const commit = { hash: "abc1234", fullHash: "a".repeat(40), message: "a commit" };
+    answer = { ok: true, status: 200, body: { commits: [commit] } };
+    await ctl.refresh();
+    await settle();
+    expect(asked).toBe(3);
+    expect(html()).toContain("a commit");
+
+    // A history that is there is left alone while nothing changed.
+    await ctl.refresh();
+    await settle();
+    expect(asked).toBe(3);
+    ctl._historyCtl?.unmount();
+  } finally {
+    global.fetch = ORIGINAL_FETCH;
+  }
+});
+
+test("the refresh that a changed repository asks for does not ask for the refused history again", async () => {
+  let asked = 0;
+  global.fetch = async () => {
+    asked += 1;
+    return {
+      ok: false,
+      status: 409,
+      json: async () => ({ error: "Git log failed", reason: "git_top_changed" }),
+    };
+  };
+  try {
+    const { ctl } = makeHistoryCtl(
+      { cwd: "/repo", statusCwd: "/repo", root: "/repo" },
+      "/repo/a.txt",
+    );
+    ctl.root = makeFakeEl();
+    ctl.render();
+    await new Promise((r) => setTimeout(r, 40));
+    expect(asked).toBe(1);
+    ctl._historyCtl?.unmount();
+  } finally {
+    global.fetch = ORIGINAL_FETCH;
+  }
+});
+
+test("the stashes section says when the stashes could not be read, not 'No stashes'", () => {
+  const { ctl, gm } = makeHistoryCtl({}, null);
+  const body = makeFakeEl();
+  const section = makeFakeEl();
+  ctl.q = (sel) =>
+    ({ ".ide-scm-stashes-body": body, ".ide-scm-stashes": section })[sel] || null;
+  ctl.root = makeFakeEl();
+  ctl.render();
+  expect(body.innerHTML).toContain("No stashes");
+  gm.state.stashesError = "The stashes could not be read. <reason>";
+  ctl.render();
+  expect(body.innerHTML).toContain("The stashes could not be read. &lt;reason&gt;");
+  expect(body.innerHTML).toContain('class="error"');
+  expect(body.innerHTML).not.toContain("No stashes");
+  gm.state.stashesError = null;
+  ctl.render();
+  expect(body.innerHTML).toContain("No stashes");
 });

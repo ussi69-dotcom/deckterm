@@ -119,6 +119,15 @@ function classifySocketClose({ code, opened, companySignIn, authMeStatus }) {
   return authMeStatus === 401 ? "signin" : "retry";
 }
 
+// The person's account was turned off (ACCOUNT_OFF_CLOSE in
+// backend/services/disabled-person-gate.ts). The page reads the status before
+// it connects again. Older pages treat it as any other close.
+const ACCOUNT_OFF_CLOSE_CODE = 4403;
+
+function isAccountOffClose(code) {
+  return code === ACCOUNT_OFF_CLOSE_CODE;
+}
+
 // Limits S11: the server closes a terminal socket that fell too far behind on
 // output with 1013 ("Try Again Later", reason "output-overflow"), instead of
 // queueing without bound or dropping output silently. For the page it is an
@@ -134,8 +143,10 @@ const OUTPUT_OVERFLOW_CLOSE_CODE = 1013;
 // own path and query, which the server answers with the upgrade's own checks
 // as JSON and never opens (backend/server.ts, the /ws/terminals/ branch).
 // Asked at most once per series: an open connection or a manual Retry starts
-// a new one. Never in a loop. The one exception is a session the page waits
-// for ("waiting" below): there every try, 30 seconds apart, asks again.
+// a new one. Never in a loop, with two exceptions: a session the page waits
+// for ("waiting" below), where every try asks again, and the quick tries while
+// the server restarts, where every failed try asks whether the session can be
+// opened now, so that the wait starts as soon as the new server says no.
 
 /** The path and query of a terminal socket URL, for the POST that asks why
  *  it was refused; null for a value that is not a URL. */
@@ -265,7 +276,12 @@ function classifyRefusalCheck({ status, payload, companySignIn }) {
 // Waiting for a session that runs but cannot be opened right now: one try
 // every 30 seconds for up to an hour. Each try asks the server again, so the
 // terminal opens as soon as it can, and only a 404 says that it is gone.
+// While the server says that it is still bringing the session back
+// (`restoring` in its answer), the tries of the first 6 seconds, at most two,
+// come after 3 seconds.
 const WAITING_TRY_DELAY_MS = 30_000;
+const WAITING_SOON_DELAY_MS = 3000;
+const WAITING_SOON_WINDOW_MS = 2 * WAITING_SOON_DELAY_MS;
 const WAITING_WINDOW_MS = 60 * 60_000;
 
 /** The step after a failed try that ended in "waiting". `waitingSince` is
@@ -273,7 +289,13 @@ const WAITING_WINDOW_MS = 60 * 60_000;
  *  it. The try is taken off the count again, so a wait of any length leaves
  *  the ten tries of a real outage untouched. After the hour it gives up like
  *  a series whose tries are used up ("Connection lost" with Retry). */
-function planWaitingTry({ waitingSince, now, retryCount, maxRetries }) {
+function planWaitingTry({
+  waitingSince,
+  now,
+  retryCount,
+  maxRetries,
+  restoring = false,
+}) {
   const since = waitingSince ?? now;
   if (now - since >= WAITING_WINDOW_MS) {
     return {
@@ -285,7 +307,10 @@ function planWaitingTry({ waitingSince, now, retryCount, maxRetries }) {
   }
   return {
     giveUp: false,
-    delay: WAITING_TRY_DELAY_MS,
+    delay:
+      restoring && now - since < WAITING_SOON_WINDOW_MS
+        ? WAITING_SOON_DELAY_MS
+        : WAITING_TRY_DELAY_MS,
     waitingSince: since,
     retryCount: Math.max(0, retryCount - 1),
   };
@@ -389,6 +414,7 @@ const ReconnectClassify = {
   endedOverlayMessage,
   formatReconnectAttempt,
   formatWaitingForSession,
+  isAccountOffClose,
   isServerRestartClose,
   nextReconnectChip,
   planWaitingTry,

@@ -633,6 +633,8 @@ class ReconnectingWebSocket {
     // the last failed try found, `waitingSince` when the wait began.
     this.waiting = false;
     this.waitingSince = null;
+    // The server's last answer said that it is bringing the session back.
+    this.restoring = false;
     this.connect();
   }
 
@@ -813,6 +815,10 @@ class ReconnectingWebSocket {
         this.scheduleReconnect(socket);
         return;
       }
+      if (window.ReconnectClassify?.isAccountOffClose?.(event?.code)) {
+        void this.askAboutAccount(socket);
+        return;
+      }
       // Company sign-in (design 5.4): 4401 means the sign-in session ended;
       // a failed connect (1006) asks /api/auth/me once before deciding.
       const decision =
@@ -871,6 +877,15 @@ class ReconnectingWebSocket {
     if (!stoppedBefore) this.callbacks.onStatusChange("refused");
   }
 
+  // The server closed the socket because the person's account is turned off.
+  // The page reads the status first: an account that is off stops this
+  // terminal (stopForAccountOff), any other answer is the normal reconnect,
+  // and so is none within the read's time limit (loadSetupStatus).
+  async askAboutAccount(socket) {
+    await this.callbacks.onAccountOff?.();
+    this.scheduleReconnect(socket);
+  }
+
   // One GET /api/auth/me after a failed connect in company sign-in mode: 401
   // stops with "Sign in again", any other outcome is the normal reconnect.
   async probeSignIn(socket) {
@@ -901,7 +916,8 @@ class ReconnectingWebSocket {
     this.scheduleReconnect(socket);
   }
 
-  scheduleReconnect(socket = this.ws) {
+  // `known`: what the server just answered, when it was asked already.
+  scheduleReconnect(socket = this.ws, known = null) {
     if (!this.isCurrentSocket(socket)) return;
     const generation = this.reconnectGeneration;
     const reconnectBehavior = this.callbacks.getReconnectBehavior?.() || "auto";
@@ -933,14 +949,38 @@ class ReconnectingWebSocket {
         delay: restartDelay,
         restarting: true,
       });
-      this.reconnectTimer = setTimeout(() => {
+      const tryAgain = () => {
+        this.reconnectTimer = setTimeout(() => {
+          if (
+            this.isCurrentSocket(socket) &&
+            generation === this.reconnectGeneration &&
+            (this.callbacks.getReconnectBehavior?.() || "auto") === "auto"
+          )
+            this.connect();
+        }, restartDelay);
+      };
+      if (restartDelay === 0) {
+        tryAgain();
+        return;
+      }
+      // A try failed: the new server is not up yet, or it is and cannot open
+      // the session now. Then the page waits for the session from here on.
+      this.askServerWhy().then((outcome) => {
         if (
-          this.isCurrentSocket(socket) &&
-          generation === this.reconnectGeneration &&
-          (this.callbacks.getReconnectBehavior?.() || "auto") === "auto"
+          !this.isCurrentSocket(socket) ||
+          generation !== this.reconnectGeneration
         )
-          this.connect();
-      }, restartDelay);
+          return;
+        if (outcome !== "waiting") {
+          tryAgain();
+          return;
+        }
+        this.restartSince = null;
+        this.retryCount = window.ReconnectClassify.retryStartCount({
+          waiting: true,
+        });
+        this.scheduleReconnect(socket, outcome);
+      });
       return;
     }
     this.restartSince = null;
@@ -968,7 +1008,10 @@ class ReconnectingWebSocket {
     if (this.retryCount >= (window.ReconnectClassify?.ASK_FROM_TRY ?? 3)) {
       // Once the page has waited for this session, every try asks again.
       if (this.waitingSince !== null) this.refusalCheck?.reset();
-      this.classifyReconnect().then((outcome) => {
+      const classified = known
+        ? Promise.resolve(known)
+        : this.classifyReconnect();
+      classified.then((outcome) => {
         if (
           !this.isCurrentSocket(socket) ||
           generation !== this.reconnectGeneration
@@ -1021,6 +1064,7 @@ class ReconnectingWebSocket {
             now: Date.now(),
             retryCount: this.retryCount,
             maxRetries: this.maxRetries,
+            restoring: this.restoring,
           });
           this.waitingSince = plan.waitingSince;
           this.retryCount = plan.retryCount;
@@ -1070,6 +1114,20 @@ class ReconnectingWebSocket {
     }, delay);
   }
 
+  // The upgrade's own checks, answered as JSON (reconnect-classify.js).
+  async askServerWhy() {
+    const classify = window.ReconnectClassify;
+    const answer = await classify.askWhyRefused(fetch, this.url);
+    this.refusalCheck?.note?.(answer);
+    this.restoring = answer.payload?.restoring === true;
+    const outcome = classify.classifyRefusalCheck({
+      ...answer,
+      companySignIn: Boolean(this.callbacks.isCompanySignIn?.()),
+    });
+    if (outcome === "refused") this.refusal = answer;
+    return outcome;
+  }
+
   async classifyReconnect() {
     // M8b: once per failed series, ask the server why first (the upgrade's
     // own checks, answered as JSON). A clear answer decides; no answer or
@@ -1077,16 +1135,8 @@ class ReconnectingWebSocket {
     this.refusal = null;
     const classify = window.ReconnectClassify;
     if (classify?.askWhyRefused && this.refusalCheck?.take()) {
-      const answer = await classify.askWhyRefused(fetch, this.url);
-      this.refusalCheck.note?.(answer);
-      const outcome = classify.classifyRefusalCheck({
-        ...answer,
-        companySignIn: Boolean(this.callbacks.isCompanySignIn?.()),
-      });
-      if (outcome !== "retry") {
-        if (outcome === "refused") this.refusal = answer;
-        return outcome;
-      }
+      const outcome = await this.askServerWhy();
+      if (outcome !== "retry") return outcome;
     }
     let catalogOk = false;
     let catalogStatus = 0;
@@ -3256,6 +3306,16 @@ function hostMonitorSignal(signal) {
   return AbortSignal.any?.([signal, deadline]) || signal;
 }
 
+// Every request of the Monitor goes through here. For a turned-off account it
+// is the refusal the server would give, unasked: the view then ends as after it.
+async function hostMonitorFetch(url, options) {
+  if (window.AccessDenied?.callerAccountOff?.()) {
+    const refusal = { error: "DeckTerm account disabled", reason: "user_disabled" };
+    return new Response(JSON.stringify(refusal), { status: 403 });
+  }
+  return fetch(url, options);
+}
+
 // The GPU group beside the load chips (web/host-monitor.js). It sits inside
 // #server-stats and shares the room of the chips; when its width changes the
 // room is shared out again. A new reading writes the tooltips of the chips and
@@ -3291,9 +3351,12 @@ function startHostMonitorStrip(manager) {
     },
     onVolumes: (given) => diskLink.setLinked(given),
     // Given up before the next poll is due, so a request that hangs counts
-    // as missed instead of holding up the ones after it.
-    fetchSummary: () =>
-      fetch("/api/host/summary", { signal: AbortSignal.timeout?.(9000) }),
+    // as missed instead of holding up the ones after it. For a turned-off
+    // account it is the refusal the server would give, unasked.
+    fetchSummary: async () =>
+      window.AccessDenied?.callerAccountOff?.()
+        ? { ok: false, status: 403 }
+        : fetch("/api/host/summary", { signal: AbortSignal.timeout?.(9000) }),
     isHidden: () => document.hidden,
     onChange: () => manager?.scheduleDesktopToolbarDensitySync?.(),
   });
@@ -3943,8 +4006,10 @@ class GitManager {
       branches: { current: "", list: [] },
       commits: [],
       stashes: [],
+      stashesError: null, // why the stash list could not be read
       selectedIndex: 0,
       selectedPath: null,
+      selectedUntracked: false, // which row, when two have the selected path
       activePanel: "files", // 'files' | 'history' | 'branches'
       diff: null,
       diffMode: "working", // 'working' | 'staged' | 'commit'
@@ -4319,21 +4384,47 @@ class GitManager {
     return [...this.panel.querySelectorAll(".git-file")];
   }
 
+  // A staged deletion and a new file at its path are two rows with one path,
+  // so the selection also keeps which of the two it is on.
+  isSelectedRow(el) {
+    return (
+      el.dataset.path === this.state.selectedPath &&
+      (el.dataset.untracked === "true") === this.state.selectedUntracked
+    );
+  }
+
+  selectedRowAt(rows) {
+    const at = rows.findIndex((el) => this.isSelectedRow(el));
+    if (at !== -1) return at;
+    return rows.findIndex((el) => el.dataset.path === this.state.selectedPath);
+  }
+
+  selectRow(el) {
+    this.state.selectedPath = el.dataset.path;
+    this.state.selectedUntracked = el.dataset.untracked === "true";
+  }
+
+  // The listed file at `path`; of two, the one whose row is selected.
   findFile(path) {
     if (!path) return null;
-    return this.getAllFiles().find((f) => f.path === path) || null;
+    const files = this.getAllFiles().filter((f) => f.path === path);
+    return (
+      files.find(
+        (f) => (statusLetter(f) === "U") === this.state.selectedUntracked,
+      ) ||
+      files[0] ||
+      null
+    );
   }
 
   navigateFiles(delta) {
     const rows = this.fileRows();
     if (rows.length === 0) return;
-    let at = rows.findIndex(
-      (el) => el.dataset.path === this.state.selectedPath,
-    );
+    let at = this.selectedRowAt(rows);
     if (at === -1) at = Math.min(this.state.selectedIndex, rows.length - 1);
     const next = Math.max(0, Math.min(rows.length - 1, at + delta));
     this.state.selectedIndex = next;
-    this.state.selectedPath = rows[next].dataset.path;
+    this.selectRow(rows[next]);
     this.highlightSelectedFile();
     // Keyboard users who focused a row keep focus on the selection.
     if (document.activeElement?.classList?.contains("git-file")) {
@@ -4343,9 +4434,7 @@ class GitManager {
 
   highlightSelectedFile() {
     const rows = this.fileRows();
-    let selectedAt = rows.findIndex(
-      (el) => el.dataset.path === this.state.selectedPath,
-    );
+    let selectedAt = this.selectedRowAt(rows);
     if (selectedAt === -1 && rows.length > 0 && this.state.selectedIndex >= 0) {
       selectedAt = Math.min(this.state.selectedIndex, rows.length - 1);
     }
@@ -4353,7 +4442,7 @@ class GitManager {
 
     const selected = rows[selectedAt];
     if (selected) {
-      this.state.selectedPath = selected.dataset.path;
+      this.selectRow(selected);
       this.state.selectedIndex = selectedAt;
       selected.scrollIntoView({
         block: "nearest",
@@ -4369,29 +4458,30 @@ class GitManager {
     }
   }
 
+  // The diff of the selected row, on the side that has its changes
+  // (diffModeForSelection).
   showSelectedDiff() {
     const path = this.state.selectedPath;
-    if (path && this.fileRows().some((el) => el.dataset.path === path)) {
-      this.showDiff(path);
-    }
-  }
-
-  // After the file list is drawn anew (Git opened, a stage or an unstage),
-  // the row shown as selected gets its diff, on the side that has its
-  // changes (diffModeForSelection). Without this the panel showed a selected
-  // row with no diff, or the diff from before the stage.
-  showListedSelectionDiff() {
-    if (this.panel.classList.contains("hidden")) return;
-    if (this.state.rightView === "timeline" || !this.state.selectedPath) return;
+    if (!path || !this.fileRows().some((el) => el.dataset.path === path)) return;
     const mode = diffModeForSelection(
       this.state.diffMode || "working",
       this.state.files,
-      this.state.selectedPath,
+      path,
+      this.state.selectedUntracked,
     );
     if (mode !== this.state.diffMode) {
       this.state.diffMode = mode;
       this.updateDiffModeUI();
     }
+    this.showDiff(path);
+  }
+
+  // After the file list is drawn anew (Git opened, a stage or an unstage),
+  // the row shown as selected gets its diff. Without this the panel showed a
+  // selected row with no diff, or the diff from before the stage.
+  showListedSelectionDiff() {
+    if (this.panel.classList.contains("hidden")) return;
+    if (this.state.rightView === "timeline") return;
     this.showSelectedDiff();
   }
 
@@ -4446,7 +4536,12 @@ class GitManager {
     }
   }
 
+  // A press in the panel while the person's account is turned off sends
+  // nothing, here and in the methods below: the page's one card or notice says
+  // why. The panel's own reads (refresh) get the refusal from the status store.
   async loadBranches() {
+    if (window.AccessDenied?.callerAccountOff?.())
+      return window.terminalManager?.explainAccountOff?.();
     try {
       const cwd = this.state.cwd || this.currentCwd;
       const res = await fetch(
@@ -4495,6 +4590,8 @@ class GitManager {
 
   async switchBranch(branch) {
     if (branch === this.state.branches.current) return;
+    if (window.AccessDenied?.callerAccountOff?.())
+      return window.terminalManager?.explainAccountOff?.();
 
     let status = 0;
     try {
@@ -4519,9 +4616,13 @@ class GitManager {
         return;
       }
 
+      // It worked: a sentence that an earlier failure left is gone, here and
+      // after the other actions that report nothing of their own.
+      this.showCommitStatus("");
       // Refresh everything
       await this.refresh();
       this.toggleBranches(); // Hide branch list
+      return { ok: true };
     } catch (err) {
       console.error("Switch branch error:", err);
       window.terminalManager?.showRefusalNotice?.({
@@ -4632,14 +4733,17 @@ class GitManager {
     const generation = ++this._refreshGeneration;
     const stale = () => generation !== this._refreshGeneration;
 
-    // The commit list and the file timeline belong to one folder: another
-    // folder starts with empty ones, not with the rows of the one before.
+    // The commit list, the stashes and the file timeline belong to one folder:
+    // another folder starts with empty ones, not with the rows of the one before.
     if (this.state.historyCwd !== cwd) {
       this.state.historyCwd = cwd;
       this.state.commits = [];
       this.state.historyError = null;
       this.state.historyLoading = true;
+      this.state.stashes = [];
+      this.state.stashesError = null;
       this.renderHistory();
+      this.renderStashes();
       this.clearTimeline();
     }
 
@@ -4723,17 +4827,7 @@ class GitManager {
       await this.loadHistory(cwd, stale);
       if (stale()) return;
 
-      // Fetch stash list (pop/apply/drop UI lives in #git-stashes)
-      const stashRes = await fetch(
-        `/api/git/stash?cwd=${encodeURIComponent(cwd)}`,
-      );
-      const stashData = await stashRes.json();
-      if (stale()) return;
-
-      if (!stashData.error) {
-        this.state.stashes = stashData.stashes || [];
-        this.renderStashes();
-      }
+      await this.loadStashes(cwd, stale);
     } catch (err) {
       console.error("Git refresh error:", err);
       // The history was never asked for: say so instead of loading for ever.
@@ -4776,6 +4870,33 @@ class GitManager {
     this.renderHistory();
   }
 
+  // Asks for the stash list of `cwd` (pop/apply/drop UI lives in
+  // #git-stashes) and shows it, or that it could not be read.
+  async loadStashes(cwd, stale) {
+    let stashes = [];
+    let error = null;
+    const unread = "The stashes could not be read.";
+    try {
+      const res = await fetch(`/api/git/stash?cwd=${encodeURIComponent(cwd)}`);
+      const data = await res.json();
+      if (!res.ok || data.error) {
+        error = `${unread} ${formatGitError(data, "Git stash failed")}`;
+      } else if (Array.isArray(data.stashes)) {
+        stashes = data.stashes;
+      } else {
+        // An answer without a list does not say that there are no stashes.
+        error = `${unread} The server's answer could not be read.`;
+      }
+    } catch (err) {
+      console.error("Git stash list error:", err);
+      error = unread;
+    }
+    if (stale()) return;
+    this.state.stashes = stashes;
+    this.state.stashesError = error;
+    this.renderStashes();
+  }
+
   // The status probe failed. A folder outside any repository is a normal
   // state (calm empty state + "Choose folder"); anything else is a real error.
   // Either way the previous repository's files, history, stashes and branch
@@ -4794,6 +4915,7 @@ class GitManager {
     this.state.historyError = notRepository ? null : this.state.error;
     this.state.historyLoading = false;
     this.state.stashes = [];
+    this.state.stashesError = null;
     this.state.sync = { upstream: null, ahead: 0, behind: 0 };
     this.state.branches.current = "";
     this.state.selectedPath = null;
@@ -4925,7 +5047,7 @@ class GitManager {
 
     // Groups with files render first (in their usual order); empty groups
     // follow as one compact header line each. Row data-index is the row's
-    // position in render order; file lookups go by path (see findFile()).
+    // position in render order; file lookups go by path and row (see findFile()).
     let html = "";
     let rowIndex = 0;
     orderFileSections(sections).forEach((section) => {
@@ -5017,7 +5139,14 @@ class GitManager {
     // Add event listeners
     container.querySelectorAll(".git-file").forEach((el) => {
       el.addEventListener("click", (e) => {
-        const file = this.findFile(el.dataset.path);
+        // By path and kind: a staged deletion and a new file at its path are
+        // two rows with one path.
+        const file =
+          this.getAllFiles().find(
+            (f) =>
+              f.path === el.dataset.path &&
+              (statusLetter(f) === "U") === (el.dataset.untracked === "true"),
+          ) || null;
 
         // Action buttons hold lucide SVGs: match the button, not the target.
         const action = e.target.closest?.(
@@ -5051,9 +5180,9 @@ class GitManager {
         this.activateFileRow(el);
       });
       el.addEventListener("focus", () => {
-        if (el.dataset.path === this.state.selectedPath) return;
+        if (this.isSelectedRow(el)) return;
         this.state.selectedIndex = parseInt(el.dataset.index, 10);
-        this.state.selectedPath = el.dataset.path;
+        this.selectRow(el);
         this.highlightSelectedFile();
       });
     });
@@ -5078,12 +5207,12 @@ class GitManager {
   // view — otherwise a tap on a phone seems to do nothing.
   activateFileRow(el) {
     this.state.selectedIndex = parseInt(el.dataset.index, 10);
-    this.state.selectedPath = el.dataset.path;
+    this.selectRow(el);
     this.highlightSelectedFile();
     if (this.state.rightView === "timeline") {
       this.showTimeline(el.dataset.path);
     } else {
-      this.showDiff(el.dataset.path);
+      this.showSelectedDiff();
     }
     if (this.isSingleColumnLayout()) {
       this.panel
@@ -5123,15 +5252,20 @@ class GitManager {
     }
   }
 
+  // This and the panel's other actions below return { ok, error? } with the
+  // sentence of the status line, for the IDE Source Control view, which has a
+  // line of its own; nothing when nothing was done (the person answered no).
   async syncAction(op) {
     const btn = this.panel.querySelector(`#git-${op}-btn`);
     if (btn?.disabled) return;
+    if (window.AccessDenied?.callerAccountOff?.())
+      return window.terminalManager?.explainAccountOff?.();
     if (op !== "stash") {
       const unavailable =
         window.AccessDenied?.describeUnavailableSurface?.("git")?.text;
       if (unavailable) {
         this.showCommitStatus(unavailable, "error");
-        return;
+        return { ok: false, error: unavailable };
       }
     }
     const menuItem = this.panel.querySelector(
@@ -5154,20 +5288,24 @@ class GitManager {
       });
       const data = await res.json();
       if (data.error) {
-        this.showCommitStatus(
-          formatGitError(data, `${op[0].toUpperCase()}${op.slice(1)} failed`),
-          "error",
+        const error = formatGitError(
+          data,
+          `${op[0].toUpperCase()}${op.slice(1)} failed`,
         );
-        return;
+        this.showCommitStatus(error, "error");
+        return { ok: false, error };
       }
       this.showCommitStatus(
         `${op[0].toUpperCase()}${op.slice(1)} done`,
         "success",
       );
       await this.refresh();
+      return { ok: true };
     } catch (err) {
       console.error(`Git ${op} error:`, err);
-      this.showCommitStatus(`${op} failed: network error`, "error");
+      const error = `${op} failed: network error`;
+      this.showCommitStatus(error, "error");
+      return { ok: false, error };
     } finally {
       if (btn) btn.disabled = false;
       if (menuItem) menuItem.disabled = false;
@@ -5176,6 +5314,8 @@ class GitManager {
   }
 
   async stashPush() {
+    if (window.AccessDenied?.callerAccountOff?.())
+      return window.terminalManager?.explainAccountOff?.();
     const message = window.prompt("Stash message (optional):");
     if (message === null) return; // cancelled
     const cwd = this.state.cwd || this.currentCwd;
@@ -5191,17 +5331,24 @@ class GitManager {
       });
       const data = await res.json();
       if (data.error) {
-        this.showCommitStatus(formatGitError(data, "Stash failed"), "error");
-        return;
+        const error = formatGitError(data, "Stash failed");
+        this.showCommitStatus(error, "error");
+        return { ok: false, error };
       }
       this.showCommitStatus("Stashed", "success");
       await this.refresh();
+      return { ok: true };
     } catch (err) {
       console.error("Stash error:", err);
+      const error = "Stash failed: network error";
+      this.showCommitStatus(error, "error");
+      return { ok: false, error };
     }
   }
 
   async stashAction(action, index) {
+    if (window.AccessDenied?.callerAccountOff?.())
+      return window.terminalManager?.explainAccountOff?.();
     if (
       action === "drop" &&
       window.terminalManager?.confirmDestructive !== false &&
@@ -5218,18 +5365,28 @@ class GitManager {
       });
       const data = await res.json();
       if (data.error) {
-        this.showCommitStatus(formatGitError(data, "Stash failed"), "error");
-        return;
+        const error = formatGitError(data, "Stash failed");
+        this.showCommitStatus(error, "error");
+        return { ok: false, error };
       }
+      this.showCommitStatus("");
       await this.refresh();
+      return { ok: true };
     } catch (err) {
       console.error("Stash action error:", err);
+      const error = "Stash failed: network error";
+      this.showCommitStatus(error, "error");
+      return { ok: false, error };
     }
   }
 
   renderStashes() {
     const container = this.panel.querySelector("#git-stashes");
     if (!container) return;
+    if (this.state.stashesError) {
+      container.innerHTML = `<p class="error">${this.escapeHtml(this.state.stashesError)}</p>`;
+      return;
+    }
     const stashes = this.state.stashes || [];
     if (stashes.length === 0) {
       container.innerHTML = "";
@@ -5262,6 +5419,9 @@ class GitManager {
     // The top folder of the status this path was listed by, read here before
     // any wait: a status that arrives meanwhile must not change it (gitTopBody).
     const seenTop = this.state.root;
+    if (window.AccessDenied?.callerAccountOff?.())
+      return window.terminalManager?.explainAccountOff?.();
+    const failed = unstage ? "Unstage failed" : "Stage failed";
     try {
       const cwd = this.state.cwd || this.currentCwd;
       const res = await fetch(unstage ? "/api/git/unstage" : "/api/git/stage", {
@@ -5271,17 +5431,20 @@ class GitManager {
       });
       const data = await res.json();
       if (data.error) {
-        this.showCommitStatus(
-          formatGitError(data, unstage ? "Unstage failed" : "Stage failed"),
-          "error",
-        );
+        const error = formatGitError(data, failed);
+        this.showCommitStatus(error, "error");
         if (isGitTopChanged(data)) await this.refresh();
-        return;
+        return { ok: false, error };
       }
+      this.showCommitStatus("");
       await this.refresh();
       this.showListedSelectionDiff();
+      return { ok: true };
     } catch (err) {
       console.error("Stage paths error:", err);
+      const error = `${failed}: network error`;
+      this.showCommitStatus(error, "error");
+      return { ok: false, error };
     }
   }
 
@@ -5289,6 +5452,8 @@ class GitManager {
     // The top folder of the status this path was listed by, read here before
     // any wait: a status that arrives meanwhile must not change it (gitTopBody).
     const seenTop = this.state.root;
+    if (window.AccessDenied?.callerAccountOff?.())
+      return window.terminalManager?.explainAccountOff?.();
     const untracked = statusLetter(file) === "U";
     const question = untracked
       ? `Delete untracked file ${file.path}?`
@@ -5308,21 +5473,39 @@ class GitManager {
           cwd,
           paths: [file.path],
           confirm: true,
+          // A staged deletion and a new file at its path are two rows with one
+          // path; this says that the untracked one is meant.
+          ...(untracked ? { untracked: true } : {}),
           ...gitTopBody(seenTop),
         }),
       });
       const data = await res.json();
       if (data.error) {
-        this.showCommitStatus(formatGitError(data, "Discard failed"), "error");
-        if (isGitTopChanged(data)) await this.refresh();
-        return;
+        let error = formatGitError(data, "Discard failed");
+        // The row was of a list that is no longer right: it is read first.
+        const stale = data.reason === "nothing_to_discard";
+        if (stale) {
+          await this.refresh();
+          error += " The list was read again.";
+        }
+        this.showCommitStatus(error, "error");
+        // Some files may be removed or restored already: the list is read
+        // again, and the sentence does not wait for it.
+        if (!stale) void this.refresh();
+        return { ok: false, error };
       }
+      this.showCommitStatus("");
       if (this.state.selectedPath === file.path) {
         this.state.selectedPath = null;
       }
       await this.refresh();
+      return { ok: true };
     } catch (err) {
       console.error("Discard error:", err);
+      const error = "Discard failed: network error";
+      this.showCommitStatus(error, "error");
+      void this.refresh();
+      return { ok: false, error };
     }
   }
 
@@ -5338,6 +5521,10 @@ class GitManager {
     // The top folder of the status this path was listed by, read here before
     // any wait: a status that arrives meanwhile must not change it (gitTopBody).
     const seenTop = this.state.root;
+    if (window.AccessDenied?.callerAccountOff?.()) {
+      window.terminalManager?.explainAccountOff?.();
+      return { ok: false, error: window.AccessDenied.accountOffNotice().body };
+    }
     const cwd = this.state.cwd || this.currentCwd;
     const abs = this.statusAbsPath(path);
     if (!abs) {
@@ -5350,11 +5537,12 @@ class GitManager {
       );
       const getData = await getRes.json().catch(() => ({}));
       if (!getRes.ok || typeof getData.content !== "string") {
-        this.showCommitStatus(
-          formatGitError(getData, "Could not read the conflicted file"),
-          "error",
+        const error = formatGitError(
+          getData,
+          "Could not read the conflicted file",
         );
-        return { ok: false, error: getData.error };
+        this.showCommitStatus(error, "error");
+        return { ok: false, error };
       }
 
       const resolver = window.MergeConflicts?.resolveConflicts;
@@ -5382,8 +5570,9 @@ class GitManager {
           putData?.reason === "mtime_conflict"
             ? "File changed on disk since it was opened — reload and try again"
             : "Failed to save the resolved file";
-        this.showCommitStatus(formatGitError(putData, fallback), "error");
-        return { ok: false, error: putData?.error };
+        const error = formatGitError(putData, fallback);
+        this.showCommitStatus(error, "error");
+        return { ok: false, error };
       }
 
       const stageRes = await fetch("/api/git/resolve-stage", {
@@ -5398,12 +5587,13 @@ class GitManager {
       });
       const stageData = await stageRes.json().catch(() => ({}));
       if (!stageRes.ok) {
-        this.showCommitStatus(
-          formatGitError(stageData, "Resolved file saved, but staging failed"),
-          "error",
+        const error = formatGitError(
+          stageData,
+          "Resolved file saved, but staging failed",
         );
+        this.showCommitStatus(error, "error");
         if (isGitTopChanged(stageData)) await this.refresh();
-        return { ok: false, error: stageData?.error };
+        return { ok: false, error };
       }
 
       this.showCommitStatus("Resolved", "success");
@@ -5414,8 +5604,9 @@ class GitManager {
       return { ok: true };
     } catch (err) {
       console.error("Resolve conflict error:", err);
-      this.showCommitStatus("Resolve failed: network error", "error");
-      return { ok: false, error: String(err) };
+      const error = "Resolve failed: network error";
+      this.showCommitStatus(error, "error");
+      return { ok: false, error };
     }
   }
 
@@ -5470,16 +5661,18 @@ class GitManager {
       a.path.localeCompare(b.path),
     );
     files.forEach((file) => {
-      const isSelected = this.state.selectedPath === file.path;
       const { name: fileName, dir } = splitRepoPath(file.path);
       const letter = statusLetter(file);
+      const isSelected =
+        this.state.selectedPath === file.path &&
+        this.state.selectedUntracked === (letter === "U");
       const colorClass = statusClass(letter);
       const discardTitle =
         letter === "U" ? "Delete untracked file" : "Discard changes";
       const stageTitle = file.staged ? "Unstage" : "Stage";
       const pathAttr = this.escapeHtml(file.path);
       html += `
-        <div class="git-file ${isSelected ? "selected" : ""}" role="listitem" tabindex="0" aria-label="${this.escapeHtml(fileName)}, ${statusWord(letter)}${dir ? `, in ${this.escapeHtml(dir)}` : ""}" data-path="${pathAttr}" data-index="${index}" style="--tree-depth:${depth}">
+        <div class="git-file ${isSelected ? "selected" : ""}" role="listitem" tabindex="0" aria-label="${this.escapeHtml(fileName)}, ${statusWord(letter)}${dir ? `, in ${this.escapeHtml(dir)}` : ""}" data-path="${pathAttr}" data-untracked="${letter === "U"}" data-index="${index}" style="--tree-depth:${depth}">
           <span class="git-file-label" title="${pathAttr}">
             <span class="git-file-path ${colorClass}">${this.escapeHtml(fileName || file.path)}</span>
             ${dir ? `<span class="git-file-dir">${this.escapeHtml(dir)}</span>` : ""}
@@ -5511,6 +5704,8 @@ class GitManager {
   }
 
   async showDiff(path) {
+    if (window.AccessDenied?.callerAccountOff?.())
+      return window.terminalManager?.explainAccountOff?.();
     const mode = this.state.diffMode || "working";
     this.state.selectedPath = path || this.state.selectedPath;
     const resolvedPath = path || this.state.selectedPath;
@@ -5534,7 +5729,7 @@ class GitManager {
     }
 
     try {
-      const file = this.getAllFiles().find((f) => f.path === resolvedPath) || {
+      const file = this.findFile(resolvedPath) || {
         path: resolvedPath,
       };
       const sources = diffSources(mode, file, this.state.selectedCommit);
@@ -5729,6 +5924,8 @@ class GitManager {
     // The top folder of the status this path was listed by, read here before
     // any wait: a status that arrives meanwhile must not change it (gitTopBody).
     const seenTop = this.state.root;
+    if (window.AccessDenied?.callerAccountOff?.())
+      return window.terminalManager?.explainAccountOff?.();
     const container = this.panel.querySelector("#git-timeline");
     if (!container) return;
     const resolvedPath = path || this.state.selectedPath;
@@ -5814,6 +6011,8 @@ class GitManager {
   }
 
   async showTimelineDiff(index) {
+    if (window.AccessDenied?.callerAccountOff?.())
+      return window.terminalManager?.explainAccountOff?.();
     const entries = this.state.timelineEntries || [];
     const entry = entries[index];
     const path = this.state.timelinePath || this.state.selectedPath;
@@ -5879,6 +6078,9 @@ class GitManager {
     // The top folder of the status this path was listed by, read here before
     // any wait: a status that arrives meanwhile must not change it (gitTopBody).
     const seenTop = this.state.root;
+    if (window.AccessDenied?.callerAccountOff?.())
+      return window.terminalManager?.explainAccountOff?.();
+    const failed = isCurrentlyStaged ? "Unstage failed" : "Stage failed";
     try {
       const cwd = this.state.cwd || this.currentCwd;
       const endpoint = isCurrentlyStaged
@@ -5899,22 +6101,22 @@ class GitManager {
       if (data.error) {
         console.error("Stage/unstage error:", data.error);
         // The same line stagePaths() shows, so a refused call says why.
-        this.showCommitStatus(
-          formatGitError(
-            data,
-            isCurrentlyStaged ? "Unstage failed" : "Stage failed",
-          ),
-          "error",
-        );
+        const error = formatGitError(data, failed);
+        this.showCommitStatus(error, "error");
         if (isGitTopChanged(data)) await this.refresh();
-        return;
+        return { ok: false, error };
       }
 
+      this.showCommitStatus("");
       // Refresh file list
       await this.refresh();
       this.showListedSelectionDiff();
+      return { ok: true };
     } catch (err) {
       console.error("Toggle stage error:", err);
+      const error = `${failed}: network error`;
+      this.showCommitStatus(error, "error");
+      return { ok: false, error };
     }
   }
 
@@ -5940,6 +6142,10 @@ class GitManager {
   // { ok: true } | { ok: false, error } so any caller (legacy panel OR the IDE
   // SCM view) can reflect the outcome in its own UI without reading DOM nodes.
   async commitWith({ message, amend } = {}) {
+    if (window.AccessDenied?.callerAccountOff?.()) {
+      window.terminalManager?.explainAccountOff?.();
+      return { ok: false, error: window.AccessDenied.accountOffNotice().body };
+    }
     const trimmed = (message || "").trim();
     if (!trimmed) {
       this.showCommitStatus("Commit message required", "error");
@@ -6877,6 +7083,7 @@ class TerminalManager {
     this.settingsStore =
       window.SettingsStore?.createSettingsStore?.({
         onOwnerChanged: () => this.showSettingsOwnerChanged(),
+        onCopyReplaced: (dropped) => this.showReplacedSettings(dropped),
         onSettingsFull: () => this.showSettingsFull(),
         onWriteRefused: (message) => this.showSettingsRefused(message),
       }) || null;
@@ -7509,7 +7716,7 @@ class TerminalManager {
         directories: api.planRecentDirectories({
           currentCwd: this.getCurrentDirectoryValue(),
           catalog,
-          registry: this.sessionRegistry?.sessions,
+          recentFolders: this.loadRecentWorkspaceEntries(),
         }),
         shortcuts: api.planLauncherShortcuts(
           window.KeyboardShortcuts?.KEYBOARD_SHORTCUTS,
@@ -7542,12 +7749,16 @@ class TerminalManager {
 
   // GET /api/foundation/status for the launcher's setup card. A 401 is kept
   // as { httpStatus, reason } (its body is usually plain text); any other
-  // failure leaves the status unknown, which keeps the normal launcher.
+  // failure leaves the status unknown, which keeps the normal launcher. So
+  // does an answer that has not ended after 8 s: a terminal that waits for it
+  // (ReconnectingWebSocket.askAboutAccount) must not wait for ever.
   loadSetupStatus() {
     if (this.setupStatusPromise) return this.setupStatusPromise;
     this.setupStatusPromise = (async () => {
       try {
-        const res = await fetch("/api/foundation/status");
+        const res = await fetch("/api/foundation/status", {
+          signal: AbortSignal.timeout?.(8000),
+        });
         if (res.status === 401) {
           // The sign-in ended on this open page: the one notice says it, so
           // the last known status stays and the launcher does not turn into
@@ -7857,12 +8068,13 @@ class TerminalManager {
 
   // The browser tab title: "(2) dev · DeckTerm". `waiting` is the needs-you
   // count renderAgentsOverview reads for the Agents chip and panel (one
-  // source, no poll of its own); a call without it keeps the last count.
+  // source, no poll of its own); a call without it keeps the last count. While
+  // the person's account is turned off nobody can refresh it: no count.
   syncPageTitle(waiting = this.pageTitleWaiting) {
     this.pageTitleWaiting = waiting;
     const title = window.PageTitle?.pageTitle?.({
       instanceName: this.instanceName,
-      waiting,
+      waiting: window.AccessDenied?.callerAccountOff?.() ? 0 : waiting,
     });
     if (title && document.title !== title) document.title = title;
   }
@@ -7988,6 +8200,11 @@ class TerminalManager {
   showAccountDisabled() {
     this.stopForDisabledAccount();
     this.syncNewTerminalButtons();
+    // What nobody can refresh any more is hidden or greyed (styles.css).
+    document.body.dataset.accountOff = "true";
+    this.syncPageTitle();
+    this.updateAppBadge(0);
+    this.closeOpenSettings();
     if (this.bootstrapPending) return null;
     // The refusal that led here may have put up a toast with the same words.
     window.ToastService?.dismiss?.("refusal:user_disabled");
@@ -8014,6 +8231,33 @@ class TerminalManager {
     });
   }
 
+  // The person pressed something that needs the server while their account is
+  // turned off: nothing is sent, and the one card or notice says why. The
+  // card's button takes the focus, so that the press is seen to be answered.
+  explainAccountOff() {
+    this.showAccountDisabled();
+    document.getElementById("launcher-reload")?.focus({ preventScroll: true });
+    return null;
+  }
+
+  // Settings on screen (a window, the phone sheet or an editor tab) would take
+  // changes that are not saved any more, and lie over the card that says why.
+  closeOpenSettings() {
+    const sheet = document.getElementById("settings-sheet");
+    const isTab = this.editorTabs?.model.state.tabs.some(
+      (tab) => window.EditorTabs.tabKey(tab) === "settings:global",
+    );
+    const inIde = this.isIdeModeActive();
+    const isOpen =
+      this.surfaceWindowManager?.isOpen?.("settings") ||
+      (sheet && !sheet.classList.contains("hidden")) ||
+      (inIde && isTab);
+    if (isOpen) void this.closeSettings();
+    // IDE mode keeps its tabs while the terminals are shown: this one would
+    // come back with it.
+    if (isTab && !inIde) this.editorTabs.closeKey("settings:global");
+  }
+
   stopForDisabledAccount() {
     for (const [id, t] of this.terminals) {
       t.ws?.stopForAccountOff?.();
@@ -8035,10 +8279,16 @@ class TerminalManager {
   // the address the answer names: the issuer's sign-out page, which brings the
   // browser back to /auth/signed-out. Only an http(s) address is followed;
   // without one the browser goes to /auth/signed-out itself. A 401 means the
-  // session had already ended, which is signed out too.
+  // session had already ended, which is signed out too. Push goes off on this
+  // device first, while the server still knows whose it is.
   async signOut() {
     if (this.signingOut) return;
     this.signingOut = true;
+    try {
+      await this.pushNotifications?.disableForSignOut?.();
+    } catch {
+      // Whatever happens to push, the session must end.
+    }
     let res = null;
     try {
       res = await fetch("/api/auth/logout", {
@@ -8059,7 +8309,29 @@ class TerminalManager {
       return;
     }
     const answer = res.ok ? await res.json().catch(() => null) : null;
+    this.forgetSignedOutPerson();
     window.location.assign(this.signOutDestination(answer?.redirect));
+  }
+
+  // What the page keeps of the person in this browser and gets again from the
+  // server, or can do without: the recent messages, the record of sessions,
+  // the offline copy of the settings, the palette's recent list and the order
+  // of the tabs. The old lists and settings that are not moved to a person yet
+  // stay: this browser holds their only copy.
+  forgetSignedOutPerson() {
+    this.sessionRegistry?.clear();
+    for (const [area, key] of [
+      ["sessionStorage", window.ComposeSheet?.COMPOSE_HISTORY_STORAGE_KEY],
+      ["localStorage", window.SettingsStore?.SETTINGS_CACHE_STORAGE_KEY],
+      ["localStorage", window.PaletteProviders?.PALETTE_MRU_KEY],
+      ["localStorage", window.ToolbarLayout?.TAB_ORDER_STORAGE_KEY],
+    ]) {
+      try {
+        if (key) window[area].removeItem(key);
+      } catch {
+        // Storage is not available: nothing is kept there either.
+      }
+    }
   }
 
   signOutDestination(redirect) {
@@ -9828,6 +10100,10 @@ class TerminalManager {
         this.switchTo(sessionId);
         break;
       case "attach":
+        if (window.AccessDenied?.callerAccountOff?.()) {
+          this.explainAccountOff();
+          break;
+        }
         // A double click must not mount the session twice (the Agents
         // panel shares this guard).
         this.sessionAttachesInFlight ||= new Set();
@@ -10068,7 +10344,14 @@ class TerminalManager {
     const list = document.getElementById("sessions-list");
     if (!list) return;
     list.innerHTML = "<div class='task-item'>Loading sessions…</div>";
+    // The sentence of a refusal that explains itself stands alone.
+    let explained = false;
     try {
+      if (window.AccessDenied?.callerAccountOff?.()) {
+        // The refusal the server would give, unasked.
+        explained = true;
+        throw new Error(window.AccessDenied.accountOffNotice().body);
+      }
       const operatorsPromise = this.fetchOperatorCatalog();
       const res = await fetch("/api/terminals", {
         headers: { "x-deckterm-client-id": this.clientInstanceId },
@@ -10076,8 +10359,12 @@ class TerminalManager {
       if (!res.ok) {
         // The refusal in plain words (web/access-denied.js), not "HTTP 403".
         const body = await res.json().catch(() => null);
+        const { status } = res;
+        explained = Boolean(
+          window.AccessDenied?.describeAccessDenied?.(body, { status }),
+        );
         throw new Error(
-          window.AccessDenied?.refusalText?.(body, { status: res.status }) ||
+          window.AccessDenied?.refusalText?.(body, { status }) ||
             `HTTP ${res.status}`,
         );
       }
@@ -10207,7 +10494,7 @@ class TerminalManager {
       this.updateSessionTerminationCountdowns();
       return "rows";
     } catch (err) {
-      list.innerHTML = `<div class='task-item'>Failed to load sessions: ${this.escapeHtml(err?.message)}</div>`;
+      list.innerHTML = `<div class='task-item'>${explained ? "" : "Failed to load sessions: "}${this.escapeHtml(err?.message)}</div>`;
       return "error";
     }
   }
@@ -10359,9 +10646,12 @@ class TerminalManager {
   // settings store. Flush-before-flag: only after the debounced PUT resolves do
   // we record `settings.migratedV1`, so the migrated values can't be lost if the
   // tab closes mid-flight. Idempotent (the migration helper no-ops when flagged).
+  // The old keys belong to one person, as the old lists do (importBrowserLists):
+  // nothing runs before an answer has named whose settings these are, and the
+  // keys are removed once they were saved or this person's were moved before.
   async runSettingsMigration() {
     if (
-      !this.settingsStore ||
+      !this.settingsStore?.owner ||
       !window.SettingsMigration?.migrateLegacySettings
     ) {
       return;
@@ -10381,11 +10671,15 @@ class TerminalManager {
       }
       return;
     }
+    const owner = this.settingsStore.owner;
     const result = window.SettingsMigration.migrateLegacySettings(
       storage,
       this.settingsStore,
       schema,
     );
+    const removeOldKeys = () =>
+      window.SettingsMigration.removeLegacySettings?.(storage);
+    if (result.alreadyMigrated) removeOldKeys();
     if (
       result.alreadyMigrated &&
       !deprecated.migrated.length &&
@@ -10398,6 +10692,15 @@ class TerminalManager {
       // remotely without the values it certifies.
       if (!result.alreadyMigrated) this.settingsStore.set(flagKey, true);
       await this.settingsStore.flush();
+      // A flush can resolve without having saved them (a turned-off account, a
+      // store that was emptied meanwhile), so the server is asked. The
+      // function runs only on its answer; without one nothing is confirmed.
+      let confirmed = false;
+      await this.settingsStore.refresh(flagKey, (_local, server) => {
+        confirmed = server === true;
+        return server;
+      });
+      if (confirmed && this.settingsStore.owner === owner) removeOldKeys();
     } catch {
       // A failed flush leaves the flag unset; the next load+migration retries.
     }
@@ -10461,6 +10764,43 @@ class TerminalManager {
       body: "This browser is now signed in as another person, or your account was changed since this page opened, so this page no longer saves your changes. Reload the page to go on.",
       actions: [{ label: "Reload", run: () => window.location.reload() }],
     });
+  }
+
+  // The first settings load had no answer, and what the page showed until now
+  // is not known to be of the person whom the server names (web/settings-store.js:
+  // this browser's copy was made for somebody else, or there was none). The
+  // page takes over the new values, as at its start; only an editor tab with
+  // unsaved changes stays. Nothing here is a change to save. `dropped` names
+  // the settings changed meanwhile and not saved: the person is told once. The
+  // "seen" marks do not count, the page sets them by itself.
+  showReplacedSettings(dropped = []) {
+    this._attentionSeen = null;
+    this.setDirectoryValue("", { force: true, persist: false });
+    // No sound is played as a sample.
+    this.notificationSettingsInitialized = false;
+    this.settingsRuntime?.applyAll();
+    this.notificationSettingsInitialized = true;
+    const cwd = this.terminals.get(this.activeId)?.cwd;
+    if (cwd) this.setDirectoryValue(cwd, { force: true, persist: false });
+    // It shows the current and the recent folders (nothing while it is hidden).
+    void this.refreshWorkspaceLauncher();
+    this.settingsManager?.renderList?.();
+    if (this.editorTabs) {
+      const unsaved = this.editorTabs.model.state.tabs.filter((tab) =>
+        this.editorTabHandles?.get(window.EditorTabs.tabKey(tab))?.isDirty?.(),
+      );
+      this.setRestoredEditorTabs({ tabs: unsaved, activeKey: null });
+    }
+    this.ideShell?.applyMode();
+    void this.restoreEditorTabs();
+    if (dropped.some((key) => key !== "attention.seen")) {
+      this.notify({
+        key: "settings-replaced",
+        kind: "warning",
+        title: "Some changes were not saved",
+        body: "Your settings were read from the server just now, and changes made before that were not saved.",
+      });
+    }
   }
 
   // The server refused a settings write because this person's store is full
@@ -10666,10 +11006,11 @@ class TerminalManager {
 
   // Side effect for files.defaultCwd. A path value used purely as a navigation
   // default — NOT trusted as authorized (Codex #4); the backend file gates still
-  // apply on the resulting loadDir. Only restores a non-empty stored value.
+  // apply on the resulting loadDir. Only restores a non-empty stored value, and
+  // never saves it again: it comes from the store.
   applyDefaultCwd(value) {
     const dir = typeof value === "string" ? value : "";
-    if (dir) this.setDirectoryValue(dir, { force: true });
+    if (dir) this.setDirectoryValue(dir, { force: true, persist: false });
   }
 
   // Side effect for editor.autosave ("off"|"1000"|"5000"). Live-updates every
@@ -10859,6 +11200,7 @@ class TerminalManager {
         ? document.activeElement
         : null;
     this.closeToolsSheet();
+    if (window.AccessDenied?.callerAccountOff?.()) return this.explainAccountOff();
     // IDE mode: open as an editor tab (singleton, pinned). SurfaceWindow is NOT
     // used — the tab IS the settings UI. (Codex fix 7: single UI per mode.)
     if (this.isIdeModeActive() && this.editorTabs) {
@@ -11130,54 +11472,54 @@ class TerminalManager {
     const options = {
       root,
       fetchSummary: ({ signal } = {}) =>
-        fetch("/api/host/summary", { signal: hostMonitorSignal(signal) }),
+        hostMonitorFetch("/api/host/summary", { signal: hostMonitorSignal(signal) }),
       fetchHistory: (keys, rangeS, { signal } = {}) =>
-        fetch(
+        hostMonitorFetch(
           `/api/host/history?keys=${keys.map(encodeURIComponent).join(",")}&rangeS=${rangeS}`,
           { signal: hostMonitorSignal(signal) },
         ),
       fetchHistorySpan: (keys, fromS, toS, { signal } = {}) =>
-        fetch(
+        hostMonitorFetch(
           `/api/host/history?keys=${keys.map(encodeURIComponent).join(",")}&fromS=${fromS}&toS=${toS}`,
           { signal: hostMonitorSignal(signal) },
         ),
       fetchRuns: (rangeS, { signal } = {}) =>
-        fetch(`/api/host/runs?rangeS=${rangeS}`, {
+        hostMonitorFetch(`/api/host/runs?rangeS=${rangeS}`, {
           signal: hostMonitorSignal(signal),
         }),
       fetchRun: (ref, { signal } = {}) =>
-        fetch(`/api/host/run?ref=${encodeURIComponent(ref)}`, {
+        hostMonitorFetch(`/api/host/run?ref=${encodeURIComponent(ref)}`, {
           signal: hostMonitorSignal(signal),
         }),
       fetchReads: ({ signal } = {}) =>
-        fetch("/api/host/reads", { signal: hostMonitorSignal(signal) }),
+        hostMonitorFetch("/api/host/reads", { signal: hostMonitorSignal(signal) }),
       fetchReadsWindow: (fromS, toS, { signal } = {}) =>
-        fetch(`/api/host/reads?fromS=${fromS}&toS=${toS}`, {
+        hostMonitorFetch(`/api/host/reads?fromS=${fromS}&toS=${toS}`, {
           signal: hostMonitorSignal(signal),
         }),
       fetchEvents: (rangeS, { signal } = {}) =>
-        fetch(`/api/host/events?rangeS=${rangeS}`, {
+        hostMonitorFetch(`/api/host/events?rangeS=${rangeS}`, {
           signal: hostMonitorSignal(signal),
         }),
       fetchEnergy: (edges, cards, { signal } = {}) =>
-        fetch(`/api/host/energy?edges=${edges.join(",")}&cards=${cards.join(",")}`, {
+        hostMonitorFetch(`/api/host/energy?edges=${edges.join(",")}&cards=${cards.join(",")}`, {
           signal: hostMonitorSignal(signal),
         }),
       fetchServices: ({ signal } = {}) =>
-        fetch("/api/host/services", { signal: hostMonitorSignal(signal) }),
+        hostMonitorFetch("/api/host/services", { signal: hostMonitorSignal(signal) }),
       fetchService: (name, { signal } = {}) =>
-        fetch(`/api/host/service?name=${encodeURIComponent(name)}`, {
+        hostMonitorFetch(`/api/host/service?name=${encodeURIComponent(name)}`, {
           signal: hostMonitorSignal(signal),
         }),
       postServicePreview: (name) =>
-        fetch("/api/host/services/preview", {
+        hostMonitorFetch("/api/host/services/preview", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ name }),
           signal: hostMonitorSignal(),
         }),
       postServiceAct: ({ name, verb, preview }) =>
-        fetch("/api/host/services/act", {
+        hostMonitorFetch("/api/host/services/act", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ name, verb, preview }),
@@ -11202,7 +11544,7 @@ class TerminalManager {
           ],
         }),
       postQuiet: (quiet) =>
-        fetch("/api/host/quiet", {
+        hostMonitorFetch("/api/host/quiet", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ quiet }),
@@ -14308,6 +14650,12 @@ class TerminalManager {
 
   async ensureCommandPaletteGitContext(cwd) {
     const nextCwd = String(cwd || "").trim();
+    // The person's account is turned off: nothing is asked, and no branch from
+    // before is offered.
+    if (window.AccessDenied?.callerAccountOff?.()) {
+      this.commandPaletteGitCache.clear();
+      return { isGitRepo: false, gitBranches: [], currentGitBranch: "" };
+    }
     // A good answer, or "not a repository", is kept for a short time only,
     // so new branches appear; a failed one is never kept, so the next open
     // asks again.
@@ -14372,6 +14720,11 @@ class TerminalManager {
     const nextCwd = String(cwd || "").trim();
     const empty = { files: [], truncated: false, fetchedAt: 0 };
     if (!nextCwd) return empty;
+    // As for the branches above.
+    if (window.AccessDenied?.callerAccountOff?.()) {
+      this.commandPaletteTreeCache.clear();
+      return empty;
+    }
 
     const cached = this.commandPaletteTreeCache.get(nextCwd);
     if (cached && Date.now() - cached.fetchedAt < COMMAND_PALETTE_TREE_TTL_MS) {
@@ -14868,6 +15221,7 @@ class TerminalManager {
             terminal.agentStatus = next.agentStatus ?? null;
             // The server's state of this terminal has arrived (look slice
             // 15: until then its tab's state is being learnt, not changing).
+            const moved = Boolean(terminal.telemetrySeen);
             terminal.telemetrySeen = true;
             // The "needs you" card (needs-you-card.js) and the question this
             // page already answered, kept only while the agent still waits.
@@ -14917,7 +15271,7 @@ class TerminalManager {
               clientCwdUpdatedAt: terminal.cwdUpdatedAt || 0,
               requestStartedAt,
             });
-            if (liveCwd) this.applyLiveCwd(id, liveCwd);
+            if (liveCwd) this.applyLiveCwd(id, liveCwd, { moved });
           },
         });
         this.updateLinkedViewButton();
@@ -15650,7 +16004,10 @@ class TerminalManager {
     );
   }
 
-  updateAppBadge(count) {
+  // As in the page title, nobody is counted while the person's account is
+  // turned off.
+  updateAppBadge(waiting) {
+    const count = window.AccessDenied?.callerAccountOff?.() ? 0 : waiting;
     if (this._appBadgeCount === count) return;
     this._appBadgeCount = count;
     try {
@@ -15862,9 +16219,16 @@ class TerminalManager {
       if (!cwd) return false;
       // Under tmux the server's pane cwd is authoritative; a stray OSC 7 in
       // the output (forgeable by anything printed) is swallowed.
-      const backendMode = this.terminals.get(id)?.backendMode || null;
-      if (window.LiveCwd?.acceptsOsc7Cwd?.(backendMode) === false) return true;
-      this.applyLiveCwd(id, cwd, { source: "osc7" });
+      const t = this.terminals.get(id);
+      if (window.LiveCwd?.acceptsOsc7Cwd?.(t?.backendMode || null) === false)
+        return true;
+      // Old output that the server sends again (marked until it is parsed,
+      // see handleReconnectLifecycle) names old folders, also after the
+      // server's first answer.
+      this.applyLiveCwd(id, cwd, {
+        source: "osc7",
+        moved: Boolean(t?.telemetrySeen) && !t?.clipboardReplaying,
+      });
       if (DEBUG) dbg("osc7 cwd", { id, cwd });
       return true;
     });
@@ -15876,7 +16240,9 @@ class TerminalManager {
   // the active terminal's working-directory field and the Files/Git surfaces
   // (planLiveCwdAdoption): OSC 7 is forgeable by printed output. The field
   // keeps a draft the user is editing (setDirectoryValue's draft lock).
-  applyLiveCwd(id, cwd, { source = "server" } = {}) {
+  // moved: false while this page is only learning where the shell already was
+  // (before and at the first answer of the server): that is no recent folder.
+  applyLiveCwd(id, cwd, { source = "server", moved = true } = {}) {
     const t = this.terminals.get(id);
     if (!t || t.disposed || typeof cwd !== "string" || !cwd) return false;
     const previousCwd = t.cwd;
@@ -15886,7 +16252,7 @@ class TerminalManager {
     const active = Boolean(t.workspaceId) && this.activeId === id;
     if (active) {
       this.updateWorkspaceLabel(t.workspaceId, cwd);
-      this.rememberWorkspaceById(t.workspaceId, cwd);
+      if (moved) this.rememberWorkspaceById(t.workspaceId, cwd);
     }
     t.cwdIsLive = true;
     const plan = this.planLiveCwdSurfaces({
@@ -16783,6 +17149,10 @@ class TerminalManager {
       // an already-open view is known here.
       await this.waitForBootstrap?.();
       await this.waitForFontMetrics?.();
+      if (window.AccessDenied?.callerAccountOff?.()) {
+        this.explainAccountOff();
+        return false;
+      }
       const { cols, rows } = this.estimateInitialTerminalSize(false);
       let res;
       let body = {};
@@ -17004,6 +17374,10 @@ class TerminalManager {
       isLocallyOpen: false,
     });
     if (action?.kind !== "attach") return false;
+    if (window.AccessDenied?.callerAccountOff?.()) {
+      this.explainAccountOff();
+      return false;
+    }
     // A double click must not mount the session twice (the Sessions sheet
     // shares this guard).
     this.sessionAttachesInFlight ||= new Set();
@@ -17059,6 +17433,10 @@ class TerminalManager {
   async openSessionFromDeepLink(rawId) {
     const id = window.AgentOverview?.sessionIdFromDeepLink?.(rawId);
     if (!id) return false;
+    if (window.AccessDenied?.callerAccountOff?.()) {
+      this.explainAccountOff();
+      return false;
+    }
     try {
       const res = await fetch("/api/terminals", {
         headers: { "x-deckterm-client-id": this.clientInstanceId },
@@ -17356,7 +17734,10 @@ class TerminalManager {
     // viewport (A4a).
     platformDetector.onChange(() => this.reconcileSurfaceWindowsForViewport());
     void this.settingsReady.then(async () => {
-      window.IdeShell.migrateLayoutState(this.settingsStore);
+      // The version stamp and the empty tab list it seeds are written only
+      // over settings whose owner is known; the next page load does it else.
+      if (this.settingsStore?.owner)
+        window.IdeShell.migrateLayoutState(this.settingsStore);
       // The Explorer can restore directly into a detached floating window on
       // reload, so the surface-window manager must exist BEFORE applyMode() runs
       // enterIde(). ensureSurfaceWindowManager no-ops off-desktop / when absent.
@@ -17422,11 +17803,14 @@ class TerminalManager {
       // Persist descriptors only (never content). Debounced via settingsStore.
       // Also notify the SCM History view so file-scoped (6b) history follows the
       // active editor file when the active tab changes.
+      // Restoring is not a change: tabs that could not be opened again while
+      // the server was away must not be saved as closed.
       onChange: (state) => {
-        this.settingsStore?.set(
-          window.EditorTabs.EDITOR_TABS_KEY,
-          window.EditorTabs.serializeTabs(state),
-        );
+        if (!this.restoringEditorTabs)
+          this.settingsStore?.set(
+            window.EditorTabs.EDITOR_TABS_KEY,
+            window.EditorTabs.serializeTabs(state),
+          );
         this.scmView?.onActiveFileChanged?.();
       },
     });
@@ -17821,7 +18205,13 @@ class TerminalManager {
   // (deleted / moved / unauthorized) is SILENTLY dropped. Only runs in IDE mode
   // (the editor area must exist); terminal mode leaves the descriptors persisted.
   async restoreEditorTabs() {
+    // First of all: every call makes an older restore stale, also one that
+    // then has nothing to do.
+    const restore = (this.editorTabsRestore = {});
     if (!this.editorTabs || !this.isIdeModeActive()) return;
+    // The person's account is turned off: no file can be read, and Settings,
+    // which the page closed then (closeOpenSettings), must not come back.
+    if (window.AccessDenied?.callerAccountOff?.()) return;
     const raw = this.settingsStore?.get(
       window.EditorTabs.EDITOR_TABS_KEY,
       null,
@@ -17832,7 +18222,24 @@ class TerminalManager {
       restored,
       (tab) => this.canReopenTab(tab),
     );
-    this.editorTabs.restoreState(survived);
+    // A later restore has begun meanwhile: its settings count.
+    if (this.editorTabsRestore !== restore) return;
+    if (window.AccessDenied?.callerAccountOff?.()) return; // since then
+    // A tab opened while the server was asked stays, after the restored ones.
+    const { tabKey } = window.EditorTabs;
+    const keys = new Set(survived.tabs.map(tabKey));
+    const open = this.editorTabs.model.state.tabs.filter((tab) => !keys.has(tabKey(tab)));
+    this.setRestoredEditorTabs({ ...survived, tabs: [...survived.tabs, ...open] });
+  }
+
+  // The model tells its hook at once, so the mark covers this one call.
+  setRestoredEditorTabs(state) {
+    this.restoringEditorTabs = true;
+    try {
+      this.editorTabs.restoreState(state);
+    } finally {
+      this.restoringEditorTabs = false;
+    }
   }
 
   // Probe whether a persisted tab can still be opened through the capability
@@ -18246,6 +18653,7 @@ class TerminalManager {
 
   async openFileExplorer() {
     if (!this.fileExplorer) return null;
+    if (window.AccessDenied?.callerAccountOff?.()) return this.explainAccountOff();
 
     const { workspaceId, cwd } = this.getActiveWorkspaceContext();
     if (!workspaceId) return null;
@@ -18301,6 +18709,7 @@ class TerminalManager {
   }
 
   async openGitPanel() {
+    if (window.AccessDenied?.callerAccountOff?.()) return this.explainAccountOff();
     const { cwd } = this.getActiveWorkspaceContext();
     if (!cwd) return null;
 
@@ -18647,6 +19056,9 @@ class TerminalManager {
         }
         return;
       }
+      // Nothing to reconnect: the registry keeps only what the server lists
+      // for this person (nothing, for an empty list).
+      if (res.ok) this.sessionRegistry.cleanup(serverTerminals.map((t) => t?.id));
     } catch (err) {
       console.error("Failed to check existing terminals:", err);
     }
@@ -18783,6 +19195,7 @@ class TerminalManager {
       getReconnectBehavior: () => this.reconnectBehavior,
       isCompanySignIn: () => this.companySignIn,
       isEdgeSignIn: () => this.edgeSignIn,
+      onAccountOff: () => this.noteAccountRefused(),
     });
 
     const inputState = this.createInputState();
@@ -20599,6 +21012,13 @@ class TerminalManager {
       // is dropped (web/terminal-clipboard.js) until "ready" below. Each
       // replay is numbered, so an older replay's end cannot clear this one.
       window.TerminalClipboard?.beginReplay(t);
+      // The replay clears the scrollback and writes it again: a reader who
+      // scrolled back is put back at "ready", as far from the end as before.
+      // Touch devices go to the prompt instead (the layout sync below).
+      const view = t.terminal?.buffer?.active;
+      if (view && !platformDetector.hasTouch) {
+        t.replayLinesFromEnd ||= view.baseY - view.viewportY;
+      }
       t.awaitingReconnectReady = true;
       t.connectionStatus = "reconnecting";
       if (id === this.activeId) {
@@ -20621,6 +21041,15 @@ class TerminalManager {
 
     if (message.phase === "ready") {
       t.awaitingReconnectReady = false;
+      const linesFromEnd = t.replayLinesFromEnd;
+      if (linesFromEnd > 0) {
+        t.replayLinesFromEnd = 0;
+        t.terminal.write("", () => {
+          if (t.disposed) return;
+          const end = t.terminal.buffer.active.baseY;
+          t.terminal.scrollToLine(Math.max(0, end - linesFromEnd));
+        });
+      }
       if (t.clipboardReplaying) {
         // xterm.js parses written output later; the callback of an empty
         // write runs once everything written before it (the replay) is
@@ -21048,6 +21477,7 @@ class TerminalManager {
           getReconnectBehavior: () => this.reconnectBehavior,
           isCompanySignIn: () => this.companySignIn,
           isEdgeSignIn: () => this.edgeSignIn,
+          onAccountOff: () => this.noteAccountRefused(),
         },
       );
 
@@ -21207,6 +21637,10 @@ class TerminalManager {
     if (!this.activeId) return;
     const active = this.getActiveTerminal();
     if (!this.canCreateLinkedView(active)) return;
+    if (window.AccessDenied?.callerAccountOff?.()) {
+      this.explainAccountOff();
+      return;
+    }
 
     let status = 0;
     let payload = null;
@@ -21684,12 +22118,18 @@ class TerminalManager {
     if (t?.workspaceId && t.cwd) {
       // A live cwd (the shell's `cd`) is shown but not saved as the default,
       // and one known to be outside the allowed roots stays out of the field
-      // (New terminal would only get a 403 there).
+      // (New terminal would only get a 403 there). While the page starts it
+      // opens or restores terminals by itself: nobody chose their folders, so
+      // none is saved, neither as the default nor as a recent one.
+      const chosen = !this.bootstrapPending;
       if (this.isCwdInAllowedRoots(t.cwd) !== false) {
-        this.setDirectoryValue(t.cwd, { force: true, persist: !t.cwdIsLive });
+        this.setDirectoryValue(t.cwd, {
+          force: true,
+          persist: chosen && !t.cwdIsLive,
+        });
       }
       this.updateWorkspaceLabel(t.workspaceId, t.cwd);
-      this.rememberWorkspaceById(t.workspaceId, t.cwd);
+      if (chosen) this.rememberWorkspaceById(t.workspaceId, t.cwd);
     }
     if (DEBUG) {
       dbg("activateTerminal", {
@@ -21848,6 +22288,7 @@ class TerminalManager {
   // Asks the server to end a closed terminal's session later, and says what
   // came of it (session-actions.js: closeRequestOutcome, planCloseNotice).
   async scheduleTerminalClose(id, { label, canUndo }) {
+    if (window.AccessDenied?.callerAccountOff?.()) return this.explainAccountOff();
     let status = 0;
     let result = null;
     try {
@@ -21948,6 +22389,10 @@ class TerminalManager {
     this.closeUndoBatch = null;
     window.ToastService?.dismiss?.("session-close");
     if (!batch?.entries?.length) return;
+    if (window.AccessDenied?.callerAccountOff?.()) {
+      this.explainAccountOff();
+      return;
+    }
     let focusId = null;
     for (const entry of batch.entries) {
       if (this.terminals.has(entry.id)) continue;
@@ -22261,6 +22706,9 @@ class TerminalManager {
         document,
         storage,
         legacyStorage,
+        // A page whose browser is signed in as somebody else now shows none.
+        historyOwner: () =>
+          this.settingsStore?.ownerChanged ? null : this.settingsStore?.owner,
         intro: window.FeatureGuide?.PANEL_INTROS?.compose || "",
         // Photos upload like a desktop image paste (web/image-upload.js);
         // one that fails is announced through the toast service.

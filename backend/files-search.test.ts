@@ -145,6 +145,16 @@ test("happy path: returns grouped matches with line numbers from in-root files",
   expect(deep.line).toBe(2);
 });
 
+test("a plain file given as the folder of a search is refused with a sentence, not a server error", async () => {
+  const file = join(allowedRoot, "hit.txt");
+  const res = await search({ cwd: file, query: "NEEDLE_MARKER", requestId: 7 });
+  expect(res.status).toBe(400);
+  expect(await res.json()).toEqual({
+    error: `${file} is a file, not a folder`,
+    requestId: 7,
+  });
+});
+
 test("path escape: a cwd outside every allowed root is denied (403)", async () => {
   const res = await search({ cwd: outsideDir, query: "NEEDLE_MARKER" });
   expect(res.status).toBe(403);

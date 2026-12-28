@@ -16,9 +16,15 @@ function response(body, ok = true) {
 
 // `existingKey`: the browser already holds a subscription made for this
 // server key (bytes); `permission`: the notification permission at start;
-// `subscribeFailures`: how many subscribe() calls reject first.
+// `subscribeFailures`: how many subscribe() calls reject first; `conflict`:
+// the server answers that the subscription is another account's; `onDelete`:
+// answers the DELETE instead of the harness.
+// `onUnsubscribe`: answers the unsubscribe() of the existing subscription.
 function createHarness({
+  onUnsubscribe = null,
   postOk = true,
+  conflict = false,
+  onDelete = null,
   config = null,
   configStatus = 200,
   existingKey = null,
@@ -51,6 +57,7 @@ function createHarness({
         toJSON: () => ({ endpoint: "https://push.example.test/old-device" }),
         unsubscribe: async () => {
           unsubscribeCalls += 1;
+          if (onUnsubscribe) return onUnsubscribe();
           currentSubscription = null;
           return true;
         },
@@ -85,6 +92,14 @@ function createHarness({
   }
   const fetchImpl = async (url, options = {}) => {
     calls.push([url, options.method || "GET", options.body || null]);
+    if (options.method === "POST" && conflict) {
+      return {
+        ok: false,
+        status: 409,
+        json: async () => ({ error: "not yours", reason: "endpoint_conflict" }),
+      };
+    }
+    if (options.method === "DELETE" && onDelete) return onDelete();
     if (options.method === "POST") {
       return response(postOk ? { ok: true } : { error: "save failed" }, postOk);
     }
@@ -288,6 +303,218 @@ describe("PushNotificationManager", () => {
     expect(harness.unsubscribeCalls).toBe(1);
     expect(harness.manager.hasActiveSubscription()).toBe(false);
     expect(harness.manager.getStatus().state).toBe("error");
+  });
+
+  test("a subscription of another account is given up at start: off, without an error, ready to be switched on", async () => {
+    const harness = createHarness({
+      existingKey: Buffer.alloc(65, 7),
+      permission: "granted",
+      conflict: true,
+    });
+    const status = await harness.manager.initialize();
+    expect(harness.unsubscribeCalls).toBe(1);
+    // The other account's row is not this person's to delete.
+    expect(harness.calls.some((call) => call[1] === "DELETE")).toBe(false);
+    expect(status).toMatchObject({ state: "ready", enabled: false, busy: false });
+    expect(status.description).not.toContain("not yours");
+    expect(harness.manager.hasActiveSubscription()).toBe(false);
+    // Nothing subscribes this person without a press, now or on the next load.
+    expect(harness.storage.has("deckterm.push.renewPending")).toBe(false);
+    expect((await harness.load().initialize()).state).toBe("ready");
+    expect(harness.subscribeCalls).toBe(0);
+  });
+
+  test("a subscription of another account that the browser does not give up is shown as an error, not as off", async () => {
+    for (const onUnsubscribe of [
+      async () => false,
+      async () => {
+        throw new Error("push service away");
+      },
+    ]) {
+      const harness = createHarness({
+        existingKey: Buffer.alloc(65, 7),
+        permission: "granted",
+        conflict: true,
+        onUnsubscribe,
+      });
+      harness.storage.set("deckterm.push.renewPending", "1");
+      const status = await harness.manager.initialize();
+      expect(harness.unsubscribeCalls).toBe(1);
+      expect(status).toMatchObject({ state: "error", enabled: true, description: "not yours" });
+      expect(harness.manager.hasActiveSubscription()).toBe(true);
+      expect(harness.storage.get("deckterm.push.renewPending")).toBe("1");
+      // The next page load tries again.
+      await harness.load().initialize();
+      expect(harness.unsubscribeCalls).toBe(2);
+    }
+  });
+
+  test("any other refused save at start keeps the subscription and says so", async () => {
+    const harness = createHarness({
+      existingKey: Buffer.alloc(65, 7),
+      permission: "granted",
+      postOk: false,
+    });
+    const status = await harness.manager.initialize();
+    expect(harness.unsubscribeCalls).toBe(0);
+    expect(status).toMatchObject({ state: "error", enabled: true, description: "save failed" });
+  });
+
+  test("signing out switches push off on this device, and it stays off until a press", async () => {
+    const harness = createHarness();
+    await harness.manager.initialize();
+    await harness.manager.enable();
+    harness.calls.length = 0;
+    await harness.manager.disableForSignOut();
+    expect(harness.calls.map((call) => call[1])).toEqual(["DELETE"]);
+    expect(harness.unsubscribeCalls).toBe(1);
+    expect(harness.manager.hasActiveSubscription()).toBe(false);
+    expect(harness.storage.has("deckterm.push.renewPending")).toBe(false);
+  });
+
+  test("a renewal still owed is forgotten at sign-out", async () => {
+    const harness = createHarness({
+      existingKey: Buffer.alloc(65, 9),
+      permission: "granted",
+      subscribeFailures: 1,
+    });
+    await harness.manager.initialize();
+    expect(harness.storage.get("deckterm.push.renewPending")).toBe("1");
+    await harness.manager.disableForSignOut();
+    expect(harness.storage.has("deckterm.push.renewPending")).toBe(false);
+    expect((await harness.load().initialize()).state).toBe("ready");
+    expect(harness.subscribeCalls).toBe(1);
+  });
+
+  test("a server that does not answer, or refuses, never holds the sign-out", async () => {
+    for (const onDelete of [
+      () => new Promise(() => {}),
+      () => Promise.reject(new Error("offline")),
+      () => response({}, false),
+    ]) {
+      const harness = createHarness({ onDelete });
+      await harness.manager.initialize();
+      await harness.manager.enable();
+      const started = Date.now();
+      await harness.manager.disableForSignOut(20);
+      expect(Date.now() - started).toBeLessThan(1000);
+      expect(harness.storage.has("deckterm.push.renewPending")).toBe(false);
+    }
+  });
+
+  test("switching push off for a sign-out never rejects, whatever fails inside", async () => {
+    const fail = () => {
+      throw new Error("broken");
+    };
+    const names = Object.getOwnPropertyNames(PushNotificationManager.prototype).filter(
+      (name) => !["constructor", "disableForSignOut"].includes(name),
+    );
+    expect(names).toContain("disable");
+    const broken = createHarness().manager;
+    for (const name of names) broken[name] = fail;
+    expect(await broken.disableForSignOut(20)).toBeUndefined();
+    // Each one alone, so that the later ones are reached too.
+    for (const name of names) {
+      const { manager } = createHarness();
+      await manager.initialize();
+      manager[name] = fail;
+      expect(await manager.disableForSignOut(20)).toBeUndefined();
+    }
+    const listener = createHarness().manager;
+    listener.onChange = fail;
+    expect(await listener.disableForSignOut(20)).toBeUndefined();
+  });
+
+  test("signing out asks nothing where push cannot be used", async () => {
+    const off = createHarness({ config: { configured: false, publicKey: null } });
+    await off.manager.initialize();
+    off.calls.length = 0;
+    await off.manager.disableForSignOut();
+    expect(off.calls).toEqual([]);
+    const bare = new PushNotificationManager({ windowRef: {}, navigatorRef: {}, fetchImpl: async () => response({}) });
+    await bare.disableForSignOut();
+    expect(bare.getStatus().supported).toBe(false);
+  });
+
+  // The page's sign-out (web/app.js), with the server's answer to the logout.
+  async function signOutPage(answer, pushOff = null) {
+    const { COMPOSE_HISTORY_STORAGE_KEY } = require("./compose-sheet.js");
+    const { SETTINGS_CACHE_STORAGE_KEY } = require("./settings-store.js");
+    const { PALETTE_MRU_KEY } = require("./palette-providers.js");
+    const { TAB_ORDER_STORAGE_KEY } = require("./toolbar-layout.js");
+    const app = await Bun.file(new URL("./app.js", import.meta.url)).text();
+    const start = app.indexOf("  async signOut() {");
+    const source = app.slice(start, app.indexOf("\n  signOutDestination(", start));
+    const steps = [];
+    const area = (initial) => {
+      const map = new Map(Object.entries(initial));
+      return { map, removeItem: (key) => map.delete(key) };
+    };
+    const localStorage = area({
+      "deckterm.settings.cache.v1": "{}",
+      "deckterm-palette-mru": "{}",
+      "deckterm-saved-commands": "[]",
+      "deckterm-tab-order": "[]",
+    });
+    const sessionStorage = area({ "deckterm.compose.history.v1": "{}" });
+    const page = new Function("fetch", "window", `return new (class {\n${source}\n})();`)(
+      async (url) => {
+        steps.push(url);
+        return answer;
+      },
+      {
+        location: { assign: (to) => steps.push(to) },
+        localStorage,
+        sessionStorage,
+        ComposeSheet: { COMPOSE_HISTORY_STORAGE_KEY },
+        SettingsStore: { SETTINGS_CACHE_STORAGE_KEY },
+        PaletteProviders: { PALETTE_MRU_KEY },
+        ToolbarLayout: { TAB_ORDER_STORAGE_KEY },
+      },
+    );
+    page.pushNotifications = {
+      disableForSignOut: pushOff || (async () => {
+        await Bun.sleep(1);
+        steps.push("push off");
+      }),
+    };
+    page.sessionRegistry = { clear: () => steps.push("registry cleared") };
+    page.notify = () => steps.push("notice");
+    page.signOutDestination = (to) => to || "/auth/signed-out";
+    await page.signOut();
+    return { steps, local: [...localStorage.map.keys()], session: [...sessionStorage.map.keys()] };
+  }
+
+  test("the page's sign-out switches push off first and forgets the person's things in the browser", async () => {
+    for (const answer of [
+      { ok: true, status: 200, json: async () => ({ redirect: "/auth/signed-out" }) },
+      { ok: false, status: 401, json: async () => ({}) },
+    ]) {
+      const { steps, local, session } = await signOutPage(answer);
+      expect(steps).toEqual(["push off", "/api/auth/logout", "registry cleared", "/auth/signed-out"]);
+      expect(session).toEqual([]);
+      // Kept: the only copy of what is not in the person's settings yet.
+      expect(local).toEqual(["deckterm-saved-commands"]);
+    }
+  });
+
+  test("a failure to switch push off does not stop the sign-out", async () => {
+    for (const pushOff of [
+      () => {
+        throw new Error("broken");
+      },
+      () => Promise.reject(new Error("broken")),
+    ]) {
+      const { steps } = await signOutPage({ ok: true, status: 200, json: async () => ({}) }, pushOff);
+      expect(steps).toEqual(["/api/auth/logout", "registry cleared", "/auth/signed-out"]);
+    }
+  });
+
+  test("a sign-out that did not work forgets nothing", async () => {
+    const { steps, local, session } = await signOutPage({ ok: false, status: 503 });
+    expect(steps).toEqual(["push off", "/api/auth/logout", "notice"]);
+    expect(session).toHaveLength(1);
+    expect(local).toHaveLength(4);
   });
 
   test("an account without push rights is unavailable without touching the service worker", async () => {

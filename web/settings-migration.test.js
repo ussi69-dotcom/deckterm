@@ -2,8 +2,11 @@ const { test, expect } = require("bun:test");
 const {
   migrateLegacySettings,
   migrateDeprecatedStoreSettings,
+  removeLegacySettings,
   LEGACY_KEY_MAP,
 } = require("./settings-migration.js");
+const SettingsMigration = require("./settings-migration.js");
+const { createSettingsStore } = require("./settings-store.js");
 
 // Minimal schema covering every canonical target so coerceValue resolves types.
 const SCHEMA = [
@@ -251,4 +254,155 @@ test("effective-control safety migration is one-time and retains safe historic v
   expect(second.activationMarked).toBe(false);
   expect(store.get("terminal.scrollbackLimit")).toBe(2000);
   expect(store.get("workspace.confirmDestructive")).toBe(false);
+});
+
+// The page's part (web/app.js runSettingsMigration), over the real store.
+const OLD_KEYS = {
+  "opencode-font-size": "20",
+  "opencode-web-dir": "/work/ann",
+};
+
+// One browser and the server's settings per person. visit(who) is a page load
+// as that person; failGet and failPut make the server answer 503.
+function sharedBrowser(old = OLD_KEYS) {
+  const storage = fakeStorage({ ...old, other: "kept" });
+  const people = {};
+  const puts = [];
+  // `prepare` gets the loaded store and `as(name)`, which signs another
+  // person in; `failReread` fails every read after the page's first.
+  const visit = async (who, { failGet = false, failPut = false, failReread = false, prepare = null } = {}) => {
+    let reads = 0;
+    const as = (name) => {
+      who = name;
+      people[who] ||= {};
+    };
+    as(who);
+    const store = createSettingsStore({
+      storage,
+      scheduler: { schedule: () => 1, cancel() {} },
+      fetchImpl: async (_url, options = {}) => {
+        const put = options.method === "PUT";
+        if (!put) reads += 1;
+        const mine = people[who];
+        if (put ? failPut : failGet || (failReread && reads > 1)) return new Response("{}", { status: 503 });
+        if (put) {
+          puts.push(who);
+          Object.assign(mine, JSON.parse(options.body).settings);
+        }
+        return new Response(JSON.stringify({ settings: { ...mine }, owner: `tag-${who}` }));
+      },
+    });
+    const app = await Bun.file(new URL("./app.js", import.meta.url)).text();
+    const start = app.indexOf("  async runSettingsMigration() {");
+    const source = app.slice(start, app.indexOf("\n  }\n", start) + 4);
+    const page = new Function("window", "localStorage", `return ({\n${source}\n});`)(
+      { SettingsMigration, SettingsSchema: { SETTINGS_SCHEMA: SCHEMA } },
+      storage,
+    );
+    page.settingsStore = store;
+    await store.load();
+    prepare?.(store, as);
+    await page.runSettingsMigration();
+    return store;
+  };
+  const oldKeys = () => Object.keys(LEGACY_KEY_MAP).filter((key) => storage.getItem(key) !== null);
+  return { storage, people, puts, visit, oldKeys };
+}
+
+test("removeLegacySettings removes the old keys and nothing else, and survives a broken storage", () => {
+  const storage = fakeStorage({ ...OLD_KEYS, other: "kept" });
+  removeLegacySettings(storage);
+  expect(storage._data).toEqual({ other: "kept" });
+  removeLegacySettings(null);
+  removeLegacySettings({
+    removeItem() {
+      throw new Error("denied");
+    },
+  });
+});
+
+test("the browser's old settings go to one person: once saved they are removed", async () => {
+  const browser = sharedBrowser();
+  await browser.visit("ann");
+  expect(browser.people.ann).toMatchObject({
+    "terminal.fontSize": 20,
+    "files.defaultCwd": "/work/ann",
+    "settings.migratedV1": true,
+  });
+  expect(browser.oldKeys()).toEqual([]);
+  expect(browser.storage.getItem("other")).toBe("kept");
+  const ben = await browser.visit("ben");
+  expect(ben.get("files.defaultCwd")).toBeUndefined();
+  expect(browser.people.ben).not.toHaveProperty("files.defaultCwd");
+  expect(browser.people.ben).not.toHaveProperty("terminal.fontSize");
+});
+
+test("a person whose settings were moved before: the old keys are removed, not read", async () => {
+  const browser = sharedBrowser();
+  browser.people.ann = { "settings.migratedV1": true, "settings.effectiveControlsV1": true };
+  await browser.visit("ann");
+  expect(browser.oldKeys()).toEqual([]);
+  expect(browser.puts).toEqual([]);
+  expect(browser.people.ann).not.toHaveProperty("files.defaultCwd");
+});
+
+test("while no answer has named the person nothing is moved and nothing is written", async () => {
+  const browser = sharedBrowser();
+  const store = await browser.visit("ann", { failGet: true });
+  await store.flush().catch(() => {});
+  expect(browser.puts).toEqual([]);
+  expect(store.get("files.defaultCwd")).toBeUndefined();
+  expect(browser.oldKeys()).toHaveLength(2);
+  // The next page load that reaches the server moves them.
+  await browser.visit("ann");
+  expect(browser.people.ann["files.defaultCwd"]).toBe("/work/ann");
+  expect(browser.oldKeys()).toEqual([]);
+});
+
+test("a save that failed keeps the old keys for the next page load", async () => {
+  const browser = sharedBrowser();
+  await browser.visit("ann", { failPut: true });
+  expect(browser.oldKeys()).toHaveLength(2);
+});
+
+test("the old keys go only when the server confirms the move for the person it started with", async () => {
+  // The flush resolved, but nothing was saved.
+  const unsaved = sharedBrowser();
+  await unsaved.visit("ann", {
+    prepare: (store) => {
+      store.flush = async () => {};
+    },
+  });
+  expect(unsaved.puts).toEqual([]);
+  expect(unsaved.oldKeys()).toHaveLength(2);
+  // It was saved, but the server does not answer the question.
+  const unanswered = sharedBrowser();
+  await unanswered.visit("ann", { failReread: true });
+  expect(unanswered.people.ann["settings.migratedV1"]).toBe(true);
+  expect(unanswered.oldKeys()).toHaveLength(2);
+  // Meanwhile the store works for somebody whose settings were moved before.
+  const other = sharedBrowser();
+  other.people.ben = { "settings.migratedV1": true };
+  await other.visit("ann", {
+    prepare: (store, as) => {
+      store.flush = async () => {
+        as("ben");
+        await store.reidentify();
+      };
+    },
+  });
+  expect(other.oldKeys()).toHaveLength(2);
+});
+
+test("a turned-off account's page keeps the old keys: nothing was saved", async () => {
+  const { setCallerAccountOff } = require("./access-denied.js");
+  const browser = sharedBrowser();
+  setCallerAccountOff(true);
+  try {
+    await browser.visit("ann");
+  } finally {
+    setCallerAccountOff(false);
+  }
+  expect(browser.puts).toEqual([]);
+  expect(browser.oldKeys()).toHaveLength(2);
 });

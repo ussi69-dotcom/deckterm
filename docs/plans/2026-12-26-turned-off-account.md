@@ -135,15 +135,29 @@ the account is not looked up a second time.
   some are. Both say "You cannot use DeckTerm right now" and "Your DeckTerm account is turned off. The DeckTerm owner or
   an administrator can turn it on again in Settings, Users; then sign in again.", with the button "Reload page".
 - The notice cannot be closed. The terminals' last output stays readable, without an overlay.
+- When the account is turned off, the server closes the person's terminal sockets with the code 4403 and the reason
+  `user_disabled`. The code says why; nothing is written into the terminal. The page then reads the status before it
+  connects again. When the answer has not ended after 8 seconds, it connects again as after any other close.
 - A refusal alone never closes a working page: on 403 `user_disabled` the page reads the status, and only that answer
   decides.
 - From then on the page stops asking the server and reconnecting. Every poll asks one flag first, `callerAccountOff()` in
   `web/access-denied.js`. Only the check for a new release, which reads the health answer, goes on.
 - Once it knows, the page writes no setting either: a change made meanwhile is shown, but neither sent nor kept for
-  later. A write that the page start makes before it knows (a browser without a copy of the settings moves its old
-  values) still goes out and is refused.
-- The New buttons are disabled, and a new terminal asked for in another way (the palette, the keyboard shortcut) sends
-  nothing. A linked view, or a session opened from the Sessions list, is still asked for and refused by the server.
+  later. The page start writes none before it knows either: when the first read of the settings is refused, every write
+  waits until an answer says whose settings they are.
+- The New buttons are disabled, the plus included. What a person asks for in another way sends nothing either: a new
+  terminal from the palette or by the keyboard shortcut, a linked view, an operator, a session from the Sessions list, the
+  Agents panel, a push message or Undo, Settings and Files. Such a press leads to the card or the notice; on the card the
+  button takes the focus. The same holds for Git and every press in an open Git panel, and for the close of a terminal's
+  tab: the tab goes, and its session stays as it is. The Sessions list says the sentence instead of asking.
+- Settings that are open when the page learns of the account are closed, because a change there would not be saved, also a
+  Settings tab that IDE mode keeps while the terminals are shown. In IDE mode no editor tab of an earlier visit is
+  opened again, a saved Settings tab included.
+- What the page cannot read any more does not stay as if it were of now: the CPU, RAM and disk figures and the counts of
+  sessions are hidden, as the GPU group is, and the lists of sessions are greyed. The browser tab's title and the app
+  icon's badge show no number of waiting sessions. The Git panel, the IDE's Source Control and Files show the sentence
+  instead of asking. An open Monitor asks nothing more and ends as after a refusal, and the command palette offers no
+  branches and no files.
 - The flag stays until the page is loaded again and is stored nowhere. A reload brings everything back once the account
   is on again.
 - With company sign-in the server signs such a person out, and the page says that their sign-in has ended.
@@ -166,8 +180,8 @@ the account is not looked up a second time.
   directory that takes 50 ms per lookup, a reload of ten terminals holds everybody up for about 3 seconds. A lookup that
   hangs costs 3 seconds once and is then not started again for 10 seconds.
 - A session that takes longer than 8 seconds to come back is answered 503 once or more while the attempt goes on, and the
-  page tries again, with 30 seconds between such tries. Bun's own 10-second limit does not end an upgrade (seen with Bun
-  1.4.5: still waiting after 20 seconds); DeckTerm's 8 seconds do.
+  page tries again, once or twice after 3 seconds and then with 30 seconds between such tries. Bun's own 10-second limit
+  does not end an upgrade (seen with Bun 1.4.5: still waiting after 20 seconds); DeckTerm's 8 seconds do.
 - A signed-in person who knows the id of somebody else's session can tell an active session (403) from one that has ended
   or never existed (404).
 - `GET /api/stats` does not look at an identity conflict; the sign-in in front of it is its protection.
@@ -185,12 +199,16 @@ the account is not looked up a second time.
 | 1: company sign-in | the same | "with company sign-in a session of a turned-off person is asked to sign in, as before; an account turned off right after that check is refused by every route but the open ones" |
 | 1: the open list and the order of the questions | `backend/services/disabled-person-gate.test.ts` | the groups "what stays open to a person whose account is turned off" and "the decision" |
 | 1: the host monitor | `backend/host-monitor-api.test.ts` | "a turned-off administrator is told nothing by the summary"; "in the one-person tunnel mode a turned-off person is refused on every host route, and a login that is nobody's reads them as before" |
-| 2: the rows and their pace | `backend/foundation-disabled-gate.test.ts` | "a refused change has one row per person and route in 10 minutes; the next row says how many came in between"; "all refused reads of a person share one row an hour, however often a page asks"; "a row that cannot be written is one line in the log; the refusal stands, and the next one has the row" |
+| 2: the rows and their pace | `backend/foundation-disabled-gate.test.ts` | "a refused change has one row per person and route in 10 minutes; the next row says how many came in between"; "all refused reads of a person share one row an hour, however often a page asks"; "a row that cannot be written is one line in the log; the refusal stands, and the next one has the row"; "the rows of a refused change and of a refused read keep an id of 128 characters whole and cut a longer one there" |
 | 2: names and pace alone | `backend/services/disabled-person-gate.test.ts` | the groups "how a refused request is named" and "the pace of the rows" |
 | 2: the words of the audit page | `web/audit-trail.test.js` | "a request of a person whose account is turned off: plain words, the route it asked for, and account. among the suggestions" |
 | 3 | `backend/foundation-disabled-gate.test.ts` | "with a test-run cookie that is not accepted no registered route answers but the health answer, whoever asks"; "the routes that tell everybody the same refuse such a cookie like the others do, with no audit row, and answer without it" |
-| 4: the notice, the card and the stop | `web/refusal-surfaces.test.js` | "with terminals open, a turned-off account gives one lasting notice, however many requests are refused"; "with no terminal open, a turned-off account gives the card, and the card asks nothing"; "a refused request alone closes nothing: the status answer decides"; "every poll of the page asks the server nothing while the account is turned off"; "a turned-off account ends a terminal's reconnect, and nothing opens it again on this page"; "company sign-in keeps its own way: no status read, no card, no notice" |
+| 4: the notice, the card and the stop | `web/refusal-surfaces.test.js` | "with terminals open, a turned-off account gives one lasting notice, however many requests are refused"; "with no terminal open, a turned-off account gives the card, and the card asks nothing"; "a refused request alone closes nothing: the status answer decides"; "a status read without an end is given up: the terminal goes on as with an unknown answer, and a later close asks again"; "every poll of the page asks the server nothing while the account is turned off"; "a turned-off account ends a terminal's reconnect, and nothing opens it again on this page"; "company sign-in keeps its own way: no status read, no card, no notice" |
 | 4: the flag, the event, the card, the task list, push | `web/access-denied.test.js`; `web/api-client.test.js`; `web/workspace-launcher.test.js`; `web/tasks-view.test.js`; `web/push-notifications.test.js` | "the account flag starts off and takes only true"; "a 403 user_disabled answer is announced as a turned-off account, no other answer is"; "planLauncherSetup: a person whose account is turned off gets one card with Reload page"; "the Tasks view poll asks nothing once the person's account is turned off"; "a refused configuration (403) is unavailable for this account, not an error" |
+| 4: no setting is written | `web/refusal-surfaces.test.js`; `web/settings-store.test.js` | "the page start writes no setting for a turned-off account"; "a turned-off account: no setting is sent, none is kept, and no caller sees an error"; "a refused first load (401 or 403): writes wait until an answer names whose settings they are" |
+| 4: what a person presses, and what is shown | `web/refusal-surfaces.test.js` | "nothing the person presses sends a request while the account is turned off, and each press leads to the one card or notice"; "a press while the account is turned off gives the card's button the focus, and adds no second notice"; "Settings that are open when the page learns of the account are closed: a change there would not be saved"; "the Sessions list of a turned-off account says so and asks nothing"; "a press in an open Git panel sends nothing while the account is turned off, and the panel's own reads show the sentence"; "the GPU group asks nothing while the account is turned off, and goes as after a refusal"; "the browser tab's title counts nobody who waits while the account is turned off"; "the app icon's badge goes with the count in the title while the account is turned off"; "the open Monitor asks nothing while the account is turned off, and gets the refusal the server would give"; "a Settings tab that IDE mode holds while the terminals are shown is closed too, and does not come back with it"; "from the moment the page knows of the account the load figures and the counts are hidden, and the lists of sessions are greyed" |
+| 4: Files and the command palette | `web/file-explorer.test.js`; `web/command-palette.test.js` | "a folder is not read while the person's account is turned off: the list says why, as after the server's refusal"; "the palette reads no branches and no files while the account is turned off, and keeps none from before" |
+| 4: the close of the sockets | `backend/attach-exit-liveness.test.ts`; `backend/brokered-attach-exit.test.ts`; `web/reconnect-classify.test.js` | "the pages of a person who is disabled close with 4403 user_disabled, on their own session and on one of nobody, and nothing is written into the terminal"; "the pages of a person who is turned off close with 4403 user_disabled, and nothing is written into the terminal"; "app.js: a socket closed with 4403 asks for the status first; an account that is off ends it, another answer reconnects" |
 | 5: permission first, without isolation | `backend/attach-exit-liveness.test.ts` | "a caller without a right, and a disabled person, bring no session back: tmux is asked nothing about it, and its person opens it"; "a session of no person is brought back for an administrator and for a person with a grant; who loses the right meanwhile is refused"; "the request of somebody who may not open a linked view does not end it; its person's own request does" |
 | 5: permission first, under isolation | `backend/foundation-isolation-restart.test.ts` | "a caller without a right starts no restore: 403 at once, nobody is asked about the session and its row stays as it is"; "a disabled person gets 403 for every terminal id, known or not, and nobody is asked; their tries share one audit row in 10 minutes"; "permission is asked again after a restore that was waited for: a person who is disabled meanwhile gets 403" |
 | 5: the two waits | the same | "a socket waits for a restore longer than the page's question does, and less than Bun gives an ordinary request"; "a socket does not wait for a server that stays silent: 503 at its limit, and the restore it left running still opens the terminal"; "a slow restore that ends within the socket's limit opens the terminal, also when the page's question was answered before" |

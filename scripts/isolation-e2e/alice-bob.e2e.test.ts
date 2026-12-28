@@ -2113,8 +2113,9 @@ describe("upload, trash, offboarding and caps under isolation", () => {
         socket.closed,
         new Promise<null>((r) => setTimeout(() => r(null), 10_000)),
       ]);
-      expect(code).not.toBeNull();
-      expect(socket.texts).toContain("user_disabled");
+      // The close says why, and no word of it is written into the terminal.
+      expect(code).toBe(4403);
+      expect(socket.texts).not.toContain("user_disabled");
       for (const id of [attachedId, detachedId]) {
         expect(rowStatus(id)).toBe("ended");
         expect(

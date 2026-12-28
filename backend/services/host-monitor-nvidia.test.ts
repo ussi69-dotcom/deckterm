@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { readStart, type HolderSystem } from "./host-monitor-holders";
@@ -9,6 +9,7 @@ import {
   NVIDIA_QUERY_FIELDS,
   createNvidiaSmiProvider,
   findNvidiaSmi,
+  findSetpriv,
   parseNvidiaCsvLine,
   type SpawnFn,
 } from "./host-monitor-nvidia";
@@ -124,8 +125,17 @@ const settle = async () => {
 function harness({
   ignoreTerm = false,
   failStarts = 0,
+  setpriv,
+  tiedStartFails,
   ledger,
-}: { ignoreTerm?: boolean; failStarts?: number; ledger?: HostReadsLedger } = {}) {
+}: {
+  ignoreTerm?: boolean;
+  failStarts?: number;
+  setpriv?: string;
+  /** The code with which every start through setpriv throws. */
+  tiedStartFails?: string;
+  ledger?: HostReadsLedger;
+} = {}) {
   let now = 1_000_000;
   let nextId = 1;
   let startsToFail = failStarts;
@@ -137,21 +147,22 @@ function harness({
     write: (text: string) => void;
     /** Its output ends. */
     close: () => void;
-    exit: () => void;
+    exit: (code?: number) => void;
   }> = [];
   const spawn: SpawnFn = (argv, options) => {
     if (startsToFail > 0) {
       startsToFail--;
       throw new Error("no such file");
     }
+    if (tiedStartFails && argv[0] === setpriv) throw Object.assign(new Error("not started"), { code: tiedStartFails });
     let controller!: ReadableStreamDefaultController<Uint8Array>;
     const stdout = new ReadableStream<Uint8Array>({
       start(c) {
         controller = c;
       },
     });
-    let exit!: () => void;
-    const exited = new Promise<void>((resolve) => {
+    let exit!: (code?: number) => void;
+    const exited = new Promise<number | undefined>((resolve) => {
       exit = resolve;
     });
     const signals: string[] = [];
@@ -175,6 +186,7 @@ function harness({
   };
   const provider = createNvidiaSmiProvider({
     binary: "/opt/example/reader",
+    setpriv,
     spawn,
     ledger,
     now: () => now,
@@ -227,6 +239,66 @@ describe("the card reader process", () => {
       stdout: "pipe",
       stderr: "ignore",
     });
+  });
+
+  test("setpriv is looked for in two fixed places, in order", () => {
+    expect(findSetpriv(() => true)).toBe("/usr/bin/setpriv");
+    expect(findSetpriv((path) => path.startsWith("/bin/"))).toBe("/bin/setpriv");
+    expect(findSetpriv(() => false)).toBeNull();
+  });
+
+  test("with setpriv the child is started through it, and an exit of the reader's own keeps it", async () => {
+    const h = harness({ setpriv: "/opt/example/setpriv" });
+    h.start();
+    const tied = ["/opt/example/setpriv", "--pdeathsig", "TERM", "--", "/opt/example/reader"];
+    expect(h.children[0]!.argv.slice(0, 5)).toEqual(tied);
+    // As nvidia-smi ends while the driver is not loaded.
+    h.children[0]!.exit(9);
+    await h.advance(1_000);
+    expect(h.children[1]!.argv.slice(0, 5)).toEqual(tied);
+    expect(h.errors).toEqual(["exited"]);
+  });
+
+  test.each([1, 126, 127])("a setpriv that refuses with %i is left out from then on, and is told once", async (code) => {
+    const h = harness({ setpriv: "/opt/example/setpriv" });
+    h.start();
+    h.children[0]!.exit(code);
+    await h.advance(1_000);
+    expect(h.children[1]!.argv[0]).toBe("/opt/example/reader");
+    h.children[1]!.exit(code);
+    await h.advance(2_000);
+    expect(h.children[2]!.argv[0]).toBe("/opt/example/reader");
+    expect(h.errors).toEqual(["cannot be tied to DeckTerm's process; it is started without that", "exited"]);
+  });
+
+  test.each(["EACCES", "ENOENT", "ENOEXEC", "EPERM", "ELOOP"])("a setpriv whose start throws %s is left out from then on, and is told once", async (code) => {
+    const h = harness({ setpriv: "/opt/example/setpriv", tiedStartFails: code });
+    h.start();
+    expect(h.children).toHaveLength(0);
+    await h.advance(1_000);
+    expect(h.children.map(({ argv }) => argv[0])).toEqual(["/opt/example/reader"]);
+    h.children[0]!.exit(9);
+    await h.advance(2_000);
+    expect(h.children[1]!.argv[0]).toBe("/opt/example/reader");
+    expect(h.errors).toEqual(["cannot be tied to DeckTerm's process; it is started without that", "exited"]);
+  });
+
+  test.each(["EAGAIN", "EMFILE", "ENFILE", "ENOMEM"])("a start that throws %s is tried again through setpriv", async (code) => {
+    const h = harness({ setpriv: "/opt/example/setpriv", tiedStartFails: code });
+    h.start();
+    await h.advance(1_000);
+    expect(h.children).toHaveLength(0);
+    expect(h.errors).toEqual(["cannot start", "cannot start"]);
+  });
+
+  test("a child that has delivered was tied, whatever it ends with", async () => {
+    const h = harness({ setpriv: "/opt/example/setpriv" });
+    h.start();
+    h.children[0]!.write(LINE_0 + "\n");
+    await h.advance(150);
+    h.children[0]!.exit(1);
+    await h.advance(1_000);
+    expect(h.children[1]!.argv[0]).toBe("/opt/example/setpriv");
   });
 
   test("the lines of one sample are delivered together when they stop", async () => {
@@ -1529,4 +1601,78 @@ esac
     expect(await holdersOnce()).toMatchObject([{ engine: "vLLM", enginePort: null }]);
     expect(await holdersOnce({ enginePorts: true })).toMatchObject([{ engine: "vLLM", enginePort: 8000 }]);
   });
+
+  test("a real setpriv that may not be run does not keep the reader from starting", async () => {
+    const startedFile = join(folder, "started");
+    const script = join(folder, "reader");
+    writeFileSync(script, `#!/bin/sh\n: > "${startedFile}"\nexec sleep 60\n`);
+    chmodSync(script, 0o755);
+    const setpriv = join(folder, "setpriv");
+    writeFileSync(setpriv, "#!/bin/sh\n");
+    chmodSync(setpriv, 0o644);
+    const errors: string[] = [];
+    const provider = createNvidiaSmiProvider({ binary: script, setpriv });
+    try {
+      provider.start({ intervalMs: 5_000, onReading: () => {}, onError: (reason) => errors.push(reason) });
+      for (let i = 0; i < 100 && !existsSync(startedFile); i++) await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(existsSync(startedFile)).toBe(true);
+      expect(errors).toEqual(["cannot be tied to DeckTerm's process; it is started without that"]);
+    } finally {
+      await provider.stop();
+    }
+  }, 15_000);
+
+  /** Whether this machine's setpriv can do it: an old one does not know the option. */
+  const canTie = () => {
+    const setpriv = findSetpriv();
+    try {
+      return setpriv !== null && Bun.spawnSync([setpriv, "--pdeathsig", "TERM", "--", "/bin/true"]).exitCode === 0;
+    } catch {
+      return false;
+    }
+  };
+
+  test.skipIf(!canTie())("a real child ends with its parent, also when the parent is killed", async () => {
+    const pidFile = join(folder, "reader.pid");
+    const script = join(folder, "reader");
+    writeFileSync(script, `#!/bin/sh\necho $$ > "${pidFile}.new" && mv "${pidFile}.new" "${pidFile}"\nexec sleep 60\n`);
+    chmodSync(script, 0o755);
+    const parentFile = join(folder, "parent.ts");
+    writeFileSync(
+      parentFile,
+      `import { createNvidiaSmiProvider, findSetpriv } from ${JSON.stringify(join(import.meta.dir, "host-monitor-nvidia.ts"))};
+createNvidiaSmiProvider({ binary: ${JSON.stringify(script)}, setpriv: findSetpriv() }).start({
+  intervalMs: 5_000,
+  onReading: () => {},
+  onError: () => {},
+});
+setInterval(() => {}, 1_000);
+`,
+    );
+    const until = async (isSo: () => boolean) => {
+      for (let i = 0; i < 100 && !isSo(); i++) await new Promise((resolve) => setTimeout(resolve, 50));
+      return isSo();
+    };
+    const parent = Bun.spawn([process.execPath, parentFile], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+    let pid = 0;
+    // A child that has ended and that nobody has collected yet is still in the list.
+    const runs = () => {
+      try {
+        return !/^State:\s+Z/m.test(readFileSync(`/proc/${pid}/status`, "utf8"));
+      } catch {
+        return false;
+      }
+    };
+    try {
+      expect(await until(() => existsSync(pidFile))).toBe(true);
+      pid = Number(readFileSync(pidFile, "utf8"));
+      expect(runs()).toBe(true);
+      parent.kill("SIGKILL");
+      await parent.exited;
+      expect(await until(() => !runs())).toBe(true);
+    } finally {
+      parent.kill("SIGKILL");
+      if (pid > 0 && runs()) process.kill(pid, "SIGKILL");
+    }
+  }, 15_000);
 });

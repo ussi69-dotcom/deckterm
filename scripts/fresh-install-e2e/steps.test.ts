@@ -558,8 +558,18 @@ describe("the company sign-in pass (installer slice 15)", () => {
     const credential = await createTestClientCredential();
     const lines = S.keyBodyLines(credential.privateKeyPem);
     expect(lines.length).toBeGreaterThan(10);
-    expect(lines.every((line) => credential.privateKeyPem.includes(line) && !line.includes("BEGIN") && !line.includes("END"))).toBe(true);
+    expect(lines.every((line) => credential.privateKeyPem.includes(line))).toBe(true);
+    // The header and the footer are the two lines with dashes. A body line is base64 and may
+    // hold the letters "END" by chance, so the words are not what tells them apart.
+    const marks = credential.privateKeyPem.split("\n").map((line) => line.trim()).filter((line) => line.startsWith("-----"));
+    expect(marks.length).toBe(2);
+    expect(lines.some((line) => marks.includes(line) || line.includes("-"))).toBe(false);
     expect(S.keyBodyLines(credential.certificatePem).some((line) => lines.includes(line))).toBe(false);
+  });
+
+  test("a body line that happens to hold the words of the header is still a body line", () => {
+    const body = ["ENDBEGIN".padEnd(64, "A"), "xENDx".padEnd(64, "b")];
+    expect(S.keyBodyLines(["----- a line with dashes -----", ...body, ""].join("\n"))).toEqual(body);
   });
 
   test("the preload sends exactly Entra's address to a loopback stand-in, and nothing else anywhere", () => {

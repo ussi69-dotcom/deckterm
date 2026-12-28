@@ -777,12 +777,60 @@ test("app.js: stage and unstage of one file (toggleStage) send gitTop and refres
   expect(m).toContain("if (isGitTopChanged(data)) await this.refresh();");
 });
 
-test("app.js: discard sends gitTop and refreshes after the refusal", () => {
+test("app.js: discard sends gitTop and refreshes after every failure", () => {
   const m = appMethod("  async discardFile(file) {");
   expect(m).toContain("...gitTopBody(seenTop),");
   expectTopReadFirst(m);
   expect(m).toContain('formatGitError(data, "Discard failed")');
-  expect(m).toContain("if (isGitTopChanged(data)) await this.refresh();");
+});
+
+// A staged deletion and a new file at its path are two rows with one path:
+// the request says which of them was pressed.
+test("app.js: discard of an untracked row says that it means the untracked file, and no other row does", async () => {
+  const text = appMethod("  async discardFile(file) {") + "\n  }";
+  const asked = [];
+  const bodies = [];
+  const make = new Function(
+    "fetch",
+    "window",
+    "statusLetter",
+    "formatGitError",
+    "gitTopBody",
+    `return ({ ${text} }).discardFile;`,
+  );
+  const discardFile = make(
+    async (_url, init) => {
+      bodies.push(JSON.parse(init.body));
+      return { json: async () => ({ ok: true }) };
+    },
+    {
+      confirm: (question) => {
+        asked.push(question);
+        return true;
+      },
+    },
+    statusLetter,
+    (data, fallback) => fallback,
+    gitTopBody,
+  );
+  const panel = { state: { cwd: "/repo", root: "/repo" }, showCommitStatus() {}, async refresh() {} };
+  await discardFile.call(panel, { path: "a.txt", status: "??", untracked: true });
+  await discardFile.call(panel, { path: "a.txt", status: "D", stagedStatus: "D", staged: true });
+  const body = { cwd: "/repo", paths: ["a.txt"], confirm: true, gitTop: "/repo" };
+  expect(bodies).toEqual([{ ...body, untracked: true }, body]);
+  expect(asked).toEqual([
+    "Delete untracked file a.txt?",
+    "Discard changes to a.txt? This cannot be undone.",
+  ]);
+});
+
+test("app.js: a row's buttons act on the row's own file when two rows have one path", () => {
+  expect(appMethod("  renderTreeNode(node, sectionKey, depth, startIndex) {")).toContain(
+    'data-untracked="${letter === "U"}"',
+  );
+  expect(appMethod("  renderFiles() {")).toContain(
+    'f.path === el.dataset.path &&\n              (statusLetter(f) === "U") === (el.dataset.untracked === "true"),',
+  );
 });
 
 test("app.js: the resolve's stage step sends gitTop and refreshes after the refusal", () => {
@@ -846,6 +894,15 @@ test("diffModeForSelection shows the side that has the selected file's changes",
   expect(diffModeForSelection("commit", onlyStaged, "a.md")).toBe("commit");
   expect(diffModeForSelection("conflict", onlyChanged, "a.md")).toBe("conflict");
   expect(diffModeForSelection("working", null, "a.md")).toBe("working");
+  // The status lists a file that is staged and changed again in one row.
+  const again = { staged: [{ path: "a.md", unstagedStatus: "M" }], changes: [], untracked: [] };
+  expect(diffModeForSelection("working", again, "a.md", false)).toBe("working");
+  expect(diffModeForSelection("staged", again, "a.md", false)).toBe("staged");
+  // A staged deletion and a new file at its path: each row has one side.
+  const twoRows = { staged: [{ path: "a.md" }], changes: [], untracked: [{ path: "a.md" }] };
+  expect(diffModeForSelection("working", twoRows, "a.md", false)).toBe("staged");
+  expect(diffModeForSelection("staged", twoRows, "a.md", true)).toBe("working");
+  expect(diffModeForSelection("commit", twoRows, "a.md", false)).toBe("commit");
 });
 
 // GitManager methods read out of app.js and run against a stand-in panel. The
@@ -866,7 +923,11 @@ function renderFilesSelectionStep() {
 function gitPanelHost(files) {
   const names = [
     "  async show(cwd) {",
+    "  isSelectedRow(el) {",
+    "  selectedRowAt(rows) {",
+    "  selectRow(el) {",
     "  findFile(path) {",
+    "  stageSelectedFile() {",
     "  navigateFiles(delta) {",
     "  highlightSelectedFile() {",
     "  showSelectedDiff() {",
@@ -883,6 +944,7 @@ function gitPanelHost(files) {
     "document",
     "fetch",
     "diffModeForSelection",
+    "statusLetter",
     "gitTopBody",
     "formatGitError",
     "isGitTopChanged",
@@ -893,6 +955,7 @@ function gitPanelHost(files) {
     { getElementById: () => null, activeElement: null },
     async () => ({ json: async () => ({ ok: true }) }),
     diffModeForSelection,
+    statusLetter,
     () => ({}),
     (data, fallback) => fallback,
     () => false,
@@ -904,6 +967,7 @@ function gitPanelHost(files) {
     filesAfterRefresh: files,
     state: {
       selectedPath: null,
+      selectedUntracked: false,
       selectedIndex: 0,
       diffMode: "working",
       rightView: "diff",
@@ -914,7 +978,11 @@ function gitPanelHost(files) {
     async refresh() {
       this.state.files = this.filesAfterRefresh;
       this.rows = this.getAllFiles().map((file, index) => ({
-        dataset: { path: file.path, index: String(index) },
+        dataset: {
+          path: file.path,
+          index: String(index),
+          untracked: String(file.untracked === true),
+        },
         marked: false,
         classList: {
           toggle: (name, on) => {
@@ -981,4 +1049,225 @@ test("app.js: a row the person picked keeps its diff after a stage and an unstag
   await host.show("/repo");
   expect(host.markedPaths()).toEqual(["README.md"]);
   expect(host.shown.at(-1)).toBe("README.md (working)");
+});
+
+// A staged deletion and a new file at its path are two rows with one path.
+test("app.js: Space and the diff take the selected one of two rows with one path", async () => {
+  const removed = { path: "notes.txt", status: "D", stagedStatus: "D", staged: true };
+  const fresh = { path: "notes.txt", status: "??", untracked: true };
+  const host = gitPanelHost({ staged: [removed], changes: [], untracked: [fresh] });
+  await host.show("/repo");
+  const staged = [];
+  host.toggleStage = (path, isStaged) => staged.push([path, isStaged]);
+  const marked = () => host.rows.map((row) => row.marked);
+
+  host.activateFileRow(host.rows[1]);
+  expect(marked()).toEqual([false, true]);
+  expect(host.findFile("notes.txt")).toBe(fresh);
+  host.stageSelectedFile();
+  expect(host.shown.at(-1)).toBe("notes.txt (working)");
+
+  // k and j move between the two rows; Enter shows the selected one.
+  host.navigateFiles(-1);
+  expect(marked()).toEqual([true, false]);
+  expect(host.findFile("notes.txt")).toBe(removed);
+  host.stageSelectedFile();
+  host.showSelectedDiff();
+  expect(host.shown.at(-1)).toBe("notes.txt (staged)");
+  host.navigateFiles(1);
+  expect(marked()).toEqual([false, true]);
+  expect(staged).toEqual([["notes.txt", undefined], ["notes.txt", true]]);
+
+  // The selection stays on its row when the list is drawn anew.
+  await host.refresh();
+  expect(marked()).toEqual([false, true]);
+  // Once the path has one row again, that row is the selected one.
+  const added = { path: "notes.txt", status: "M", stagedStatus: "M", staged: true };
+  host.filesAfterRefresh = { staged: [added], changes: [], untracked: [] };
+  await host.refresh();
+  expect(marked()).toEqual([true]);
+  expect(host.findFile("notes.txt")).toBe(added);
+});
+
+test("app.js: focus on a row selects it also when the other row of its path is selected, and the diff reads the selected file", () => {
+  expect(appMethod("  renderFiles() {")).toContain("if (this.isSelectedRow(el)) return;");
+  expect(appMethod("  async showDiff(path) {")).toContain("const file = this.findFile(resolvedPath) || {");
+});
+
+test("app.js: the sentence of every discard refusal is shown in the panel and handed to the caller", async () => {
+  const { formatGitError } = require("./git-error.js");
+  const text = appMethod("  async discardFile(file) {") + "\n  }";
+  let answer;
+  const make = new Function(
+    "fetch",
+    "window",
+    "statusLetter",
+    "formatGitError",
+    "gitTopBody",
+    `return ({ ${text} }).discardFile;`,
+  );
+  const discardFile = make(
+    async () => ({ json: async () => answer }),
+    { confirm: () => true },
+    statusLetter,
+    formatGitError,
+    gitTopBody,
+  );
+  const shown = [];
+  const panel = {
+    state: { cwd: "/repo", root: "/repo" },
+    showCommitStatus: (...args) => shown.push(args),
+    async refresh() {},
+  };
+  const message = 'What to do about "a.txt".';
+  for (const reason of [
+    "path_in_the_way",
+    "nested_repository",
+    "staged_deletion",
+    "unresolved_conflict",
+    "intent_to_add",
+    "submodule",
+    "only_staged",
+  ]) {
+    answer = { error: "Discard refused", reason, paths: ["a.txt"], message };
+    const result = await discardFile.call(panel, { path: "a.txt", status: "M" });
+    expect(shown.pop()).toEqual([`Discard refused: ${message}`, "error"]);
+    expect(result).toEqual({ ok: false, error: `Discard refused: ${message}` });
+  }
+  // The row was of an older list: that one is read again first.
+  answer = { error: "Discard refused", reason: "nothing_to_discard", paths: ["a.txt"], message };
+  const error = `Discard refused: ${message} The list was read again.`;
+  panel.refresh = async () => void shown.push("refresh");
+  expect(await discardFile.call(panel, { path: "a.txt", status: "M" })).toEqual({ ok: false, error });
+  expect(shown.splice(0)).toEqual(["refresh", [error, "error"]]);
+  panel.refresh = async () => {};
+  answer = { ok: true };
+  expect(await discardFile.call(panel, { path: "a.txt", status: "M" })).toEqual({ ok: true });
+  expect(shown).toEqual([[""]]);
+});
+
+// The actions of the Git panel, read out of app.js, on a panel with a real
+// status line. `answer` is the server's (a function that throws: no answer).
+function gitActionPanel() {
+  const { formatGitError } = require("./git-error.js");
+  const text = [
+    "  async switchBranch(branch) {",
+    "  async syncAction(op) {",
+    "  async stashPush() {",
+    "  async stashAction(action, index) {",
+    "  async stagePaths(paths, unstage) {",
+    "  async discardFile(file) {",
+    "  async resolveConflict(path, mode) {",
+    "  async toggleStage(path, isCurrentlyStaged) {",
+    '  showCommitStatus(text, kind = "info") {',
+  ].map((signature) => appMethod(signature) + "\n  }");
+  const line = { textContent: "", className: "" };
+  const window = {
+    confirm: () => true,
+    prompt: () => "",
+    MergeConflicts: { resolveConflicts: () => ({ ok: true, content: "y" }) },
+  };
+  const page = { answer: () => ({ ok: true }), line, refreshes: 0, window };
+  const methods = new Function(
+    "fetch",
+    "window",
+    "console",
+    "statusLetter",
+    "formatGitError",
+    "formatGitCheckoutError",
+    "gitTopBody",
+    "isGitTopChanged",
+    "setTimeout",
+    "return ({\n" + text.join(",\n") + "\n});",
+  )(
+    async () => {
+      const data = page.answer();
+      return { ok: !data.error, status: data.error ? 409 : 200, json: async () => data };
+    },
+    window,
+    { error() {} },
+    statusLetter,
+    formatGitError,
+    () => "",
+    gitTopBody,
+    isGitTopChanged,
+    () => 0,
+  );
+  page.git = Object.assign(methods, {
+    state: { cwd: "/repo", root: "/repo", branches: { current: "main" }, sync: { upstream: "origin/main" } },
+    panel: { querySelector: (sel) => (sel === "#git-commit-status" ? line : null) },
+    statusAbsPath: (path) => `/repo/${path}`,
+    async refresh() {
+      page.refreshes += 1;
+    },
+    renderSyncState() {},
+    toggleBranches() {},
+    showListedSelectionDiff() {},
+  });
+  return page;
+}
+
+test("app.js: an action of the Git panel that worked takes away the sentence of an earlier failure", async () => {
+  const page = gitActionPanel();
+  for (const [name, ...args] of [
+    ["discardFile", { path: "a.txt", status: "M" }],
+    ["stagePaths", ["a.txt"], false],
+    ["toggleStage", "a.txt", true],
+    ["stashAction", "pop", 0],
+    ["switchBranch", "next"],
+  ]) {
+    page.git.showCommitStatus("Discard refused: What to do.", "error");
+    await page.git[name](...args);
+    expect([name, page.line.textContent, page.line.className]).toEqual([name, "", "git-commit-status info"]);
+  }
+});
+
+// The IDE Source Control view shows what these hand back, because the panel's
+// status line is hidden there.
+test("app.js: every action hands its caller the sentence the Git panel shows, also when no answer came", async () => {
+  const page = gitActionPanel();
+  const noAnswer = () => {
+    throw new TypeError("Failed to fetch");
+  };
+  const refusal = () => ({ error: "Git failed", message: "What to do." });
+  const said = "Git failed: What to do.";
+  for (const [name, args, lost] of [
+    ["syncAction", ["pull"], "pull failed: network error"],
+    ["syncAction", ["push"], "push failed: network error"],
+    ["syncAction", ["fetch"], "fetch failed: network error"],
+    ["stashPush", [], "Stash failed: network error"],
+    ["stashAction", ["pop", 0], "Stash failed: network error"],
+    ["stagePaths", [["a.txt"], false], "Stage failed: network error"],
+    ["stagePaths", [["a.txt"], true], "Unstage failed: network error"],
+    ["toggleStage", ["a.txt", false], "Stage failed: network error"],
+    ["toggleStage", ["a.txt", true], "Unstage failed: network error"],
+    ["discardFile", [{ path: "a.txt", status: "M" }], "Discard failed: network error"],
+    ["resolveConflict", ["a.txt", "ours"], "Resolve failed: network error"],
+  ]) {
+    for (const [answer, error] of [[refusal, said], [noAnswer, lost]]) {
+      page.answer = answer;
+      page.line.textContent = "";
+      const result = await page.git[name](...args);
+      expect([name, result]).toEqual([name, { ok: false, error }]);
+      expect([name, page.line.textContent, page.line.className]).toEqual([name, error, "git-commit-status error"]);
+    }
+    page.answer = () => ({ ok: true, content: "x" });
+    expect([name, await page.git[name](...args)]).toEqual([name, { ok: true }]);
+  }
+  expect(await page.git.switchBranch("next")).toEqual({ ok: true });
+  // Without the Git actions on this server the same sentence goes both ways.
+  page.window.AccessDenied = { describeUnavailableSurface: () => ({ text: "Not here." }) };
+  expect(await page.git.syncAction("pull")).toEqual({ ok: false, error: "Not here." });
+});
+
+test("app.js: a discard that failed or got no answer reads the status again and keeps its sentence", async () => {
+  const page = gitActionPanel();
+  page.answer = () => ({ error: "Discard failed", message: "Some files may already be restored." });
+  await page.git.discardFile({ path: "a.txt", status: "M" });
+  expect([page.refreshes, page.line.textContent]).toEqual([1, "Discard failed: Some files may already be restored."]);
+  page.answer = () => {
+    throw new TypeError("Failed to fetch");
+  };
+  await page.git.discardFile({ path: "a.txt", status: "M" });
+  expect([page.refreshes, page.line.textContent]).toEqual([2, "Discard failed: network error"]);
 });

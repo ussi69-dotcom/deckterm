@@ -1347,11 +1347,15 @@ function buildSystemdSnippet() {
   return systemdUnitSnippet;
 }
 
-function buildCloudflaredSnippet(config: DoctorConfig, publicOrigin?: string) {
+function buildCloudflaredSnippet(
+  config: DoctorConfig,
+  env: NodeJS.ProcessEnv,
+  publicOrigin?: string,
+) {
   const origin = getPrimaryOrigin(config, publicOrigin);
   const hostname = origin.replace(/^https?:\/\//, "");
   return `tunnel: deckterm
-credentials-file: /home/deploy/.cloudflared/deckterm.json
+credentials-file: ${env.HOME || "<home>"}/.cloudflared/deckterm.json
 
 ingress:
   - hostname: ${hostname}
@@ -1576,7 +1580,7 @@ function buildSetupWizard({
   };
 
   if (isCloudflareMode(mode)) {
-    snippets.cloudflared = buildCloudflaredSnippet(config, publicOrigin);
+    snippets.cloudflared = buildCloudflaredSnippet(config, env, publicOrigin);
   }
   if (mode === "nginx") {
     snippets.nginx = buildNginxSnippet(

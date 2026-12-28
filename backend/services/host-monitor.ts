@@ -41,6 +41,10 @@
 // without a figure, so that the counts of that time are zeros and not unknown. The switch
 // and the file are two causes with one rule: reading goes on only when both are gone.
 //
+// Where a slot file is named, who has reserved the cards is read from it with the samples (design:
+// docs/plans/2026-12-26-host-monitor-slot-design.md, host-monitor-slot.ts). It is told with the
+// summary and nothing else: no figure, no run and no event follows from it.
+//
 // Where the part "services" is given (design: docs/plans/2026-12-25-host-monitor-services-design.md,
 // host-services.ts), the services that the host defines are asked for with the samples too. The
 // part asks the host's helper itself; here it gets its turn, the count, the cause of a pause and
@@ -85,7 +89,7 @@ import {
   type EngineReader,
   type FetchEnginePage,
 } from "./host-monitor-engines";
-import { HOLDERS_LIMIT_MS, createNvidiaSmiProvider, findNvidiaSmi } from "./host-monitor-nvidia";
+import { HOLDERS_LIMIT_MS, createNvidiaSmiProvider, findNvidiaSmi, findSetpriv } from "./host-monitor-nvidia";
 import {
   PAUSE_FILE_WAIT_MS,
   createHostReaderStateFile,
@@ -119,6 +123,7 @@ import {
   type HostRunsRecord,
   type HostRunsRecorded,
 } from "./host-monitor-runs";
+import { SLOT_FILE_EVERY_MS, SLOT_FILE_WAIT_MS, createSlotFileRead } from "./host-monitor-slot";
 import {
   HOST_MONITOR_FILE,
   HOST_MONITOR_SYNTHETIC_FILE,
@@ -137,6 +142,7 @@ import {
   syntheticGroups,
   syntheticHealth,
   syntheticHost,
+  syntheticSlot,
   syntheticVolumes,
   type SyntheticServiceCards,
 } from "./host-monitor-synthetic";
@@ -173,6 +179,7 @@ import type {
   HostRunSteady,
   HostSeriesInfo,
   HostSeriesKind,
+  HostSlot,
   HostSummary,
   HostVolume,
   HostVolumes,
@@ -297,7 +304,7 @@ const ENDED_BY_SWITCH: readonly HostReadKind[] = ["cards", "card-list", "process
 /** Those that a pause by the file ends: all of the monitor but the look at the file itself. */
 export const ENDED_BY_FILE: readonly HostReadKind[] = [
   ...ENDED_BY_SWITCH,
-  ...(["server", "flows", "volumes", "groups", "health", "services"] as const),
+  ...(["slot", "server", "flows", "volumes", "groups", "health", "services"] as const),
 ];
 /** What is told as paused: with the file also what the rest of DeckTerm holds back (host-hold.ts). */
 const PAUSED_BY: Readonly<Record<PausedBy, readonly HostReadKind[]>> = {
@@ -322,6 +329,7 @@ const READ_LIMITS_MS: Readonly<Record<HostReadKind, number | null>> = {
   processes: HOLDERS_LIMIT_MS,
   engines: PAGE_TIMEOUT_MS,
   records: RECORDS_WAIT_MS,
+  slot: SLOT_FILE_WAIT_MS,
   server: null,
   flows: null,
   volumes: STATFS_WAIT_MS,
@@ -609,9 +617,10 @@ const KIND_BY_ENDING: Record<string, HostSeriesKind> = {
 const groupsEverySamples = (sampledEveryMs: number) =>
   Math.max(GROUPS_MIN_SAMPLES, Math.ceil(GROUPS_MIN_INTERVAL_MS / sampledEveryMs));
 
-/** The same of the server's health, and of the records of runs. */
+/** The same of the server's health, of the records of runs and of the slot file. */
 const healthEverySamples = (sampledEveryMs: number) => Math.ceil(HEALTH_EVERY_MS / sampledEveryMs);
 const recordsEverySamples = (sampledEveryMs: number) => Math.ceil(RECORDS_EVERY_MS / sampledEveryMs);
+const slotEverySamples = (sampledEveryMs: number) => Math.ceil(SLOT_FILE_EVERY_MS / sampledEveryMs);
 
 /**
  * What a series measures; top and limit come from the newest reading, or from
@@ -1106,7 +1115,7 @@ export function createHostMonitor({
   createCardReader = ({ enginePorts }) => {
     const binary = findNvidiaSmi();
     return binary
-      ? createNvidiaSmiProvider({ binary, now, setTimer, clearTimer, system: { enginePorts }, ledger })
+      ? createNvidiaSmiProvider({ binary, setpriv: findSetpriv(), now, setTimer, clearTimer, system: { enginePorts }, ledger })
       : null;
   },
   fetchEnginePage,
@@ -1124,9 +1133,11 @@ export function createHostMonitor({
   createRecords = createRunRecordsReader,
   deckTermParts = () => NO_PARTS,
   pauseFile = null,
+  slotFile = null,
   hold = createHostHold(),
   services: servicesPart = null,
   createLook = createPauseFileLook,
+  createSlotRead = createSlotFileRead,
   createStateFile = createHostReaderStateFile,
   refOfRun = runRefOf,
   logFailure = logFailureLine,
@@ -1189,6 +1200,8 @@ export function createHostMonitor({
   deckTermParts?: () => HostDeckTermParts;
   /** The absolute path of the file by which the host pauses all reading; null: there is none, and nobody looks. */
   pauseFile?: string | null;
+  /** The absolute path of the file that says who has reserved the cards; null: none is read. The example mode has a reservation of its own either way. */
+  slotFile?: string | null;
   /** Where the rest of DeckTerm asks whether the host holds its reads back. Without one nobody is told. */
   hold?: HostHold;
   /**
@@ -1198,6 +1211,8 @@ export function createHostMonitor({
   services?: HostServicesPart | null;
   /** The look at the pause file: one for the whole life of the monitor. */
   createLook?: typeof createPauseFileLook;
+  /** The read of the slot file: one for the whole life of the monitor, none in the example mode. */
+  createSlotRead?: typeof createSlotFileRead;
   /** The file for the host's script; only with a pause file. */
   createStateFile?: typeof createHostReaderStateFile;
   /** Only a test gives another one: no two keys with one reference are known. */
@@ -1267,6 +1282,17 @@ export function createHostMonitor({
   const readsRecords = mode === "synthetic" || (mode === "auto" && runRecords !== null);
   /** Lives as long as one run of the monitor, and so does what it has read. */
   let recordsReader: RunRecordsReader | null = null;
+  /** One read of the slot file. Null: none is set, or there is none to read in this mode. */
+  const readSlot =
+    mode === "auto" && slotFile !== null ? createSlotRead({ path: slotFile, ledger, setTimer, clearTimer }) : null;
+  const tellsSlot = mode === "synthetic" || readSlot !== null;
+  const slotEveryMs = slotEverySamples(intervalMs) * intervalMs;
+  /** What the newest read said; whether it still counts: currentSlot. */
+  let slotTold: HostSlot | null = null;
+  /** Counts the reads and what drops them: only the answer of the newest read is taken. */
+  let slotTurn = 0;
+  /** What the log was told of the newest read; null: it did not fail. */
+  let slotFailure: string | null = null;
   let samplesOfRun = 0;
   const holdersEveryMs = Math.max(HOLDERS_MIN_INTERVAL_MS, intervalMs);
   let holders: HostHolders | null = null;
@@ -1452,6 +1478,8 @@ export function createHostMonitor({
     if (health === "auto" && sample % healthEverySamples(intervalMs) === 0) sampleHealth(atMs);
     // Unlike the figures above, these belong to the runs on the cards: the switch stops them too.
     if (recordsReader && !isPaused() && sample % recordsEverySamples(intervalMs) === 0) void askRecords(recordsReader);
+    // No read of the cards, so it goes on under the switch.
+    if (tellsSlot && sample % slotEverySamples(intervalMs) === 0) sampleSlot(atMs);
     // It asks no card for this, so it goes on under the switch, and it keeps its own pace.
     services?.sample(atMs);
   }
@@ -1468,6 +1496,34 @@ export function createHostMonitor({
   function dropRecords(): void {
     recordsReader?.end();
     recordsReader = null;
+  }
+
+  function sampleSlot(atMs: number): void {
+    if (mode === "synthetic") slotTold = exampleTurn(ledger, "slot", () => syntheticSlot(atMs));
+    else if (readSlot) void askSlot(readSlot, atMs);
+  }
+
+  async function askSlot(readOnce: ReturnType<typeof createSlotFileRead>, atMs: number): Promise<void> {
+    const turn = ++slotTurn;
+    const seen = await readOnce(atMs);
+    // Null: one from before a stop or a pause is still under way. What it sees is about an earlier time.
+    if (turn !== slotTurn || seen === null) return;
+    slotTold = seen.slot;
+    const failure = seen.slot === null ? `the slot file could not be read${inBrackets(seen.code)}` : null;
+    // Once for each change, not with every read.
+    if (failure !== null && failure !== slotFailure) logFailure(LOG_TAG, failure);
+    slotFailure = failure;
+  }
+
+  function dropSlot(): void {
+    slotTurn++;
+    slotTold = null;
+  }
+
+  function currentSlot(): HostSlot | null {
+    if (!slotTold) return null;
+    const ageMs = now() - slotTold.readAtMs;
+    return ageMs >= 0 && ageMs <= STALE_INTERVALS * slotEveryMs ? slotTold : null;
   }
 
   function sampleHealth(atMs: number): void {
@@ -1598,7 +1654,7 @@ export function createHostMonitor({
     if (health === "auto") healthReader = createHealth({ everyMs: healthEveryMs, now, setTimer, clearTimer, ledger });
   }
 
-  /** From here on nothing is known of the server, and what is still under way goes nowhere. */
+  /** From here on nothing is known of the server and of who reserved the cards, and what is still under way goes nowhere. */
   function dropOwnFigures(): void {
     latest.host = null;
     hostOfRun = () => NO_OWN_READING;
@@ -1606,6 +1662,7 @@ export function createHostMonitor({
     dropVolumes();
     dropGroups();
     dropHealth();
+    dropSlot();
     services?.drop();
   }
 
@@ -2098,6 +2155,7 @@ export function createHostMonitor({
     if (kind === "operators") return !parts.operators;
     if (kind === "engines") return engines === "off" && mode !== "synthetic";
     if (kind === "records") return !readsRecords;
+    if (kind === "slot") return !tellsSlot;
     if (kind === "groups") return groups === "off";
     if (kind === "health") return health === "off";
     if (OF_SERVICES.includes(kind)) return services === null;
@@ -2111,6 +2169,7 @@ export function createHostMonitor({
     processes: null,
     engines: holdersEveryMs,
     records: recordsEverySamples(intervalMs) * intervalMs,
+    slot: slotEveryMs,
     server: intervalMs,
     flows: intervalMs,
     volumes: Math.max(VOLUMES_EVERY_MS, intervalMs),
@@ -2376,6 +2435,7 @@ export function createHostMonitor({
       dropVolumes();
       dropGroups();
       dropHealth();
+      dropSlot();
       dropRecords();
       attempt("the last of the runs was not saved", () => runsRecord?.flush());
       runsRecord = null;
@@ -2418,6 +2478,7 @@ export function createHostMonitor({
         holders: currentHolders(),
         engines: currentEngines(),
         watch: watch?.now() ?? null,
+        ...(tellsSlot && { slot: currentSlot() }),
         ...(services && { services: services.summary(now()) }),
         mayQuiet,
       };

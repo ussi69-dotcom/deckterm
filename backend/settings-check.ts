@@ -373,6 +373,12 @@ export const SETTINGS: readonly Setting[] = [
     without: "have no pause file",
   },
   {
+    kind: "file",
+    name: "DECKTERM_HOST_MONITOR_SLOT_FILE",
+    meaning: "the file in which the host says who has reserved the cards, for what and until when",
+    without: "have no slot file",
+  },
+  {
     kind: "choice",
     name: "DECKTERM_HOST_SERVICES",
     allowed: ["off", "example", "preview", "act"],

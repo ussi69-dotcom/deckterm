@@ -1390,6 +1390,7 @@ describe("the Monitor's window and sheet", () => {
         log.push([url, options]);
         return { ok: true };
       },
+      hostMonitorFetch: (url, options) => page.fetch(url, options),
       hostMonitorSignal: (signal) => signal || "deadline only",
       location: browser.location,
       history: browser.history,

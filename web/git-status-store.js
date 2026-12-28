@@ -6,6 +6,22 @@
 // DOM-free + injectable `fetchImpl` so the unit tests can stub the network
 // (same pattern as the other web modules).
 
+// Whether the person's account is turned off (web/access-denied.js); false
+// where the module cannot be resolved.
+function gitStatusAccountOff() {
+  if (typeof window !== "undefined" && window.AccessDenied) {
+    return Boolean(window.AccessDenied.callerAccountOff?.());
+  }
+  if (typeof require !== "undefined") {
+    try {
+      return Boolean(require("./access-denied").callerAccountOff());
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 class GitStatusStore {
   constructor({ fetchImpl = null } = {}) {
     this.fetchImpl =
@@ -49,6 +65,10 @@ class GitStatusStore {
   async _fetch(key, notify = false) {
     if (this.pending.has(key)) return this.pending.get(key);
     if (!this.fetchImpl) return { error: "fetch unavailable" };
+    // The refusal the server would give, unasked.
+    if (gitStatusAccountOff()) {
+      return { error: "DeckTerm account disabled", reason: "user_disabled" };
+    }
 
     const promise = (async () => {
       try {

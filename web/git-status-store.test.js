@@ -110,3 +110,20 @@ test("invalidate drops a cached cwd so the next getStatus re-fetches", async () 
   await store.getStatus("/repo");
   expect(fetchImpl.calls).toHaveLength(2);
 });
+
+test("a turned-off account: no status is asked for, and the answer is the refusal the server would give", async () => {
+  const { setCallerAccountOff, describeAccessDenied } = require("./access-denied");
+  const fetchImpl = makeFetch([{ branch: "main", files: [], root: "/repo" }]);
+  const store = new GitStatusStore({ fetchImpl });
+  setCallerAccountOff(true);
+  try {
+    for (const read of [store.getStatus("/repo"), store.refreshStatus("/repo")]) {
+      expect(describeAccessDenied(await read)?.code).toBe("user_disabled");
+    }
+    expect(fetchImpl.calls).toEqual([]);
+  } finally {
+    setCallerAccountOff(false);
+  }
+  // Nothing of it was kept.
+  expect((await store.getStatus("/repo")).branch).toBe("main");
+});

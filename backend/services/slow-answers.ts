@@ -136,13 +136,15 @@ export const SLOW_ANSWER_SECONDS = {
   // folder (6 + 3 x 10 = 36, + 5 = 41); diff: two top-folder calls, the
   // diff, a status and a --no-index diff (6 + 5 x 10 = 56, + 5 = 61); log
   // with a path: two top-folder calls, the log and, when that fails, a status
-  // (6 + 4 x 10 = 46, + 5 = 51); the others make one call (6 + 10 + 5 = 21).
+  // (6 + 4 x 10 = 46, + 5 = 51); commit-files (a merge)
+  // and show (a missing file) may ask a second call (6 + 2 x 10 + 5 = 31); the
+  // others make one call (6 + 10 + 5 = 21).
   "GET /api/git/status": GIT_STATE_FOLDER_RULE + 3 * GIT_CALL + MARGIN,
   "GET /api/git/diff": GIT_STATE_FOLDER_RULE + 5 * GIT_CALL + MARGIN,
   "GET /api/git/log": GIT_STATE_FOLDER_RULE + 4 * GIT_CALL + MARGIN,
   "GET /api/git/branches": GIT_STATE_FOLDER_RULE + GIT_CALL + MARGIN,
-  "GET /api/git/show": GIT_STATE_FOLDER_RULE + GIT_CALL + MARGIN,
-  "GET /api/git/commit-files": GIT_STATE_FOLDER_RULE + GIT_CALL + MARGIN,
+  "GET /api/git/show": GIT_STATE_FOLDER_RULE + 2 * GIT_CALL + MARGIN,
+  "GET /api/git/commit-files": GIT_STATE_FOLDER_RULE + 2 * GIT_CALL + MARGIN,
   "GET /api/git/stash": GIT_STATE_FOLDER_RULE + GIT_CALL + MARGIN,
   // Files under per-user isolation, through the root helper: content is a
   // stat and a read (2 x 30 = 60, + 5 = 65); a download and a folder list

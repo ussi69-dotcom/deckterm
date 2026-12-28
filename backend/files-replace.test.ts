@@ -274,6 +274,27 @@ test("apply happy path: mutates the file and writes both audit rows", async () =
   expect(onDisk).toBe("hello REPLACED world\n");
 });
 
+test("a plain file given as the folder is refused with a sentence, in the preview and in the replace", async () => {
+  const dir = await mkdtemp(join(allowedRoot, "file-as-folder-"));
+  const file = join(dir, "a.txt");
+  await writeFile(file, "hello NEEDLE world\n");
+  const request = { cwd: file, query: "NEEDLE", replacement: "REPLACED" };
+  const refusal = { status: 400, body: { error: `${file} is a file, not a folder` } };
+  const { res, data } = await preview(request);
+  expect({ status: res.status, body: data }).toEqual(refusal);
+
+  // The replace is refused too, with a token of a preview of the real folder.
+  const { data: shown } = await preview({ ...request, cwd: dir });
+  const applied = await replaceReq({
+    ...request,
+    preview: false,
+    previewToken: shown.previewToken,
+    files: [shown.files[0].path],
+  });
+  expect({ status: applied.status, body: await applied.json() }).toEqual(refusal);
+  expect(await readFile(file, "utf8")).toBe("hello NEEDLE world\n");
+});
+
 test("token misuse: an invalid token is rejected and does NOT burn the nonce for the real token", async () => {
   const dir = await mkdtemp(join(allowedRoot, "invalid-token-"));
   const file = join(dir, "a.txt");

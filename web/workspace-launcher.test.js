@@ -107,13 +107,10 @@ test("planRecentDirectories: current dir first, then by activity, unique, max 5"
       live("b", "/home/u/web", 300),
       ended("c", "/srv/logs", 200),
       live("d", "", 400),
+      live("e", "/tmp", 30),
+      live("f", "/opt/tool", 10),
+      live("g", "/var", 5),
     ],
-    registry: {
-      r1: { cwd: "/opt/tool", createdAt: 10 },
-      r2: { cwd: "/home/u/api", createdAt: 20 },
-      r3: { cwd: "/tmp", createdAt: 30 },
-      r4: { cwd: "/var", createdAt: 5 },
-    },
   });
   expect(dirs.map((d) => d.path)).toEqual([
     "/home/u/web",
@@ -127,6 +124,94 @@ test("planRecentDirectories: current dir first, then by activity, unique, max 5"
     { path: "/", name: "/" },
   ]);
   expect(planRecentDirectories()).toEqual([]);
+});
+
+test("the launcher's directories come from the server's list for this person, never from the browser's own record", async () => {
+  // A record in the browser may be another person's: it is not an input.
+  expect(
+    planRecentDirectories({
+      catalog: [live("a", "/home/u/api", 1)],
+      registry: { r1: { cwd: "/srv/other", createdAt: 10 } },
+    }).map((d) => d.path),
+  ).toEqual(["/home/u/api"]);
+  const app = await Bun.file(new URL("./app.js", import.meta.url)).text();
+  const call = app.slice(app.indexOf("api.planRecentDirectories({"));
+  expect(call.slice(0, call.indexOf("})"))).not.toContain("egistry");
+});
+
+test("the person's own recent folders follow the server's sessions, unique and within the limit", async () => {
+  const recentFolders = [
+    { cwd: "/home/u/web/", label: "web", lastUsedAt: 9 },
+    { cwd: "/srv/one", label: "one", lastUsedAt: 8 },
+    { cwd: "/srv/two", label: "two", lastUsedAt: 7 },
+    { cwd: "/srv/three", label: "three", lastUsedAt: 6 },
+  ];
+  const paths = (input) => planRecentDirectories(input).map((d) => d.path);
+  expect(paths({ currentCwd: "/home/u", catalog: [live("a", "/home/u/web", 1)], recentFolders })).toEqual([
+    "/home/u",
+    "/home/u/web",
+    "/srv/one",
+    "/srv/two",
+    "/srv/three",
+  ]);
+  const many = Array.from({ length: 4 }, (_, i) => live(`s${i}`, `/d${i}`, 9 - i));
+  expect(paths({ currentCwd: "/home/u", catalog: many, recentFolders })).toEqual(["/home/u", "/d0", "/d1", "/d2", "/d3"]);
+  // No session listed: the launcher still offers more than the current folder.
+  expect(paths({ currentCwd: "/home/u", recentFolders })).toHaveLength(5);
+  expect(paths({ recentFolders: "junk" })).toEqual([]);
+  expect(paths({ recentFolders: [null, {}] })).toEqual([]);
+  // The page hands over the list the palette's Workspaces rows use.
+  const app = await Bun.file(new URL("./app.js", import.meta.url)).text();
+  const call = app.slice(app.indexOf("api.planRecentDirectories({"));
+  expect(call.slice(0, call.indexOf("}),"))).toContain("recentFolders: this.loadRecentWorkspaceEntries()");
+});
+
+test("a page start drops the browser's record of sessions the server does not list for this person", async () => {
+  const app = await Bun.file(new URL("./app.js", import.meta.url)).text();
+  const cut = (from, to) => app.slice(app.indexOf(from), app.indexOf(to, app.indexOf(from)));
+  const SessionRegistry = new Function(
+    "localStorage",
+    "dbg",
+    `${cut("class SessionRegistry {", "\n// =====")}\nreturn SessionRegistry;`,
+  );
+  const start = async (answer) => {
+    const kept = new Map([
+      [
+        "deckterm-session-registry",
+        JSON.stringify({ old: { cwd: "/srv/other" }, closing: { cwd: "/home/u/api" } }),
+      ],
+    ]);
+    const Registry = SessionRegistry(
+      { getItem: (key) => kept.get(key) ?? null, setItem: (key, value) => kept.set(key, value) },
+      () => {},
+    );
+    const page = new Function(
+      "fetch",
+      "window",
+      "dbg",
+      "console",
+      `return ({\n${cut("  async checkExistingTerminals() {", "\n  async reconnectToTerminal(")}\n});`,
+    )(async () => answer(), {}, () => {}, { error() {} });
+    page.sessionRegistry = new Registry();
+    page.loadSetupStatus = async () => {};
+    page.planLauncherSetup = () => null;
+    page.createTerminal = async () => {};
+    await page.checkExistingTerminals();
+    return Object.keys(JSON.parse(kept.get("deckterm-session-registry")));
+  };
+  const list = (rows, status = 200) => ({ ok: status < 400, status, json: async () => rows });
+  expect(await start(() => list([]))).toEqual([]);
+  // A closed tab that can still be restored is this person's.
+  expect(
+    await start(() => list([live("closing", "/home/u/api", 1, { terminationScheduledAt: 9 })])),
+  ).toEqual(["closing"]);
+  // No list, no cleaning: a refusal or a lost connection says nothing.
+  expect(await start(() => list({}, 503))).toEqual(["old", "closing"]);
+  expect(
+    await start(() => {
+      throw new Error("offline");
+    }),
+  ).toEqual(["old", "closing"]);
 });
 
 test("planLauncherShortcuts picks the listed shortcuts in order, skipping unknown ids", () => {

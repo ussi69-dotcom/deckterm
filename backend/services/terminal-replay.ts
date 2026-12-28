@@ -40,3 +40,21 @@ export const TMUX_CLIENT_MODE_RESTORE = "\x1b[?2004h";
 export function clientModeRestoreFor(terminal: { tmuxBacked: boolean }): string {
   return terminal.tmuxBacked ? TMUX_CLIENT_MODE_RESTORE : "";
 }
+
+/**
+ * What a page's terminal gets when it connects again: clear the screen and the
+ * scrollback (ESC[3J), then the capture. The capture is the pane's whole
+ * history and its screen, and the page may still hold the same lines from
+ * before the reconnect; without the clear they would stand above the replay
+ * again. The line feed after the capture's last row is left out: it would
+ * scroll the screen up by one row, and tmux's next repaint would show the row
+ * that left it a second time.
+ *
+ * What the capture does not have is gone from the page then: lines older than
+ * the history that tmux keeps, and lines that `clear` removed there. The
+ * in-memory buffer (a terminal without tmux, or no capture) is not sent behind
+ * this: it can hold less than the page does.
+ */
+export function tmuxReplayForTerminal(capture: string): string {
+  return `\x1b[2J\x1b[H\x1b[3J${formatTmuxCaptureForTerminal(capture.replace(/\r?\n$/, ""))}`;
+}

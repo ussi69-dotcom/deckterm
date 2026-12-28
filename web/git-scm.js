@@ -131,12 +131,25 @@ function diffSources(mode, file, commit) {
 // whose changes are all staged is empty, and so is the staged diff of a file
 // with nothing staged: then the side that has the changes is shown. A file
 // with changes on both sides, and the commit and conflict views, keep the mode.
-function diffModeForSelection(mode, groups, path) {
+// A staged deletion and a new file at its path are two rows with one path,
+// each with one side; `untracked` says that the new file's row is selected.
+function diffModeForSelection(mode, groups, path, untracked) {
   const listed = (key) =>
     (Array.isArray(groups?.[key]) ? groups[key] : []).some(
       (file) => file && file.path === path,
     );
-  const unstaged = listed("changes") || listed("untracked");
+  const stagedFiles = Array.isArray(groups?.staged) ? groups.staged : [];
+  const unstaged =
+    listed("changes") ||
+    listed("untracked") ||
+    stagedFiles.some((file) => file?.path === path && file.unstagedStatus);
+  if (
+    (mode === "working" || mode === "staged") &&
+    listed("staged") &&
+    listed("untracked")
+  ) {
+    return untracked ? "working" : "staged";
+  }
   if (mode === "working" && listed("staged") && !unstaged) return "staged";
   if (mode === "staged" && !listed("staged") && unstaged) return "working";
   return mode;

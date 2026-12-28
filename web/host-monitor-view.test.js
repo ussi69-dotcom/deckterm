@@ -1303,8 +1303,8 @@ describe("runs over time", () => {
       expect(page.all("run-edge").map((el) => el.textContent.length > 0)).toEqual([true, true]);
       const order = page.one("content").children.map((el) => [el.dataset.tab, ...el.children.map((part) => part.className.replace("host-monitor-", ""))]);
       expect(order).toEqual([
-        ["overview", "empty", "overview-cards", "overview-running", "overview-look", "overview-server"],
-        ["measuring", "empty", "runs"],
+        ["overview", "empty", "reserved", "overview-cards", "overview-running", "overview-look", "overview-server"],
+        ["measuring", "reserved", "empty", "runs"],
         ["services", "production", "empty", "holders", "engine-panels"],
         ["cards", "tiles", "gpu-panels"],
         ["server", "server", "panel"],
@@ -6038,14 +6038,15 @@ describe("the tabs", () => {
     const rows = (page, name) => page.all("overview-" + name).filter(visible);
     const saying = (page, name) => section(page, name).find("host-monitor-overview-none").filter(visible).map((el) => el.textContent);
 
-    test("four sections in their order, each named by its heading", async () => {
+    test("five sections in their order, each named by its heading", async () => {
       const page = telling();
       await page.open();
-      const sections = ["cards", "running", "look", "server"].map((name) => section(page, name));
-      expect(sections.map((el) => tabPanel(page, "overview").contains(el))).toEqual([true, true, true, true]);
+      const sections = [page.one("reserved"), ...["cards", "running", "look", "server"].map((name) => section(page, name))];
+      // Behind the line that says why there is nothing to show.
+      expect(tabPanel(page, "overview").children.slice(1)).toEqual(sections);
       const headings = sections.map((el) => el.children[0]);
       expect(headings.map((el) => [el.tagName, el.textContent])).toEqual([
-        ["h3", "On the cards now"], ["h3", "Running now"], ["h3", "Needs a look"], ["h3", "This server"],
+        ["h3", "Reserved"], ["h3", "On the cards now"], ["h3", "Running now"], ["h3", "Needs a look"], ["h3", "This server"],
       ]);
       expect(sections.map((el) => el.getAttribute("aria-labelledby"))).toEqual(headings.map((el) => el.id));
     });
@@ -6271,6 +6272,81 @@ describe("the tabs", () => {
       await page.open();
       const overview = tabPanel(page, "overview");
       for (const name of ["chart", "panel", "holders-table", "earlier-table", "holder-setting"]) expect([name, overview.find("host-monitor-" + name)]).toEqual([name, []]);
+    });
+  });
+
+  describe("who has reserved the cards", () => {
+    const NOT_KNOWN = "Who has reserved the cards is not known now";
+    const NOBODY = "Nobody has reserved the cards";
+    const BOTH = ["overview", "measuring"];
+    const nobody = { taken: false, readAtMs: START_MS };
+    const taken = (overrides = {}) => ({
+      taken: true, who: "Example team", job: "Latency sweep", sinceMs: START_MS - 60_000, untilMs: START_MS + 188 * 60_000, cards: [1], readAtMs: START_MS, ...overrides,
+    });
+    const having = (slot) => reply(200, full({ slot }));
+    const part = (page, id) => tabPanel(page, id).find("host-monitor-reserved")[0];
+    const wordsOf = (page, id) =>
+      ["said", "job", "who", "cards", "time", "outside"].flatMap((name) => part(page, id).find("host-monitor-reserved-" + name)).filter(({ hidden }) => !hidden).map((el) => el.textContent);
+    const empties = (page, id) => tabPanel(page, id).find("host-monitor-empty").filter(visible).map((el) => el.textContent);
+
+    test("the same words first on Overview and first on Measuring", async () => {
+      const page = telling({ summaries: [having(taken())] });
+      await page.open();
+      for (const id of BOTH) {
+        await page.show(id);
+        expect([id, tabPanel(page, id).children.find(({ hidden }) => !hidden) === part(page, id)]).toEqual([id, true]);
+        expect(wordsOf(page, id)).toEqual([
+          "Latency sweep", "Example team", "GPU 1", expect.stringMatching(/^until (\d+ \w+ )?\d\d:\d\d, in 3 h 8 min$/), "GPU 0 is in use outside the reservation",
+        ]);
+      }
+      const named = BOTH.map((id) => [part(page, id).getAttribute("aria-labelledby"), part(page, id).children[0].id, part(page, id).children[0].textContent]);
+      expect(named).toEqual(BOTH.map((id) => [`host-monitor-reserved-title-${id}`, `host-monitor-reserved-title-${id}`, "Reserved"]));
+    });
+
+    test("not there without the field, nor before the first summary", async () => {
+      for (const summaries of [[reply(200, full())], [new Promise(() => {})]]) {
+        const page = telling({ summaries });
+        await page.open();
+        expect(BOTH.map((id) => part(page, id).hidden)).toEqual([true, true]);
+      }
+    });
+
+    test("nobody, and not known now: never the one for the other", async () => {
+      const page = telling({ summaries: [having(null), having(nobody), reply(500, {})] });
+      await page.open();
+      const both = () => BOTH.map((id) => wordsOf(page, id));
+      expect(both()).toEqual([[NOT_KNOWN], [NOT_KNOWN]]);
+      await page.advance(5000);
+      expect(both()).toEqual([[NOBODY], [NOBODY]]);
+      // The server does not answer, and after three times nobody knows any more.
+      await page.advance(10_000);
+      expect(both()).toEqual([[NOBODY], [NOBODY]]);
+      await page.advance(5000);
+      expect(both()).toEqual([[NOT_KNOWN], [NOT_KNOWN]]);
+    });
+
+    test("on Measuring also while there are no runs, whose own line says so once", async () => {
+      const waiting = telling({ summaries: [having(nobody)], runs: () => new Promise(() => {}) });
+      await waiting.open({ tab: "measuring" });
+      expect([visible(part(waiting, "measuring")), wordsOf(waiting, "measuring"), empties(waiting, "measuring")]).toEqual([true, [NOBODY], ["Loading"]]);
+      const bare = telling({ summaries: [reply(200, full({ provider: "none", gpus: [], holders: null, engines: null, slot: nobody }))] });
+      await bare.open({ tab: "measuring" });
+      expect([visible(part(bare, "measuring")), empties(bare, "measuring")]).toEqual([true, ["This server has no cards, so there are no runs on cards to show."]]);
+    });
+
+    test("its words are text, and drawing them again takes nothing from anybody", async () => {
+      const page = telling({ summaries: [having(taken({ job: "<b>one</b>" })), having(taken({ job: "<b>one</b>", readAtMs: START_MS + 60_000 }))] });
+      await page.open();
+      const el = part(page, "overview");
+      const [job] = el.find("host-monitor-reserved-job");
+      expect([job.textContent, job.children, job.title]).toEqual(["<b>one</b>", [], ""]);
+      tabButton(page, "overview").focus();
+      await page.advance(5000);
+      expect(wordsOf(page, "overview")[3]).toEndWith(", in 3 h 7 min");
+      expect([part(page, "overview") === el, el.find("host-monitor-reserved-job")[0] === job, page.doc.activeElement === tabButton(page, "overview")]).toEqual([true, true, true]);
+      expect([el.getAttribute("role"), el.getAttribute("aria-live")]).toEqual([null, null]);
+      // It is nothing that needs a look.
+      expect(page.one("overview-look").find("host-monitor-overview-none")[0].textContent).toBe("Nothing needs a look");
     });
   });
 });
@@ -8501,10 +8577,13 @@ describe("the details", () => {
               paused: pausedAs({ ...ENDED, ...BY_HOST, ...BY_SWITCH, stillOpen }),
             };
             const legend = () => page.panel("host.cpu").find("host-monitor-legend-value")[0].textContent;
-            const before = paused({ ...OF_SERVER, holders: null, watch: { atMs: START_MS, concerns: [] }, paused: pausedAs(BY_SWITCH) });
+            const before = paused({
+              ...OF_SERVER, holders: null, watch: { atMs: START_MS, concerns: [] }, slot: { taken: false, readAtMs: START_MS }, paused: pausedAs(BY_SWITCH),
+            });
+            const reserved = () => page.one("reserved-said").textContent;
             const page = withReads({ summaries: [reply(200, before), never(), reply(200, before)], quietReplies: [reply(409, refusal)] });
             await page.open({ tab: "server" });
-            expect([partsThere(page), legend()]).toEqual([[true, true], "3%"]);
+            expect([partsThere(page), legend(), reserved()]).toEqual([[true, true], "3%", "Nobody has reserved the cards"]);
             await page.click(page.one("quiet-button"));
             await page.click(page.one("confirm-pause"));
             await settle();
@@ -8514,6 +8593,7 @@ describe("the details", () => {
             expect([visible(page.one("quiet")), page.one("confirm").hidden, page.doc.activeElement === page.one("line-reads")]).toEqual([false, true, true]);
             expect([rowOf(page), partsThere(page), unread(page)]).toEqual([Array(3).fill("Paused by the host"), [false, false], GENERAL]);
             expect([headerOf(page, "host.volumes").textContent, legend()]).toEqual(["Paused by the host", "n/a"]);
+            expect(reserved()).toBe("Who has reserved the cards is not known now");
             expect(visible(page.one("line-look"))).toBe(false);
           }
         });

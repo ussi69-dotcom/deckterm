@@ -637,6 +637,24 @@ test("a refused change has one row per person and route in 10 minutes; the next 
   expect(rowsSince(before)).toEqual([...first, refusedRow("off-sub", RESIZE, { id: "t".repeat(128), suppressed: 3 })]);
 });
 
+test("the rows of a refused change and of a refused read keep an id of 128 characters whole and cut a longer one there", async () => {
+  let now = 0;
+  disabledPersonPace.reset(() => now);
+  const asked = [
+    ["POST", "/api/terminals/:id/resize", (id: string) => `/api/terminals/${id}/resize`],
+    ["GET", "/api/tasks/:id", (id: string) => `/api/tasks/${id}`],
+  ] as const;
+  const whole = "a".repeat(127) + "b";
+  for (const [method, pattern, path] of asked) {
+    for (const id of [whole, `${whole}c`, whole + "c".repeat(200)]) {
+      now += 60 * MINUTE;
+      const before = lastRow();
+      expect((await ask("off-sub", path(id), { method, ...bodyFor(method) })).status).toBe(403);
+      expect(rowsSince(before)).toEqual([refusedRow("off-sub", `${method} ${pattern}`, { id: whole, suppressed: 0 })]);
+    }
+  }
+});
+
 test("all refused reads of a person share one row an hour, however often a page asks", async () => {
   let now = 0;
   disabledPersonPace.reset(() => now);

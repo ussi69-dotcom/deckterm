@@ -19,10 +19,50 @@ any git write):
   top folder down. A leading part that exists and is not a real folder (a file, a symbolic link, a special file) is
   in the way. At the path itself a folder with something in it is in the way when the status says the file is
   deleted or changed its type in the work tree; a submodule, which is rightly a folder, is not.
-- An untracked folder is a repository of its own when its `.git` is a file or a link, or a folder that holds `HEAD`.
-- Either case refuses the **whole** request with 409, a reason (`path_in_the_way`, `nested_repository`), the paths
-  and one sentence for the person. Nothing is restored and nothing is removed, also not the other paths of the same
-  request. A look that fails refuses too.
+- A submodule is refused, by its own path, by a path inside it, and when a folder of the request holds one with changes.
+  `git restore` leaves it as it is and exits 0; with `submodule.recurse` it resets the files and the commit inside.
+  Status shows it as a modified path (new commits, changed or untracked files inside), and a modified path that is a
+  folder is a submodule. For a path inside one status lists nothing, so for such a path the route looks at every folder
+  of it for a `.git`. Beside other paths of a folder, one whose new commit is staged is left and named in `staged`.
+- An untracked folder is a repository of its own when its `.git` is a file or a link, or a folder that holds `HEAD`,
+  and also when it is a bare one: `HEAD`, `objects` and `refs` lie at its top. Git takes a bare one for an ordinary
+  folder, and `git clean` removes it.
+- An untracked path that lies inside such a repository is refused too. Git lists the files of a repository that was
+  made in a folder with tracked files as untracked files of the outer one, and `git clean` removes them. So the route
+  looks at every folder between the path and the top folder. A tracked file there is discarded as anywhere else.
+- The same holds for a repository deeper inside an untracked folder: git would keep it (a bare one it would remove)
+  and remove what is around it. One `git status -uall` over the untracked folders of the request names such
+  repositories, and for the bare ones the route looks into the folder of each listed file `HEAD`.
+- A deletion that is staged and a new file (or folder) at the same path are two rows of the panel with one path. The
+  Untracked row sends `untracked: true`, which limits the request to untracked entries: the new file is removed and
+  the deletion stays staged. Without it nobody can tell which of the two is meant, and the request is refused.
+  That refusal is for a path that fits both rows: the folder's own path with its slash (`x/` while the deletion of the
+  file `x` is staged) fits the folder only, so the folder is removed and the deletion stays staged.
+- A staged deletion with nothing at its path is brought back: the route unstages the deletion and restores the file. When
+  the file is still there (kept, and perhaps ignored by git), or when something else is staged in its place (a file
+  where its folder was, or files below its own path), the request is refused, because the text of the one or the other
+  may be nowhere else.
+- `git clean` runs first and `git restore` after it. An ignore file that is written back (a `.gitignore` at any depth, or
+  a tracked file that `core.excludesFile` names) would change what `git clean` removes or keeps, so the rules on the
+  disk, by which the person's list was made, decide. When the clean fails, nothing is restored, and the answer
+  says that some of the untracked files may already have been removed. When the restore fails, the answer says that some
+  of the changed files may already have been restored: git goes on after a file it cannot write, and a hook can fail
+  after all of them. After a clean that worked it names the removed paths in `discarded.untracked`; there is no
+  `discarded.tracked` in a failure. Files left because all their changes are staged are named in `staged` there too.
+- A file with a merge conflict together with an untracked path is refused: git restores nothing then, and the untracked
+  files would be gone already.
+- A file added with `git add -N` is refused: the index holds its name and no text, and `git restore` would write that
+  empty text over the only copy. Git shows such a file as added, renamed or copied on the side of the work tree.
+- A file whose changes are all staged is left as it is, because its text on the disk is the one in the index. A request
+  that names nothing else is refused. Beside other paths it is left out, and the answer names it in `staged`, not
+  among the `discarded` paths: nothing of it can be lost, and a folder with one staged file can still be discarded.
+- A request of which no path fits anything that can be discarded (ignored, not there, unchanged, or a tracked path with
+  `untracked: true`) is refused as `nothing_to_discard`, and the page reads the list again. When one path fits, the
+  others are only not named in the answer.
+- Each of these cases refuses the **whole** request with 409, a reason (`path_in_the_way`, `nested_repository`,
+  `staged_deletion`, `unresolved_conflict`, `intent_to_add`, `submodule`, `only_staged` when nothing else is named,
+  `nothing_to_discard`), the paths and one sentence for the person. Nothing is restored and nothing is removed, also
+  not the other paths of the same request. A look that fails refuses too.
 - A requested path that is exactly an untracked file or link means "remove this one". The tracked entries that
   status lists below that name (`docs/guide.md` for the file `docs`) are neither restored nor looked at, unless
   another requested path names them or a folder above them.
@@ -30,12 +70,25 @@ any git write):
   per-user isolation, and no link is followed.
 - Some disks keep the spelling of a name but find it under another one (upper and lower case, two Unicode forms).
   When only another spelling of a path part is listed, the route asks the disk once whether the tracked spelling is
-  there; if it is, the listed entry is what stands at that place.
+  there; if it is, the listed entry is what stands at that place. When a link is among the listed ones, the question
+  is about the entry itself, so a link that leads nowhere counts too.
+- An untracked folder of which something stayed (git clean keeps ignored files, and a repository in an ignored
+  folder) is not among the `discarded` paths of the answer; the answer names it in `kept`.
 
-**Limits that stay.** Something that appears in the way between the look and git's own work is not protected. A
-repository deeper inside an untracked folder is not looked for: git keeps it and removes what is around it. Without
-per-user isolation, on a disk that takes two spellings for one name, a link that leads nowhere under another
-spelling counts as free. A `.git` folder that holds only `HEAD` is refused although git would remove the folder.
+**Limits that stay.** Something that appears in the way between the look and git's own work is not protected.
+A submodule whose folder is missing has the status of a deleted file, so it is not refused: Git makes the folder again,
+empty (with `submodule.recurse`, with its files), and nothing is lost. A path inside an ignored repository is refused
+with the sentence for a submodule, because status lists neither.
+A file added with `git add -N` and then deleted has the status of any deleted file, so it is not refused, and Discard
+makes it again as an empty file, still added by name only. Its text went with the deletion, not with the Discard.
+A `.git` folder that holds only `HEAD`, and a `.git` link that leads nowhere, are refused although git would remove
+the folder: the link's target may only be away for the moment. When a folder lists two names that differ only in case
+or in the Unicode form of their letters and the disk takes one of them for the tracked name, the request is refused,
+because DeckTerm cannot tell which one. With per-user isolation every folder on the way to a tracked path costs one
+call of the root helper, whose request takes one folder. The route tells git to list untracked folders whatever the
+repository's `status.showUntrackedFiles` says, but the root helper does not allow that argument: with per-user
+isolation and the value `no`, untracked paths are not found: the answer does not name them, and a request of nothing
+else is refused as `nothing_to_discard`.
 
 ## 2. Search: results lost to DeckTerm's own folder
 
@@ -72,6 +125,9 @@ per-user isolation allows as it is. Without `-z` git prints a name that holds a 
 quote, a backslash or a control character in quotes with escapes, and the page then asked for a file of that quoted
 name. The server now reads such a name back exactly (`readGitPrintedName()`); a name that cannot be read back
 (bytes that are not valid UTF-8) is left out rather than returned as a wrong path.
+
+That form prints nothing for a merge commit. The server then asks for the range from the commit's first parent to the
+commit, in the same form, so a merge lists what it changed against its first parent.
 
 ## 5. Git history: a failure is shown as a failure
 

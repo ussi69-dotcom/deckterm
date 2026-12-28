@@ -450,6 +450,33 @@ test("openForWorkspace with reveal:false targets the workspace without opening",
   expect(controller.currentWorkspaceId).toBe("ws-2");
 });
 
+test("a folder is not read while the person's account is turned off: the list says why, as after the server's refusal", async () => {
+  const AccessDenied = require("./access-denied");
+  const refusal = { error: "DeckTerm account disabled", reason: "user_disabled" };
+  const asked = [];
+  const controller = new FileExplorerController({
+    fetchImpl: async (url) => {
+      asked.push(url);
+      return { ok: false, status: 403, json: async () => refusal };
+    },
+  });
+  // Another workspace or terminal is shown: Files follows it.
+  const follow = async (workspaceId) => {
+    controller.openForWorkspace(workspaceId, `/work/${workspaceId}`);
+    await controller.loadDir(`/work/${workspaceId}`, workspaceId);
+    return [asked.length, controller.loading, controller.error];
+  };
+  const refused = await follow("a");
+  expect(refused).toEqual([1, false, AccessDenied.describeAccessDenied(refusal).text]);
+  AccessDenied.setCallerAccountOff(true);
+  try {
+    expect(await follow("b")).toEqual(refused);
+    expect(controller.currentPath).toBe("/work/b");
+  } finally {
+    AccessDenied.setCallerAccountOff(false);
+  }
+});
+
 test("currentPathByWorkspace stores separate paths", () => {
   const { controller } = createController();
 

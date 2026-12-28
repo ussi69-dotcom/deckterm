@@ -424,6 +424,7 @@ const PaletteProviders = {
   splitFilePath,
   describePaletteSession,
   createPaletteMruStore,
+  PALETTE_MRU_KEY,
 };
 
 if (typeof window !== "undefined") {
@@ -448,4 +449,5 @@ if (typeof exports !== "undefined") {
   exports.splitFilePath = splitFilePath;
   exports.describePaletteSession = describePaletteSession;
   exports.createPaletteMruStore = createPaletteMruStore;
+  exports.PALETTE_MRU_KEY = PALETTE_MRU_KEY;
 }

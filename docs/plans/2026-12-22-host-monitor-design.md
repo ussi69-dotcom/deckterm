@@ -93,6 +93,12 @@ fixture folders.
   describes the runs it started. Switch: `DECKTERM_HOST_MONITOR_RUN_RECORDS`, the path of one
   folder, nothing by default. Design:
   [2026-12-23-host-monitor-records-design.md](2026-12-23-host-monitor-records-design.md).
+- **Who has reserved the cards**: `host-monitor-slot.ts`. One small text file in which somebody on the
+  host says who has the cards, for what and until when; the field `slot` of the summary. Switch:
+  `DECKTERM_HOST_MONITOR_SLOT_FILE`, the path of one file, nothing by default. Design:
+  [2026-12-26-host-monitor-slot-design.md](2026-12-26-host-monitor-slot-design.md).
+  - "Nobody" is said only after a clear "it is not there"; what cannot be read is null.
+  - It is only shown: no run, no event and no action follows from it.
 - **What needs a look**: `host-monitor-watch.ts`. Concerns and happenings, worked out from the
   readings above (`GET /api/host/events`). No switch of its own. Design:
   [2026-12-23-host-monitor-watch-design.md](2026-12-23-host-monitor-watch-design.md); the kinds
@@ -128,8 +134,8 @@ fixture folders.
 - **The GPU group in the toolbar**: `host-monitor.js`, `host-monitor-format.js`. Stands beside the
   load chips. Design: this file, "The strip".
   - It is what says whether the Monitor is offered.
-- **The Monitor**: `host-monitor-view.js` (the core), ten part files `host-monitor-view-<part>.js`
-  (`dom`, `charts`, one per tab, `detail` and `production`) and `host-monitor-data.js`. A window on desktop, a
+- **The Monitor**: `host-monitor-view.js` (the core), eleven part files `host-monitor-view-<part>.js`
+  (`dom`, `charts`, `slot`, one per tab, `detail` and `production`) and `host-monitor-data.js`. A window on desktop, a
   sheet on phones. Design:
   [2026-12-22-host-monitor-view-design.md](2026-12-22-host-monitor-view-design.md).
   - The core and the part files are joined through two objects: `view` for the state and for every
@@ -159,6 +165,9 @@ fixture folders.
   was read meanwhile. Design:
   [2026-12-24-host-monitor-reads-design.md](2026-12-24-host-monitor-reads-design.md).
   - Every word of them is there, and no sentence may claim more than the answer knows.
+- **The part "Reserved"**: `host-monitor-slot.js` (pure), `host-monitor-view-slot.js`. First on
+  Overview and on Measuring, with the same words. Design:
+  [2026-12-26-host-monitor-slot-design.md](2026-12-26-host-monitor-slot-design.md).
 - **The defined services**: `host-services.js` (pure), `host-monitor-view-production.js`. The list on
   the tab Services, a service's detail and the way from a button to the result. Design:
   [2026-12-25-host-monitor-services-design.md](2026-12-25-host-monitor-services-design.md).

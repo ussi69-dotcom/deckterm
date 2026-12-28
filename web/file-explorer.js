@@ -1729,6 +1729,11 @@ class FileExplorerController {
     }
 
     try {
+      // For a turned-off account: the refusal the server would give, unasked.
+      if (getAccessDenied()?.callerAccountOff?.()) {
+        const refusal = { error: "DeckTerm account disabled", reason: "user_disabled" };
+        throw new Error(explainApiError(refusal, "Cannot read directory", 403));
+      }
       const res = await this.fetchImpl(
         `/api/browse?path=${encodeURIComponent(nextPath)}&files=true`,
       );

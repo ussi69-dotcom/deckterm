@@ -13,7 +13,8 @@ import {
 // (docs/plans/2026-12-22-host-monitor-view-design.md), its line on top, its tabs and its
 // Overview (docs/plans/2026-12-24-host-monitor-tabs-design.md), and the detail of a run and
 // of a card with its address (docs/plans/2026-12-24-host-monitor-details-design.md), and
-// what the Monitor itself reads (docs/plans/2026-12-24-host-monitor-reads-design.md). The
+// what the Monitor itself reads (docs/plans/2026-12-24-host-monitor-reads-design.md), and who
+// has reserved the cards (docs/plans/2026-12-26-host-monitor-slot-design.md). The
 // server's answers are given here, so no card and no monitor on the instance under test
 // takes part. The view itself has unit tests (web/host-monitor-view.test.js).
 
@@ -62,6 +63,14 @@ const summary = () => ({
   },
   mayQuiet: true,
 });
+
+// The cards are reserved: two of the four, until in three hours.
+const exampleSlot = () => {
+  const readAtMs = Date.now();
+  return {
+    taken: true, who: "Example team", job: "Latency sweep", sinceMs: readAtMs - 60_000, untilMs: readAtMs + 3 * 3_600_000, cards: [0, 1], readAtMs,
+  };
+};
 
 // Two containers with engines and one plain process, as in the example data.
 const START_S = Math.floor(Date.now() / 1000);
@@ -717,6 +726,8 @@ test.describe("the Monitor", () => {
   let groups: ReturnType<typeof exampleGroups> | null | undefined;
   // The server's health; null: switched off or not known; undefined: not sent.
   let health: ReturnType<typeof exampleHealth> | null | undefined;
+  // Who has reserved the cards; undefined: no slot file is set.
+  let slot: ReturnType<typeof exampleSlot> | undefined;
   // The history keys the server has nothing for.
   let silent: RegExp | null = null;
   // For so many seconds before now the history has nothing at all.
@@ -761,6 +772,7 @@ test.describe("the Monitor", () => {
     disks = null;
     groups = undefined;
     health = undefined;
+    slot = undefined;
     silent = null;
     unreadS = 0;
     drawn = steadily;
@@ -790,7 +802,7 @@ test.describe("the Monitor", () => {
         summaries += 1;
         const own = { ...summary(), ...cards };
         const host = { ...own.host, ...disks?.flows };
-        const answer = { ...own, host, holders, engines, volumes: disks?.volumes, groups, health, watch, ...(tellsReads ? { paused } : {}) };
+        const answer = { ...own, host, holders, engines, volumes: disks?.volumes, groups, health, watch, slot, ...(tellsReads ? { paused } : {}) };
         return route.fulfill({ json: offered ? answer : { enabled: false } });
       },
     );
@@ -2717,6 +2729,27 @@ test.describe("the Monitor", () => {
       await expect(look).toContainText("What needs a look is not known now");
       await expect(look).not.toContainText("Nothing needs a look");
       await expect(linePart(page, "look")).toBeHidden();
+    });
+
+    test("who has reserved the cards stands first on Overview and on Measuring, with the same words", async ({ page }) => {
+      everything();
+      const reserved = (label: Tab) => tabPanel(page, label).locator(".host-monitor-reserved");
+      const words = (label: Tab) => reserved(label).locator(".host-monitor-reserved-line > span:not([hidden])");
+      await open(page);
+      await openMonitor(page);
+      await expect(overview(page, "cards")).toBeVisible();
+      await expect(reserved("Overview")).toBeHidden();
+
+      slot = exampleSlot();
+      for (const label of ["Overview", "Measuring"] as const) {
+        await showTab(page, label);
+        await expect(reserved(label)).toBeVisible();
+        await expect(reserved(label)).toHaveAccessibleName("Reserved");
+        await expect(tabPanel(page, label).getByRole("heading", { level: 3 }).first()).toHaveText("Reserved");
+        await expect(words(label)).toHaveText(["Latency sweep", "Example team", "GPU 0 and 1", /^until .*\d\d:\d\d, in 3 h$/]);
+        await expect(reserved(label).locator(".host-monitor-reserved-outside")).toHaveText("GPU 2 and 3 are in use outside the reservation");
+        expect((await topNow(page)).sideways).toBeLessThan(2);
+      }
     });
 
     test("every row of Overview leads where its name says", async ({ page }) => {

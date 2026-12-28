@@ -326,6 +326,9 @@ test("onboarding doctor API returns a Cloudflare setup wizard plan", async () =>
   expect(payload.wizard.snippets.cloudflared).toContain(
     "service: http://127.0.0.1:4174",
   );
+  expect(payload.wizard.snippets.cloudflared).toContain(
+    `credentials-file: ${process.env.HOME}/.cloudflared/deckterm.json`,
+  );
   expect(payload.wizard.snippets.systemd).toContain("ExecStart=");
   expect(payload.wizard.remediations).toContainEqual(
     expect.objectContaining({

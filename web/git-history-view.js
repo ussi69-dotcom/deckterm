@@ -88,6 +88,22 @@ function failureText(body, status) {
   return format ? format(body, fallback) : body?.error || fallback;
 }
 
+// Whether the person's account is turned off (web/access-denied.js); false
+// where the module cannot be resolved.
+function historyAccountOff() {
+  if (typeof window !== "undefined" && window.AccessDenied) {
+    return Boolean(window.AccessDenied.callerAccountOff?.());
+  }
+  if (typeof require !== "undefined") {
+    try {
+      return Boolean(require("./access-denied").callerAccountOff());
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 // ── DOM controller ────────────────────────────────────────────────────────────
 
 // Options:
@@ -181,13 +197,27 @@ class GitHistoryViewController {
     this.unmount();
   }
 
-  // Reload history from the server (used when the cwd or path changes).
+  // The number of the last load when it failed and none has started since,
+  // else null. A refresh of the view asks for such a history again.
+  get failedLoad() {
+    return this._error && !this._loading ? this._loadId : null;
+  }
+
+  // Reload history from the server (used when the cwd or path changes, and
+  // after a load that failed).
   refresh() {
     this._loaded = false;
     return this._load();
   }
 
   // ── Data ─────────────────────────────────────────────────────────────────
+
+  // The server's answer; for a turned-off account the refusal it would give,
+  // unasked.
+  async _ask(url) {
+    if (!historyAccountOff()) return this._fetchImpl(url);
+    return { ok: false, status: 403, json: async () => ({ reason: "user_disabled" }) };
+  }
 
   async _load() {
     const cwd = this.cwd;
@@ -207,8 +237,7 @@ class GitHistoryViewController {
     this._render(); // show loading state
 
     try {
-      const fetchFn = this._fetchImpl;
-      if (!fetchFn) throw new Error("No fetch available");
+      if (!this._fetchImpl) throw new Error("No fetch available");
       let url = `/api/git/log?cwd=${encodeURIComponent(cwd)}&limit=50`;
       if (this.path) {
         url += `&path=${encodeURIComponent(this.path)}`;
@@ -219,7 +248,7 @@ class GitHistoryViewController {
           url += `&gitTop=${encodeURIComponent(top)}`;
         }
       }
-      const res = await fetchFn(url);
+      const res = await this._ask(url);
       if (!res.ok) {
         const body = await res.json().catch(() => ({}));
         if (loadId !== this._loadId) return;
@@ -385,10 +414,9 @@ class GitHistoryViewController {
     errors.delete(fullHash);
     this._render();
     try {
-      const fetchFn = this._fetchImpl;
       const cwd = this._listCwd;
-      if (!fetchFn || !cwd) throw new Error("no fetch/cwd");
-      const res = await fetchFn(
+      if (!this._fetchImpl || !cwd) throw new Error("no fetch/cwd");
+      const res = await this._ask(
         `/api/git/commit-files?cwd=${encodeURIComponent(cwd)}&commit=${encodeURIComponent(fullHash)}`,
       );
       const data = await res.json().catch(() => ({}));

@@ -26,6 +26,10 @@
 // there are, where a part lives and the words of the line and of the first tab come from
 // web/host-monitor-tabs.js and web/host-monitor-overview.js.
 //
+// A server whose summary has the field "slot" has a part "Reserved" first on Overview and
+// first on Measuring (docs/plans/2026-12-26-host-monitor-slot-design.md): who has reserved
+// the cards. Nothing more is asked for; its words come from web/host-monitor-slot.js.
+//
 // A run and a card have a detail each (docs/plans/2026-12-24-host-monitor-details-design.md),
 // which takes the place of the tab's content. What is shown, with the range and the choice of
 // cards, is a place: the page keeps it in its address, tells it to open() or goTo(), and is
@@ -43,9 +47,9 @@
 // "production".
 //
 // The code of the parts is in files of its own beside this one, host-monitor-view-<part>.js:
-// the element helpers (dom), the chart panels (charts), one for each tab and one for the
-// details. This one has what they share: the state, the requests and their timers, the line,
-// the tabs, the controls and the way from place to place.
+// the element helpers (dom), the chart panels (charts), who has reserved the cards (slot),
+// one for each tab and one for the details. This one has what they share: the state, the
+// requests and their timers, the line, the tabs, the controls and the way from place to place.
 // Each part is a function that is given two objects and returns its functions: view, which has
 // everything that changes and every function that another file calls, and kit, which has what
 // never changes. They are joined when the view is made (createHostMonitorView).
@@ -136,8 +140,8 @@
     };
   }
 
-  // The same of the server's own figures, which the host's pause ends too. What an older
-  // server never sends stays so.
+  // The same of the server's own figures and of who has reserved the cards, which the host's
+  // pause ends too. What an older server never sends stays so.
   function withoutServer(summary) {
     const unread = (part) => (part === undefined ? undefined : null);
     return {
@@ -146,6 +150,7 @@
       volumes: unread(summary.volumes),
       groups: unread(summary.groups),
       health: unread(summary.health),
+      slot: unread(summary.slot),
     };
   }
 
@@ -162,6 +167,11 @@
   function resolveOverview() {
     if (typeof window !== "undefined" && window.HostMonitorOverview) return window.HostMonitorOverview;
     return typeof require !== "undefined" ? require("./host-monitor-overview") : null;
+  }
+
+  function resolveSlot() {
+    if (typeof window !== "undefined" && window.HostMonitorSlot) return window.HostMonitorSlot;
+    return typeof require !== "undefined" ? require("./host-monitor-slot") : null;
   }
 
   function resolveDetails() {
@@ -190,6 +200,7 @@
   const PARTS = {
     dom: () => require("./host-monitor-view-dom"),
     charts: () => require("./host-monitor-view-charts"),
+    slot: () => require("./host-monitor-view-slot"),
     overview: () => require("./host-monitor-view-overview"),
     measuring: () => require("./host-monitor-view-measuring"),
     services: () => require("./host-monitor-view-services"),
@@ -537,6 +548,7 @@
       details,
       reads,
       serviceWords,
+      slot: resolveSlot(),
       // The line of the feature guide for what has this key there.
       tooltipOf: (key) => resolveGuide()?.describeAction?.(key) ?? "",
       HEADINGS,
@@ -1629,6 +1641,8 @@
         tabButtons: new Map(),
         tabPanels: new Map(),
         empty: new Map(),
+        // The part "Reserved" of each tab that has it.
+        reserved: new Map(),
         panels: new Map(),
         tiles: new Map(),
         rows: new Map(),
@@ -1674,8 +1688,9 @@
       view.ui.gpuPanels.append(...data.PANELS.filter((panel) => !data.isServerPanel(panel)).map(view.buildPanel));
       view.ui.enginePanels = element("div", "engine-panels");
       const parts = {
-        overview: [buildEmpty("overview"), ...view.buildOverview()],
-        measuring: [buildEmpty("measuring"), view.buildRuns()],
+        overview: [buildEmpty("overview"), view.buildReserved("overview"), ...view.buildOverview()],
+        // Who has reserved the cards is told also while there are no runs.
+        measuring: [view.buildReserved("measuring"), buildEmpty("measuring"), view.buildRuns()],
         // What it says while nobody holds a card stands where the holders do.
         services: [view.buildProduction(), buildEmpty("services"), view.buildHolders(), view.ui.enginePanels],
         cards: [view.ui.tileRow, view.ui.gpuPanels],
@@ -1758,6 +1773,7 @@
       drawValues();
       view.drawLook();
       view.drawEvents();
+      view.drawReserved();
       view.drawOverview();
       view.drawDetail();
     }

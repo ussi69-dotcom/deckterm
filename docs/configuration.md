@@ -111,6 +111,7 @@ What the server and its GPUs are doing, in the toolbar strip and over time
 | `DECKTERM_HOST_MONITOR_HEALTH` | `auto` | `auto`: wherever the monitor is on, it also reads what the system reports about the machine: temperatures, software arrays, memory errors and how much of the time work waits, see below. `off`: nothing of that is read, recorded or shown. Any other value is a configuration problem: the server says so and does not start. |
 | `DECKTERM_HOST_MONITOR_RUN_RECORDS` | none | The absolute path of one folder in which a harness (a tuning script, a benchmark) keeps a record of every engine run it started, see below. Unset or empty: nothing is read. A value that is not an absolute path is a configuration problem: the server says so and does not start. A folder that is not there is no such problem; the runs' answer then says that not everything could be read. |
 | `DECKTERM_HOST_MONITOR_QUIET_FILE` | none | The absolute path of one file by which the host pauses the monitor: while something is there under that path, or when that cannot be checked, the Monitor reads nothing of the machine, and some reads of the rest of DeckTerm are held back, see below. Unset or empty: there is no such file and nobody looks. A value that is not the absolute path of a file, or that is DeckTerm's own state file (`host-monitor-reader.json` in the state folder), is a configuration problem: the server says so and does not start. |
+| `DECKTERM_HOST_MONITOR_SLOT_FILE` | none | The absolute path of one small text file in which somebody on the host says who has reserved the cards, for what and until when, see below. The Monitor shows it and does nothing else with it. Unset or empty: nothing is read and nothing of it is shown. With `DECKTERM_HOST_MONITOR=synthetic` it is ignored, and there is an example reservation. A value that is not the absolute path of a file, or that is DeckTerm's own state file (`host-monitor-reader.json` in the state folder), is a configuration problem: the server says so and does not start. |
 | `DECKTERM_HOST_SERVICES` | `off` | What the Monitor does with the services that the host defines. `off`: nothing is asked and nothing is shown. `example`: example services, only together with `DECKTERM_HOST_MONITOR=synthetic`. `preview`: the host's helper is asked what there is and what an action would do, and no action is ever sent. `act`: start, stop and restart are sent too. `preview` and `act` need `DECKTERM_HOST_MONITOR=auto` and the socket below. A pair that does not fit is a configuration problem: the server says so and does not start. |
 | `DECKTERM_HOST_SERVICES_SOCKET` | none | The absolute path of the socket on which the host's helper listens, at most 107 bytes. Unset or empty: there is no helper. Before every request DeckTerm checks that it is a socket that root owns. |
 
@@ -123,14 +124,14 @@ down is answered with an error, because it would not survive a restart.
 **The host can pause it too**, for a measurement on the same machine
 (`docs/plans/2026-12-25-host-monitor-host-pause-design.md`). With `DECKTERM_HOST_MONITOR_QUIET_FILE` set, the server
 looks every 5 seconds whether that file is there; its content is never read. While it is there the Monitor reads nothing
-else of the machine: not the cards, the driver, the processes that hold the cards, the engines, the run records and the
-control groups, and not the server's own counters, its disks and network, its filesystems and its health. The charts
-have a gap for that time, and the counts of reads are zero. The toolbar's figures, the process list for the pages'
-lists, the look for operator sessions and git for the list of terminals are not read either: each answers what was known
-before, or that nothing is known. The toolbar's answer says so (`pausedBy`) and how old its figures are (`ageMs`). Still
-running are DeckTerm's check of itself, its questions to its own tmux server, and its list of the processes when an
-agent ends or a session is taken up again; the Monitor shows and counts all of that. No button ends this pause: a
-request to resume is answered with 409, and its text says whether the pause is in force or only asked for, and whether
+else of the machine: not the cards, the driver, the processes that hold the cards, the engines, the run records, the
+slot file and the control groups, and not the server's own counters, its disks and network, its filesystems and its
+health. The charts have a gap for that time, and the counts of reads are zero. The toolbar's figures, the process list
+for the pages' lists, the look for operator sessions and git for the list of terminals are not read either: each answers
+what was known before, or that nothing is known. The toolbar's answer says so (`pausedBy`) and how old its figures are
+(`ageMs`). Still running are DeckTerm's check of itself, its questions to its own tmux server, and its list of the
+processes when an agent ends or a session is taken up again; the Monitor shows and counts all of that. No button ends this
+pause: a request to resume is answered with 409, and its text says whether the pause is in force or only asked for, and whether
 the switch pauses the cards too. It is a pause of reading, not a stop of the service.
 
 **Whoever can create that file decides when the monitor reads.** Take a path for this alone. A path that other
@@ -184,6 +185,34 @@ once a minute or with every sample when samples are rarer; the design lists the 
 file is kept, no command line either. A record belongs to the run whose container's id it names; links are not followed. The
 monitor keeps no copy, so a folder that is removed takes its records out of the answer. A pause of the card reader stops
 this too; what was read before stays known. The account the server runs as must be able to read the folder.
+
+With `DECKTERM_HOST_MONITOR_SLOT_FILE` set the summary also says **who has reserved the cards** (`slot`,
+`docs/plans/2026-12-26-host-monitor-slot-design.md`). Whoever takes the cards writes that file and removes it afterwards:
+
+```text
+who: lab
+job: Batch sizes of the example model
+since: 2030-01-31T09:30:00Z
+until: 2030-01-31T18:00:00Z
+cards: 0 1
+```
+
+It is plain text in UTF-8, at most 4 KiB, with one `key: value` per line, in any order. Every key may be left out: that the
+file is there is the reservation, also when it is empty. `who` has at most 80 characters and `job` 160, a time needs its
+zone, and `cards` are the cards' numbers with blanks or commas between them. A value that does not fit is not told, and
+neither is any other line. It is read about every 15 seconds, or with every sample when samples are rarer, and never written,
+locked or removed. Only when the file is not there and its folder is does the summary say that nobody has reserved the
+cards; what cannot be read (no permission, a link, a pipe, a larger file, no folder) is not known (`null`), and the log says
+so once, without the path. The account the server runs as must be able to read the file. Its words are shown to everybody who
+may read the Monitor. The pause of the card reader does not touch it; the host's pause stops this too. A reservation is only
+shown: it stops nobody, and it is no part of the runs or the history.
+
+The cards are read by one `nvidia-smi` that runs for as long as the monitor reads them. A stop or restart of DeckTerm ends
+it. So that it does not stay behind when DeckTerm is ended without a stop (killed, out of memory) under a service manager that
+ends only the main process, it is started through `setpriv` (util-linux) where the server has it: the kernel then ends it with
+DeckTerm. Only a kill within the few milliseconds in which the reader is being started can still leave it behind. Without
+`setpriv`, or where it refuses or cannot be run, the reader is started directly, and one that was left behind has to be ended
+by hand; a refusal is said in the log once.
 
 The summary also says **who holds the cards**: each container or single process that holds memory on a card, with its
 account, age and program and, for a known inference engine, the model and a fixed list of start settings

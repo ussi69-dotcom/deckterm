@@ -30,6 +30,7 @@ import {
   downloadHeaders,
 } from "./services/transfers";
 import {
+  ACCOUNT_OFF_CLOSE,
   REFUSED_CHANGE_ROW_EVERY_MS,
   disabledPersonPace,
   refusalRowEveryMs,
@@ -455,6 +456,7 @@ import type {
 import {
   clientModeRestoreFor,
   formatTmuxCaptureForTerminal,
+  tmuxReplayForTerminal,
 } from "./services/terminal-replay";
 import {
   isReadOnlyAllowedMessageType,
@@ -737,8 +739,17 @@ import {
   hardenGitInvocation,
 } from "./git-readonly";
 import {
+  bareRepositories,
   checkDiscard,
   entriesToDiscard,
+  foldersLeft,
+  isOnlyStaged,
+  nothingRefusal,
+  onlyStagedRefusal,
+  placesOf,
+  repositoryInside,
+  stagedInPlaceOf,
+  untrackedMode,
   type DiscardRefusal,
 } from "./git-discard-check";
 import {
@@ -2183,9 +2194,7 @@ async function resolveClipboardHomeTarget(c: any): Promise<
   };
   // Only reached with isolation on, where the context is never legacy.
   if (ctx.kind !== "brokered") return deny("clipboard_not_brokered");
-  const stateDir =
-    process.env.DECKTERM_STATE_DIR ||
-    `${process.env.HOME || "/home/deploy"}/.deckterm`;
+  const stateDir = resolveStateDir();
   let facts: ReturnType<typeof gatherOsAccountFacts>;
   try {
     facts = gatherOsAccountFacts(
@@ -2975,9 +2984,7 @@ function probeAdoptionAccount(
   userId: string,
   mapping: NonNullable<AdoptionMapping>,
 ): AdoptionAccount | null {
-  const stateDir =
-    process.env.DECKTERM_STATE_DIR ||
-    `${process.env.HOME || "/home/deploy"}/.deckterm`;
+  const stateDir = resolveStateDir();
   const orNull = <T>(lookup: () => T): T | null => {
     try {
       return lookup();
@@ -7344,6 +7351,64 @@ export function classifyGitStatusFailure(exitCode: number, stderr: string) {
   };
 }
 
+// git's error output from its first line that is not a warning or a hint (the
+// message itself can hold line breaks: a file name in it can).
+function gitFatalMessage(stderr: string): string {
+  return stderr.replace(/^(?:(?:warning: |hint: )[^\n]*\n|\r?\n)+/, "");
+}
+
+// Whether git says that a name it was asked for leads to nothing: a commit or,
+// for `git show <commit>:<path> --`, the commit or the file (the same words).
+// "ambiguous argument" alone is not that: git also says it of a revision that
+// is the name of a file in the work tree.
+function gitRevisionUnknown(stderr: string): boolean {
+  return /^fatal: (?:(?:invalid object name|bad revision) '|ambiguous argument '[\s\S]*': unknown revision )/.test(
+    gitFatalMessage(stderr),
+  );
+}
+
+// The same, or a range whose full commit id is not there: git takes any full
+// id as a name and fails only when it reads the commit.
+function gitRevisionMissing(stderr: string): boolean {
+  return (
+    gitRevisionUnknown(stderr) ||
+    gitFatalMessage(stderr).startsWith("fatal: Invalid revision range ")
+  );
+}
+
+// The answer of GET /api/git/show when git failed for another reason than a
+// file that is not there. A commit or a repository that is not there is 404
+// as well: the page shows such a side of a diff as empty.
+export function classifyGitShowFailure(exitCode: number, stderr: string) {
+  if (gitRevisionMissing(stderr)) {
+    return { status: 404 as const, body: { error: "Commit not found" } };
+  }
+  if (gitNoWorkTreeMessage(stderr) === "not_a_repository") {
+    return { status: 404 as const, body: { error: "Not a git repository" } };
+  }
+  const message = stderr.trim() || "git show failed";
+  if (message.startsWith(`${BROKER_LINK_UNTRUSTED_REASON}:`)) {
+    return {
+      status: 403 as const,
+      body: {
+        error: "Git show failed",
+        reason: BROKER_LINK_UNTRUSTED_REASON,
+        message: BROKER_LINK_UNTRUSTED_MESSAGE,
+      },
+    };
+  }
+  if (exitCode === 429) {
+    return {
+      status: 429 as const,
+      body: { error: "isolation_busy", message },
+    };
+  }
+  return {
+    status: 502 as const,
+    body: { error: "Git show failed", message },
+  };
+}
+
 // Canonicalize + containment-verify a single replace candidate. Legacy: real
 // fs.realpath (the service account can read its own root — same trust model
 // as resolveAllowedPath). Brokered: LEXICAL canonicalization only, same
@@ -10211,13 +10276,17 @@ async function drainForShutdown(
   }
 }
 
-function closeTerminalSockets(id: string, message?: string) {
+function closeTerminalSockets(
+  id: string,
+  message?: string,
+  close?: { code: number; reason: string },
+) {
   const sockets = terminalSockets.get(id);
   if (!sockets) return;
   for (const ws of sockets) {
     try {
       if (message) ws.send(message);
-      ws.close();
+      ws.close(close?.code, close?.reason);
     } catch {
       // ignore
     }
@@ -10977,7 +11046,13 @@ async function stopSessionOfRevoked(term: Terminal): Promise<void> {
 
 function closeSocketsOfRevoked(term: Terminal, reason: string) {
   try {
-    closeTerminalSockets(term.id, reason);
+    // What is sent here is written into the terminal. An account that is turned
+    // off is told by the close itself, and the last output stays as it was.
+    if (reason === ACCOUNT_OFF_CLOSE.reason) {
+      closeTerminalSockets(term.id, undefined, ACCOUNT_OFF_CLOSE);
+    } else {
+      closeTerminalSockets(term.id, reason);
+    }
   } catch (err) {
     logFailure("revocation", `closeTerminalSockets failed for ${term.id}`, err);
   }
@@ -11120,7 +11195,11 @@ function closeAllSocketsFor(
       // best-effort and must never abort the sweep — a failed audit row for
       // one socket must not skip closing the rest.
       try {
-        ws.close();
+        if (reason === ACCOUNT_OFF_CLOSE.reason) {
+          ws.close(ACCOUNT_OFF_CLOSE.code, ACCOUNT_OFF_CLOSE.reason);
+        } else {
+          ws.close();
+        }
       } catch {
         // ignore
       }
@@ -11993,7 +12072,7 @@ async function getTmuxSessionInfo(
   if (backend) return backend.getSessionInfo(sessionName);
   if (!tmuxTerminalBackend) {
     return {
-      cwd: process.env.HOME || "/home/deploy",
+      cwd: process.env.HOME || "/",
       cols: 120,
       rows: 30,
       panePid: 0,
@@ -12253,7 +12332,9 @@ async function sendTmuxPaneCapture(
 
   sendOutputText(
     ws,
-    `${clearFirst ? "\x1b[2J\x1b[H" : ""}${formatTmuxCaptureForTerminal(output)}`,
+    clearFirst
+      ? tmuxReplayForTerminal(output)
+      : formatTmuxCaptureForTerminal(output),
   );
   debug(
     `[reconnect] Sent ${output.length} bytes from tmux ${reason} for ${terminalId}`,
@@ -15302,10 +15383,7 @@ export function createWebApp(
   // ---------------------------------------------------------------------
 
   function osMappingProtectedPaths(): string[] {
-    const stateDir =
-      process.env.DECKTERM_STATE_DIR ||
-      `${process.env.HOME || "/home/deploy"}/.deckterm`;
-    return osMappingProtectedPathsFor(stateDir);
+    return osMappingProtectedPathsFor(resolveStateDir());
   }
 
   /** The facts and the policy an account link is checked against, or null when
@@ -19539,6 +19617,15 @@ export function createWebApp(
       );
     }
 
+    // grep starts in this folder; a plain file cannot be started in.
+    const folderStat = await stat(resolvedRoot).catch(() => null);
+    if (folderStat && !folderStat.isDirectory()) {
+      return c.json(
+        { error: `${requestedCwd} is a file, not a folder`, requestId },
+        400,
+      );
+    }
+
     // ── Run the bounded grep (argv-style, no shell) ──────────────────────────
     const {
       matches,
@@ -20138,6 +20225,15 @@ export function createWebApp(
         data: {},
       });
       return c.json(scoped.body, { status: scoped.status as any });
+    }
+
+    // As in the search: grep starts in this folder. Under per-user isolation
+    // the root helper refuses a plain file there and the preview is empty.
+    if (execCtx.ctx.kind === "legacy") {
+      const folderStat = await stat(join(scoped.root, scoped.relPath)).catch(() => null);
+      if (folderStat && !folderStat.isDirectory()) {
+        return c.json({ error: `${requestedCwd} is a file, not a folder` }, 400);
+      }
     }
 
     try {
@@ -21287,6 +21383,17 @@ export function createWebApp(
       GIT_PROBE_ENV,
     );
     return status.ok && status.output.startsWith("## No commits yet on ");
+  }
+
+  // The files a commit changed, or a range of two commits, in the one form of
+  // diff-tree that the root helper allows. Fails when a commit is not there.
+  function gitChangedFiles(git: GitCwd, revision: string) {
+    return runGit(
+      git,
+      ["diff-tree", "--no-commit-id", "--name-status", "-r", "--root", revision],
+      undefined,
+      GIT_PROBE_ENV,
+    );
   }
 
   // The optional top folder a path call names (`gitTop`, see gitCwdAtTop):
@@ -22595,9 +22702,9 @@ export function createWebApp(
   });
 
   // GET /api/git/commit-files?cwd=...&commit=<sha> — the files changed in a
-  // single commit (vs its first parent; --root lets the initial commit list its
-  // files). Powers the SCM History repo-scope "expand a commit to its files"
-  // view, where each file opens a single-file commit diff. Returns
+  // single commit (vs its first parent, a merge too; --root lets the initial
+  // commit list its files). Powers the SCM History repo-scope "expand a commit
+  // to its files" view, where each file opens a single-file commit diff. Returns
   // { files: [{ status, path }], cwd, commit }.
   app.get("/api/git/commit-files", async (c) => {
     const cwd = c.req.query("cwd") || process.env.HOME;
@@ -22618,14 +22725,15 @@ export function createWebApp(
     // After the ref check, before the git call: it may outlast Bun's 10 s
     // idle rule (services/slow-answers.ts).
     allowSlowAnswer(c, "GET /api/git/commit-files");
-    const res = await runGit(g.git, [
-      "diff-tree",
-      "--no-commit-id",
-      "--name-status",
-      "-r",
-      "--root",
-      commit,
-    ]);
+    let res = await gitChangedFiles(g.git, commit);
+    if (res.ok && !res.output) {
+      // diff-tree prints nothing for a merge commit: ask for the difference
+      // to its first parent. A first commit without a file has no parent to
+      // name; its empty list stands. (The root helper allows no "--" after the
+      // range, so a file of that very name makes git refuse: a failure.)
+      const merged = await gitChangedFiles(g.git, `${commit}^1..${commit}`);
+      if (merged.ok || !gitRevisionUnknown(merged.stderr)) res = merged;
+    }
     if (!res.ok) {
       return c.json(
         { error: "Git diff-tree failed", message: res.stderr.trim() },
@@ -22803,9 +22911,19 @@ export function createWebApp(
     return c.json({ ok: true, output: result.output });
   });
 
-  // POST /api/git/discard { cwd, paths: string[], confirm: true }
+  // POST /api/git/discard { cwd, paths: string[], confirm: true, untracked? }
   // Destructive: confirm is required by contract; untracked files are removed
-  // via `git clean` (restore can't touch them), tracked via `git restore`.
+  // via `git clean` (restore can't touch them), tracked via `git restore`
+  // after it; a staged deletion is unstaged first and so comes back.
+  // Git goes on after a path that it cannot remove or restore, so a failure
+  // answer says what may already be done. When the restore fails after a clean
+  // that worked, its `discarded` holds `untracked` only.
+  // untracked: true means the untracked files at the paths and nothing else,
+  // which is what the panel's Untracked rows ask for: a staged deletion and a
+  // new file at its path are two rows with one path.
+  // `kept` in the answer: untracked folders of which something stayed
+  // (ignored files); they are not among the discarded ones. `staged`: files
+  // that were left because all their changes are staged.
   app.post("/api/git/discard", async (c) => {
     const body = await readJsonObjectBody(c.req);
     const { cwd, paths, confirm } = body;
@@ -22839,6 +22957,7 @@ export function createWebApp(
       "status",
       "--porcelain",
       "-z",
+      ...untrackedMode(g.git.ctx.kind),
       "--",
       ...gitPathspecs(g.git.ctx.kind, paths),
     ]);
@@ -22854,10 +22973,15 @@ export function createWebApp(
     // from the index, so `restore --worktree` would reject it.
     // An untracked file asked for by its own path is only removed: the
     // tracked files that status lists below its name are not touched.
-    const entries = entriesToDiscard(
-      paths,
-      parseGitStatusPorcelainZ(status.output).entries,
+    const listed = parseGitStatusPorcelainZ(status.output).entries;
+    const named = entriesToDiscard(paths, listed).filter(
+      ({ rawStatus }) => body.untracked !== true || rawStatus === "??",
     );
+    // Changes that are all staged stay as they are, and the answer says so.
+    const staged = named
+      .filter(({ rawStatus }) => isOnlyStaged(rawStatus))
+      .map(({ path }) => path);
+    const entries = named.filter(({ rawStatus }) => !isOnlyStaged(rawStatus));
     for (const { rawStatus, path } of entries) {
       (rawStatus === "??" ? untracked : tracked).push(path);
     }
@@ -22866,19 +22990,74 @@ export function createWebApp(
     // untracked repository, which git clean would silently keep, is refused too.
     // Something that appears in the way between this look and git's own work
     // is still lost.
+    const fx = getFsExecutor(g.git.ctx);
     let refusal: DiscardRefusal | null;
     try {
       refusal = await checkDiscard(
-        getFsExecutor(g.git.ctx),
+        fx,
         g.git.root,
         g.git.reldir,
         {
           tracked: entries.filter(({ rawStatus }) => rawStatus !== "??"),
           untracked,
+          requested: paths,
+          listed,
         },
       );
     } catch (err) {
       return fsErrorResponse(c, err, "Discard refused");
+    }
+    if (!refusal && entries.length === 0) {
+      refusal = staged.length > 0 ? onlyStagedRefusal(staged) : nothingRefusal(paths);
+    }
+    // The same for a repository deeper in an untracked folder. Git itself is
+    // asked, in one call, however many folders there are.
+    const folders = untracked.filter((path) => path.endsWith("/"));
+    if (!refusal && folders.length > 0) {
+      const inside = await runGit(g.git, [
+        "status",
+        "--porcelain",
+        "-z",
+        "-uall",
+        "--",
+        ...gitPathspecs(g.git.ctx.kind, folders),
+      ]);
+      if (!inside.ok) {
+        return c.json(
+          { error: "Git status failed", message: inside.stderr.trim() },
+          400,
+        );
+      }
+      const files = parseGitStatusPorcelainZ(inside.output).entries.map(({ path }) => path);
+      try {
+        const bare = await bareRepositories(fx, g.git.root, g.git.reldir, files);
+        refusal = repositoryInside(folders, [...files, ...bare]);
+      } catch (err) {
+        return fsErrorResponse(c, err, "Discard refused");
+      }
+    }
+    // The last look at a staged deletion that is to be brought back.
+    const deleted = entries
+      .filter(({ rawStatus }) => rawStatus === "D ")
+      .map(({ path }) => path);
+    if (!refusal && deleted.length > 0) {
+      const around = await runGit(g.git, [
+        "status",
+        "--porcelain",
+        "-z",
+        "--",
+        ...gitPathspecs(g.git.ctx.kind, placesOf(deleted)),
+      ]);
+      if (!around.ok) {
+        return c.json(
+          { error: "Git status failed", message: around.stderr.trim() },
+          400,
+        );
+      }
+      refusal = stagedInPlaceOf(
+        deleted,
+        parseGitStatusPorcelainZ(around.output).entries,
+      );
     }
     if (refusal) return c.json({ error: "Discard refused", ...refusal }, 409);
     // The counts come from the status read above, before anything changes.
@@ -22888,22 +23067,11 @@ export function createWebApp(
       brokered: g.git.ctx.kind === "brokered",
     });
     if (!discardChange.ok) return discardChange.response;
+    // git clean first: the ignore rules on the disk, by which the person's list
+    // was made, decide what it removes. An ignore file that git restore writes
+    // back (a .gitignore, or the file core.excludesFile names) changes them.
+    let kept: string[] = [];
     try {
-      if (tracked.length > 0) {
-        const res = await runGit(g.git, [
-          "restore",
-          "--worktree",
-          "--",
-          ...gitPathspecs(g.git.ctx.kind, tracked),
-        ]);
-        if (!res.ok) {
-          await discardChange.failed();
-          return c.json(
-            { error: "Git restore failed", message: res.stderr.trim() },
-            400,
-          );
-        }
-      }
       if (untracked.length > 0) {
         const res = await runGit(g.git, [
           "clean",
@@ -22913,17 +23081,81 @@ export function createWebApp(
         ]);
         if (!res.ok) {
           await discardChange.failed();
+          const reason = res.stderr.trim();
           return c.json(
-            { error: "Git clean failed", message: res.stderr.trim() },
+            {
+              error: "Git clean failed",
+              // git clean goes on after a file that it cannot remove.
+              message: `Some of the untracked files may already have been removed${
+                tracked.length > 0
+                  ? ", and the changes of the other files were left as they are"
+                  : ""
+              }: ${reason}`,
+              ...(staged.length > 0 ? { staged } : {}),
+            },
             400,
           );
         }
+        // Looked at before the restore, so that a failure there can tell too.
+        kept = await foldersLeft(fx, g.git.root, g.git.reldir, folders);
       }
+      const removed = untracked.filter((path) => !kept.includes(path));
+      const done: string[] = [];
+      if (untracked.length > 0) {
+        done.push(
+          kept.length > 0
+            ? "the untracked files that Git does not ignore were removed"
+            : "the untracked files were removed",
+        );
+      }
+      // A staged deletion is unstaged first; its file is then written back
+      // like any other one that is missing.
+      for (const [side, files] of [
+        ["--staged", deleted],
+        ["--worktree", tracked],
+      ] as const) {
+        if (files.length === 0) continue;
+        const res = await runGit(g.git, [
+          "restore",
+          side,
+          "--",
+          ...gitPathspecs(g.git.ctx.kind, files),
+        ]).catch((err) => {
+          if (done.length === 0) throw err;
+          return { ok: false, stderr: "git could not be run again" };
+        });
+        if (!res.ok) {
+          await discardChange.failed();
+          // git restore goes on after a file that it cannot write, and a hook
+          // can fail after all of them: what was restored is not known.
+          const told = [
+            ...done,
+            "some of the changed files may already have been restored",
+          ].join(", and ");
+          const reason = res.stderr.trim();
+          return c.json(
+            {
+              error: "Git restore failed",
+              message: `${told[0].toUpperCase()}${told.slice(1)}${reason ? `: ${reason}` : ""}`,
+              ...(untracked.length > 0 ? { discarded: { untracked: removed } } : {}),
+              ...(kept.length > 0 ? { kept } : {}),
+              ...(staged.length > 0 ? { staged } : {}),
+            },
+            400,
+          );
+        }
+        if (side === "--staged") done.push("the deletion is no longer staged");
+      }
+      return c.json({
+        ok: true,
+        discarded: { tracked, untracked: removed },
+        ...(kept.length > 0 ? { kept } : {}),
+        ...(staged.length > 0 ? { staged } : {}),
+      });
     } catch (err) {
       await discardChange.failed();
       throw err;
     }
-    return c.json({ ok: true, discarded: { tracked, untracked } });
   });
 
   // POST /api/git/push { cwd, remote?, branch?, setUpstream? }
@@ -23035,6 +23267,10 @@ export function createWebApp(
     if (!path) {
       return c.json({ error: "Path required" }, 400);
     }
+    // git gets the path as an argument, which cannot hold a NUL character.
+    if (path.includes("\0")) {
+      return c.json({ error: "Path holds a NUL character" }, 400);
+    }
     // After the input checks, before the git call: it may outlast Bun's 10 s
     // idle rule (services/slow-answers.ts).
     allowSlowAnswer(c, "GET /api/git/show");
@@ -23055,14 +23291,34 @@ export function createWebApp(
             : commit;
 
     try {
-      const { output: content, code: exitCode } = await runGit(g.git, [
-        "show",
-        `${ref}:${path}`,
-        "--",
-      ]);
+      const {
+        ok,
+        output: content,
+        stderr,
+        code: exitCode,
+      } = await runGit(
+        g.git,
+        ["show", `${ref}:${path}`, "--"],
+        undefined,
+        GIT_PROBE_ENV,
+      );
 
-      if (exitCode !== 0) {
-        return c.json({ error: "File not found at commit" }, 404);
+      if (!ok) {
+        let failed = { code: exitCode, stderr };
+        if (gitRevisionMissing(stderr)) {
+          // The file or the commit is not there. It is the file when the
+          // commit can be compared with itself; the index (":0") has no
+          // commit that could be missing.
+          const at = ref.startsWith(":")
+            ? null
+            : await gitChangedFiles(g.git, `${ref}..${ref}`);
+          if (!at || at.ok) {
+            return c.json({ error: "File not found at commit" }, 404);
+          }
+          failed = at;
+        }
+        const failure = classifyGitShowFailure(failed.code, failed.stderr);
+        return c.json(failure.body, failure.status);
       }
 
       return c.json({ content, commit, path });
@@ -23956,6 +24212,7 @@ async function startOwnedWebServer(
     "DECKTERM_HOST_MONITOR",
   ) as HostMonitorMode;
   const hostPauseFile = readFileSetting(process.env, "DECKTERM_HOST_MONITOR_QUIET_FILE");
+  const hostSlotFile = readFileSetting(process.env, "DECKTERM_HOST_MONITOR_SLOT_FILE");
   startHostPause(DECKTERM_STATE_DIR, hostMonitorMode, hostPauseFile);
 
   const server = Bun.serve<WsData>({
@@ -24089,6 +24346,7 @@ async function startOwnedWebServer(
             error: "Session not available",
             reason: "session_unavailable",
             message: SESSION_UNAVAILABLE_SENTENCE,
+            ...(tmuxRestoreFlights.has(id) ? { restoring: true } : {}),
           });
 
         // A person whose account is turned off gets the same 403 for every
@@ -24843,6 +25101,7 @@ async function startOwnedWebServer(
     ) as HostMonitorHealth,
     runRecords: readFolderSetting(process.env, "DECKTERM_HOST_MONITOR_RUN_RECORDS"),
     pauseFile: hostPauseFile,
+    slotFile: hostSlotFile,
     hold: hostHold,
     // Its rows are in the foundation state, which is open since the sessions were reconciled.
     services: hostServicesPart(

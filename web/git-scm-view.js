@@ -345,6 +345,9 @@ class GitScmViewController {
       if (gm.state) gm.state.cwd = cwd;
       gm.currentCwd = cwd;
     }
+    // A history that failed before this refresh; see the end.
+    const history = this._historyCtl;
+    const failedLoad = history?.failedLoad ?? null;
     try {
       await gm.refresh();
     } catch {
@@ -358,6 +361,15 @@ class GitScmViewController {
     // (the review-flagged double render is gone), while a genuine external
     // change — a different signature — still rebuilds us.
     this.render();
+    // The signature does not know whether the history could be read: one that
+    // failed is asked for again, unless a render above has done so already.
+    if (
+      failedLoad !== null &&
+      this._historyCtl === history &&
+      history.failedLoad === failedLoad
+    ) {
+      void history.refresh();
+    }
   }
 
   // ── Render ───────────────────────────────────────────────────────────────────
@@ -492,6 +504,7 @@ class GitScmViewController {
         untracked: fileSig(groups.untracked),
         branchList: Array.isArray(branches.list) ? branches.list : [],
         stashes: stashes.map((s) => `${s.index}:${s.message}`),
+        stashesError: gm.state?.stashesError || "",
         collBranches: !!this.collapsed.branches,
         collStashes: !!this.collapsed.stashes,
         collHistory: !!this.collapsed.history,
@@ -892,6 +905,10 @@ class GitScmViewController {
       body.innerHTML = "";
       return;
     }
+    if (gm.state?.stashesError) {
+      body.innerHTML = `<p class="error">${this.esc(gm.state.stashesError)}</p>`;
+      return;
+    }
     const stashes = gm.state?.stashes || [];
     if (stashes.length === 0) {
       body.innerHTML = '<p class="ide-scm-empty">No stashes</p>';
@@ -952,6 +969,22 @@ class GitScmViewController {
     }
   }
 
+  // Runs an action of the GitManager and shows what it hands back, { ok, error? }:
+  // the sentence of a failure (the Git panel's own status line is hidden here), or
+  // an empty line once it has worked. Nothing handed back (the person answered no)
+  // leaves the line as it is, and so does a success when the line changed meanwhile.
+  async runAction(action, done = () => this.render()) {
+    const line = () => this.q(".ide-scm-commit-status");
+    const before = line()?.textContent;
+    const result = await action;
+    const statusEl = line();
+    if (statusEl && result && !result.ok) statusEl.textContent = result.error;
+    else if (statusEl && result && statusEl.textContent === before) {
+      statusEl.textContent = "";
+    }
+    done();
+  }
+
   onAction(action) {
     const gm = this.gitManager;
     if (!gm) return;
@@ -962,10 +995,10 @@ class GitScmViewController {
       case "pull":
       case "push":
       case "fetch":
-        void gm.syncAction?.(action).then(() => this.render());
+        void this.runAction(gm.syncAction?.(action));
         break;
       case "stash":
-        void gm.stashPush?.().then(() => this.render());
+        void this.runAction(gm.stashPush?.());
         break;
     }
   }
@@ -1007,12 +1040,12 @@ class GitScmViewController {
       const group = groupBtn.dataset.group;
       const files = gm.state?.files?.[group] || [];
       if (files.length === 0) return;
-      void gm
-        .stagePaths?.(
+      void this.runAction(
+        gm.stagePaths?.(
           files.map((f) => f.path),
           groupBtn.dataset.groupAction === "unstage-all",
-        )
-        .then(() => this.render());
+        ),
+      );
       return;
     }
 
@@ -1026,13 +1059,13 @@ class GitScmViewController {
       const action = fileAction.dataset.fileAction;
       if (action === "stage") {
         const staged = sectionKey === "staged";
-        void gm.toggleStage?.(path, staged).then(() => this.render());
+        void this.runAction(gm.toggleStage?.(path, staged));
       } else if (action === "discard") {
         // Discard the resolved file object (it carries the status letter so
         // discardFile picks delete-vs-revert correctly). If the file is no
         // longer in the model, no-op rather than mis-classify a bare path.
-        const file = this.findFile(gm, path);
-        if (file) void gm.discardFile?.(file).then(() => this.render());
+        const file = this.findFile(gm, path, sectionKey);
+        if (file) void this.runAction(gm.discardFile?.(file));
       } else if (action === "open") {
         this.openFile(path);
       } else if (
@@ -1049,7 +1082,9 @@ class GitScmViewController {
             : action === "accept-incoming"
               ? "theirs"
               : "both";
-        void gm.resolveConflict?.(path, mode).then(() => this.refresh());
+        void this.runAction(gm.resolveConflict?.(path, mode), () =>
+          this.refresh(),
+        );
       }
       return;
     }
@@ -1095,9 +1130,7 @@ class GitScmViewController {
     // Branch switch.
     const branchItem = e.target.closest(".ide-scm-branch-item:not(.current)");
     if (branchItem) {
-      void gm
-        .switchBranch?.(branchItem.dataset.branch)
-        .then(() => this.render());
+      void this.runAction(gm.switchBranch?.(branchItem.dataset.branch));
       return;
     }
     // Stash actions.
@@ -1105,19 +1138,18 @@ class GitScmViewController {
     if (stashBtn) {
       const item = stashBtn.closest(".ide-scm-stash-item");
       const index = parseInt(item?.dataset.index, 10);
-      void gm
-        .stashAction?.(stashBtn.dataset.stashAction, index)
-        .then(() => this.render());
+      void this.runAction(
+        gm.stashAction?.(stashBtn.dataset.stashAction, index),
+      );
     }
   }
 
-  findFile(gm, path) {
-    const all = [
-      ...(gm.state?.files?.staged || []),
-      ...(gm.state?.files?.changes || []),
-      ...(gm.state?.files?.untracked || []),
-    ];
-    return all.find((f) => f.path === path) || null;
+  // By section too: a staged deletion and a new file at its path are two rows
+  // with one path.
+  findFile(gm, path, section) {
+    if (!["staged", "changes", "untracked"].includes(section)) return null;
+    const files = gm.state?.files?.[section] || [];
+    return files.find((f) => f.path === path) || null;
   }
 
   // ── Editor-tab integration ───────────────────────────────────────────────────

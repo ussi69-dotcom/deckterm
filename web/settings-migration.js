@@ -9,6 +9,10 @@
 //     `settings.migratedV1` AFTER the flush resolves, so the debounced PUT can't
 //     be lost. If the flag is already set, this is a no-op.
 //   - Old string values are coerced to canonical types via coerceValue.
+//   - The old keys go to one person: the caller runs this only once the store
+//     knows whose settings it holds, and removes the keys
+//     (removeLegacySettings) when they were saved or this person's were
+//     already moved.
 
 // Resolve the schema module without leaking a global-scope `const Schema`
 // binding — classic <script> tags share global scope, so several settings-*
@@ -87,6 +91,17 @@ function migrateLegacySettings(storage, store, schema) {
   return result;
 }
 
+// Best effort: a key that cannot be removed is met again on the next load.
+function removeLegacySettings(storage) {
+  for (const legacyKey of Object.keys(LEGACY_KEY_MAP)) {
+    try {
+      storage?.removeItem(legacyKey);
+    } catch {
+      // private mode
+    }
+  }
+}
+
 function migrateDeprecatedStoreSettings(store, schema) {
   const result = { migrated: [], activationMarked: false };
   if (!store) return result;
@@ -135,6 +150,7 @@ function migrateDeprecatedStoreSettings(store, schema) {
 const SettingsMigration = {
   migrateLegacySettings,
   migrateDeprecatedStoreSettings,
+  removeLegacySettings,
   LEGACY_KEY_MAP,
   DEPRECATED_STORE_KEY_MAP,
   MIGRATED_FLAG_KEY,

@@ -23,6 +23,11 @@ const OPEN_ROUTES_OF_COMPANY_SIGN_IN: ReadonlySet<string> = new Set([
   "POST /api/auth/logout",
 ]);
 
+/** How a terminal socket of a person closes whose account is turned off. The
+ *  page then reads the status before it connects again
+ *  (web/reconnect-classify.js, isAccountOffClose). */
+export const ACCOUNT_OFF_CLOSE = { code: 4403, reason: "user_disabled" } as const;
+
 const isReadMethod = (method: string): boolean => method === "GET" || method === "HEAD";
 
 /** Exact method and path; a HEAD request counts as the GET that answers it. */

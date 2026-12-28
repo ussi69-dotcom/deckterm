@@ -72,9 +72,12 @@ session).
 
 **Security hardening found on the way**
 
-- Read-only git calls (status, diff, log, ls-files, show, rev-parse) run with `core.fsmonitor=false`,
-  `core.hooksPath=/dev/null`, `GIT_OPTIONAL_LOCKS=0`, and the UI no longer runs git automatically in a
-  directory the user merely `cd`-ed into (repo-local config could otherwise run code).
+- Read-only git calls (status, diff, log, ls-files, show, rev-parse, stash list, branch
+  list) run with `core.fsmonitor=false`, `core.hooksPath=/dev/null`, `log.showSignature=false`,
+  `diff.submodule=short`, no signature program (`gpg.program`, `gpg.ssh.program` and
+  `gpg.x509.program` are `/dev/null`), `GIT_OPTIONAL_LOCKS=0`, and the UI no longer runs git
+  automatically in a directory the user merely `cd`-ed into (repo-local config could otherwise run
+  code).
 - Root denials name the rejected path and the governing setting without becoming an existence oracle for
   paths outside the allowed roots.
 

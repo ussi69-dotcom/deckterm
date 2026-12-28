@@ -7,6 +7,63 @@ release candidate.
 
 ## [Unreleased]
 
+## [1.0.0-rc.23] - 2026-12-28
+
+### Security
+
+- Git panel and IDE Source Control: nothing that they only read from a repository (its status, history, diffs, files, stashes or branches) starts a program any more that the repository's own settings name for checking signatures (`gpg.program`, `gpg.ssh.program` or `gpg.x509.program`), and a diff no longer starts one that a submodule names. A changed submodule is therefore always shown as its two commits, also where `diff.submodule` asks for more. With per-user isolation, run the root step again to install the root helper of this release (install guide, section 7); until then this stays as it was there.
+
+### Added
+
+- Monitor: who has reserved the cards. On a machine that several people or scripts share, the agreement on who has the cards is often one small file. With `DECKTERM_HOST_MONITOR_SLOT_FILE` set to its absolute path, the server reads that file every 15 seconds, and a part "Reserved" stands first on the tabs Overview and Measuring: for what the cards are reserved, by whom, which of them and until when, with the time that is left, or that nobody has reserved them. A card that somebody holds beside the reserved ones is named below. What cannot be read is said as not known, never as free. The file is plain text with a `key: value` per line (`who`, `job`, `since`, `until`, `cards`), at most 4 KiB; its words are shown to owners and administrators as plain text, and its path is shown to nobody. This only shows what the file says: DeckTerm reserves and frees nothing by it and never writes the file. A pause from the host ends this read too. For API users, `GET /api/host/summary` has the field `slot`. Without the setting the Monitor is as before. Design: `docs/plans/2026-12-26-host-monitor-slot-design.md`.
+
+### Fixed
+
+- Terminals: when a person's account is turned off, their open terminals keep their last output as it was. Before, the word `user_disabled` was printed after the prompt. The page also asks why it was disconnected before it tries to connect again.
+- With Cloudflare Access or the tunnel sign-in, the page of a person whose account is turned off says why when they press something that cannot work any more. Settings, Files, a linked view, an operator and a session from the Sessions list or the Agents panel lead to the card or the notice that says why, and nothing is sent; open Settings are closed. The CPU, RAM and disk figures and the counts of sessions are hidden instead of keeping their last values, and the lists of sessions are greyed.
+- While an account is turned off, the plus on the New buttons is greyed as well.
+- Opening the page in a browser that has no copy of the settings no longer sends a write for a person whose account is turned off. It was refused and left a row in the audit trail each time. After a refused first read of the settings, the page now holds writes back until the server says whose settings they are.
+- Search: a file given as the folder to search in is now answered with "… is a file, not a folder" instead of a server error.
+- Git history: a merge commit lists the files it changed against its first parent. Before, it said "No files".
+- Git: when git cannot read a file at a commit, the answer gives git's own reason. Before, every failure was answered as "File not found at commit".
+- IDE Source Control: Refresh asks again for a history that could not be read. Before, the error stayed until the History section was closed and opened again.
+- Git panel and IDE Source Control: when the stashes cannot be read, the panel says so. Before, it kept the old rows or showed no stashes. Another folder no longer starts with the stashes of the one before.
+- Git panel: when the deletion of a file is staged and a new file is at the same path, "Delete untracked file" on the new file's row works; before, it failed with a message from Git. The deletion stays staged. The buttons of the two rows now each act on their own row, and Discard on the row of the staged deletion says what to do and removes nothing.
+- Discard of an untracked folder that has a Git repository deeper inside is refused, with the repository's name, before anything is removed. Before, everything around the repository was deleted and the answer said that the folder was gone. When ignored files stay in a folder, the answer of `POST /api/git/discard` names it in `kept`, not among the discarded paths.
+- Discard on a disk that takes upper and lower case, or two forms of an accented letter, for the same name: a symbolic link that leads nowhere is now found in the way under its other spelling too, and Discard is refused as for any other link there.
+- Discard with several paths finds untracked folders also where the repository's own setting `status.showUntrackedFiles` hides them; before, it restored the changed files and said nothing about the folder. With per-user isolation that setting still counts.
+- Settings: opening the page no longer saves the default folder again each time. A folder that you type or pick is saved as before.
+- Terminals: after a restart of the server, a terminal whose session cannot be opened yet says so at once and waits for it. Before, it said "Reconnecting" for a minute first. While the server is still bringing the session back, the page tries again after 3 seconds, at most twice, and only then every 30 seconds.
+- Terminals: after a restart of the server, or when the connection comes back, the scrollback no longer holds the old lines twice. Somebody who had scrolled back with a mouse stays about where they were reading. What the terminal shows after a reconnect is what tmux keeps of the session (10,000 lines unless set otherwise), as after a reload of the page; older lines that only the page still held are gone then.
+- Compose: the recent messages of the sheet belong to the person who wrote them. They are shown again only while the same person is signed in.
+- Push notifications: signing out switches them off on this device, so the next person on the browser does not get them; switch them on again after signing back in. A browser whose push registration belongs to another account shows the switch as off, ready to be switched on, instead of an error.
+- Settings that a browser kept from an early version of DeckTerm move to one person only: they are moved once the page knows whose settings it holds, and the browser's old copy is removed after they are saved.
+- With no terminal open, "Recent directories" shows only folders of the person who is signed in: the current folder, those of the sessions the server lists for them, and their own recent folders.
+- Signing out also forgets what the page keeps of the person in the browser: the recent messages of Compose, the record of sessions, the offline copy of the settings and the command palette's recent list.
+- Settings: when the first load of the settings gets no answer, nothing is saved until the server says whose settings they are. The browser's offline copy remembers the person it was made for: what was changed meanwhile is saved only when that is the person the server names, and otherwise the page takes over the settings from the server.
+- Editor tabs that could not be opened again while the server was away are no longer saved as closed.
+- Settings: opening or reloading the page no longer saves the folders of the terminals it opens by itself, neither as the default folder nor as recent folders. A folder is saved when you open a terminal there, go to one, or choose the folder.
+- Settings: when the first load of the settings got no answer and the page takes over the settings from the server later, a notice says that changes made before that were not saved. Before, they went back without a word.
+- Terminals: when the server closes a terminal's connection because the account may be turned off, the page waits at most 8 seconds for the answer to its question and then connects again as usual. Before, an answer that never ended left the terminal disconnected.
+- While an account is turned off, the page no longer sends requests that the server refuses for the GPU figures, for the close of a terminal's tab, from the Git panel and the IDE's Source Control, and for the editor tabs of an earlier visit. A saved Settings tab no longer comes back in IDE mode, and the number of waiting sessions leaves the browser tab's title.
+- Sessions list: a refusal that says why, for example that your account is turned off, is shown as that sentence alone, without "Failed to load sessions" before it.
+- Signing out also forgets the order of the terminal tabs that the browser kept.
+- Discard of a changed ignore file together with untracked files removes the files that the list showed and leaves the ignored ones alone, also when the ignore file is one that the Git setting `core.excludesFile` names. Before, the ignore file was restored first and changed which files were removed. When the second half of a Discard fails, the message says what was already removed.
+- Search and replace: a file given as the folder to replace in is answered with "… is a file, not a folder", in the preview and in the replace itself, instead of a server error.
+- Git panel and IDE Source Control: Discard on a file whose deletion is staged brings the file back. Before, it failed with a message from Git. When the file is still there, or something else is staged in its place, Discard is refused and says what to do.
+- Git panel: when the deletion of a file is staged and a new file is at the same path, the Space key and the diff act on the row that is selected. Before, they always took the staged one. A click on a row also shows the side that has its changes, staged or working tree.
+- Discard of a file that was added with `git add -N` is refused, and the message says what to do instead. Before, it emptied the file.
+- Discard on a file whose changes are all staged says that they have to be unstaged first. Before, nothing happened and the answer said that the file was discarded. For API users, `POST /api/git/discard` with several paths names such files in `staged`.
+- IDE Source Control: when Discard is refused, or Git reports a failure, the view says why. Before, the message went to the hidden Git panel and nothing was shown.
+- Monitor: the program that reads the cards no longer stays behind when DeckTerm is ended without a stop (killed, out of memory) under a service manager that ends only the main process. Before, the next start read the cards a second time beside it. This needs `setpriv` (util-linux) on the server; without it the reader works as before.
+- Git panel: the message of an action that failed goes away when the next one works. Before, an old refusal stayed there as if the next action had failed too. After a Discard that failed, the list of changes is read again, because some files may already be removed or restored.
+- IDE Source Control: when stage, unstage, stash, pull, push, fetch or the resolving of a conflict fails, the view says why. Before, the message went to the hidden Git panel. When the server gives no answer to a Discard, a stage or a stash, the Git panel and the view say so too.
+- While an account is turned off, an open Monitor, the command palette and the Files panel no longer send requests that the server refuses, the badge of the app's icon loses its number, and a Settings tab that was open in IDE mode does not come back when you return to it.
+- Recent folders: without tmux, a reload of the page no longer adds folders from a terminal's old output that arrives late.
+- Discard no longer removes a bare Git repository (a folder without `.git` that holds the repository itself), nor untracked files that belong to another repository made inside a folder with tracked files. It is refused and the message names the repository.
+- Discard of a submodule, or of a path inside one, is refused, and the message says that its changes are discarded inside it. Before, the answer said that it was discarded while nothing had changed, and with the Git setting `submodule.recurse` work inside the submodule could be overwritten.
+- Discard on a file that is no longer there, or that has no change any more, says that there was nothing to discard and reads the list again. Before, it looked as if the Discard had worked. For API users, `POST /api/git/discard` answers 409 with the reason `nothing_to_discard` when no path of the request can be discarded.
+
 ## [1.0.0-rc.22] - 2026-12-27
 
 ### Fixed

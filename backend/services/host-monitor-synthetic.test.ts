@@ -14,6 +14,7 @@ import {
   syntheticHost,
   syntheticRunRecord,
   syntheticRunsUntil,
+  syntheticSlot,
   syntheticVolumes,
   type SyntheticServiceCards,
 } from "./host-monitor-synthetic";
@@ -816,6 +817,20 @@ describe("the example server's health", () => {
       expect(io.some!).toBeGreaterThanOrEqual(io.full!);
     }
   });
+});
+
+test("the example's reservation is of the cards of its two engines, began some time ago and goes on for some time", () => {
+  for (let at = START; at < START + 24 * 60 * MINUTE; at += 7 * MINUTE) {
+    const slot = syntheticSlot(at);
+    if (!slot.taken) throw new Error("the example's cards are always reserved");
+    expect([slot.who, slot.job, slot.readAtMs]).toEqual(["lab", expect.any(String), at]);
+    expect(at - slot.sinceMs!).toBeGreaterThanOrEqual(40 * MINUTE);
+    expect(slot.untilMs! - at).toBeGreaterThanOrEqual(40 * MINUTE);
+    expect(syntheticSlot(at)).toEqual(slot);
+  }
+  const holders = syntheticHolders(START + 8 * MINUTE);
+  const ofEngines = holders.filter(({ engine }) => engine !== null).flatMap(({ cards }) => cards.map(({ index }) => index));
+  expect(syntheticSlot(START + 8 * MINUTE)).toMatchObject({ cards: ofEngines });
 });
 
 test("the turns of the example are counted as the reads they stand for", async () => {

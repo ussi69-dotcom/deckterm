@@ -24,6 +24,7 @@ let repo: string; // working repo inside allowedRoot
 let remote: string; // bare repo acting as origin (file:// remote, offline)
 let app: { fetch: (req: Request) => Response | Promise<Response> };
 let classifyGitStatusFailure: typeof import("./server").classifyGitStatusFailure;
+let classifyGitShowFailure: typeof import("./server").classifyGitShowFailure;
 let setGitCallSeamsForTests: typeof import("./server").setGitCallSeamsForTests;
 let readGitPrintedName: typeof import("./server").readGitPrintedName;
 let parseGitNameStatus: typeof import("./server").parseGitNameStatus;
@@ -100,6 +101,7 @@ beforeAll(async () => {
   const serverModule = await import("./server");
   const { createWebApp } = serverModule;
   classifyGitStatusFailure = serverModule.classifyGitStatusFailure;
+  classifyGitShowFailure = serverModule.classifyGitShowFailure;
   setGitCallSeamsForTests = serverModule.setGitCallSeamsForTests;
   readGitPrintedName = serverModule.readGitPrintedName;
   parseGitNameStatus = serverModule.parseGitNameStatus;
@@ -511,7 +513,7 @@ test("discard still restores where nothing would be lost", async () => {
   expect(await kindAt(join(top, "fresh/file.txt"))).toBe("nothing");
 });
 
-test("discard still restores a submodule's pointer when its folder is there or missing", async () => {
+test("discard of a submodule is refused, and one whose folder is missing gets an empty folder back", async () => {
   const { rename } = await import("node:fs/promises");
   const top = await patternRepo("way-submodule", ["a.txt"]);
   await git(top, "init", "-b", "main", "sub");
@@ -524,13 +526,120 @@ test("discard still restores a submodule's pointer when its folder is there or m
   await git(top, "add", "sub");
   await git(top, "commit", "-m", "add sub");
   await writeFile(join(sub, "s.txt"), "changed\n");
-  const discard = () =>
-    post("/api/git/discard", { cwd: top, paths: ["sub"], confirm: true });
-  expect((await discard()).status).toBe(200);
+  expect((await refusedDiscard(top, ["sub"])).reason).toBe("submodule");
   expect(await readFile(join(sub, "s.txt"), "utf8")).toBe("changed\n");
   await rename(sub, join(allowedRoot, "way-submodule-moved"));
-  expect((await discard()).status).toBe(200);
+  // The status says the same as for a deleted file, and nothing can be lost.
+  expect(await git(top, "status", "--porcelain")).toBe(" D sub\n");
+  expect((await discardOf(top, ["sub"])).status).toBe(200);
   expect(await kindAt(sub)).toBe("folder");
+  expect(await git(top, "status", "--porcelain")).toBe("");
+});
+
+// git restore leaves a submodule as it is and exits 0; with submodule.recurse
+// it resets the files and the commit inside, which the list never showed.
+test("discard that names a submodule or a path inside one is refused as a whole, and nothing inside changes", async () => {
+  const from = await patternRepo("submodule-from", ["f.txt"]);
+  const top = await patternRepo("submodule-discard", ["a.txt", "staged.txt"]);
+  await git(top, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", from, "deep/lib");
+  await git(top, "commit", "-q", "-m", "add the submodule");
+  await git(top, "config", "submodule.recurse", "true");
+  const lib = join(top, "deep/lib");
+  await git(lib, "config", "user.email", "test@deckterm.local");
+  await git(lib, "config", "user.name", "DeckTerm Test");
+  await writeFile(join(top, "a.txt"), "changed\n");
+  await writeFile(join(top, "fresh.txt"), "fresh\n");
+  const refused = async (state: string, status: string, requests: string[][]) => {
+    expect(await git(top, "status", "--porcelain", "--", "deep")).toBe(status);
+    const head = await git(lib, "rev-parse", "HEAD");
+    const inside = await git(lib, "status", "--porcelain");
+    for (const paths of requests) {
+      const data = await refusedDiscard(top, paths);
+      expect({ state, paths, reason: data.reason }).toEqual({ state, paths, reason: "submodule" });
+    }
+    expect(await git(lib, "rev-parse", "HEAD")).toBe(head);
+    expect(await git(lib, "status", "--porcelain")).toBe(inside);
+    expect(await readFile(join(top, "a.txt"), "utf8")).toBe("changed\n");
+    expect(await readFile(join(top, "fresh.txt"), "utf8")).toBe("fresh\n");
+  };
+  const named = [["deep/lib"], ["./deep/lib/"], ["a.txt", "fresh.txt", "deep/lib"], ["deep/lib/f.txt"], ["a.txt", "deep/lib/f.txt"]];
+  const around = [["deep"], ["."]];
+
+  await writeFile(join(lib, "new.txt"), "mine\n");
+  await refused("only an untracked file inside", " M deep/lib\n", [...named, ...around]);
+  await writeFile(join(lib, "f.txt"), "mine\n");
+  await refused("a changed file inside", " M deep/lib\n", [...named, ...around]);
+  expect(await readFile(join(lib, "f.txt"), "utf8")).toBe("mine\n");
+  expect((await refusedDiscard(top, ["a.txt", "deep/lib"])).message).toBe(
+    '"deep/lib" is a submodule, so nothing was discarded: DeckTerm does not discard the changes of a submodule, do that inside it.',
+  );
+  expect((await refusedDiscard(top, ["a.txt", "deep/lib/f.txt"])).message).toBe(
+    '"deep/lib/f.txt" lies in "deep/lib", which is a Git repository of its own (a submodule, for example), so nothing was discarded: DeckTerm does not discard changes there, do that inside it.',
+  );
+  await git(lib, "add", ".");
+  await git(lib, "commit", "-q", "-m", "mine");
+  await refused("a new commit", " M deep/lib\n", [...named, ...around]);
+  await git(top, "add", "deep/lib");
+  await refused("its commit is staged", "M  deep/lib\n", named);
+  // Beside other paths of a folder a staged one is left, as a staged file is.
+  expect(await discardOf(top, ["."])).toEqual({
+    status: 200,
+    answer: {
+      ok: true,
+      discarded: { tracked: ["a.txt"], untracked: ["fresh.txt"] },
+      staged: ["deep/lib"],
+    },
+  });
+  expect(await readFile(join(lib, "f.txt"), "utf8")).toBe("mine\n");
+  // Also when the request asks for untracked files only.
+  const res = await post("/api/git/discard", { cwd: top, paths: ["deep/lib"], untracked: true, confirm: true });
+  expect({ status: res.status, reason: ((await res.json()) as any).reason }).toEqual({ status: 409, reason: "submodule" });
+});
+
+test("checkDiscard tells a submodule from a file, the same with and without per-user isolation", async () => {
+  const { mkdir, symlink } = await import("node:fs/promises");
+  const { checkDiscard, executors } = await discardChecks();
+  const top = join(allowedRoot, "submodule-rule");
+  await mkdir(join(top, "plain"), { recursive: true });
+  await writeFile(join(top, "file"), "x");
+  await git(top, "init", "-q", "lib");
+  await symlink("lib", join(top, "link"));
+  const cases: Array<[asked: string, listed: Array<[string, string]>, refused: boolean]> = [
+    ["lib", [[" M", "lib"]], true],
+    ["lib", [["M ", "lib"]], true],
+    ["lib/", [["AM", "lib"]], true],
+    ["file", [[" M", "file"]], false],
+    ["file", [["M ", "file"]], false],
+    // Not listed: inside a repository of its own, or nothing at all. A tracked
+    // file beside a new repository is listed and stays one that can be named.
+    ["lib/x", [], true],
+    ["lib/x/y", [[" M", "file"]], true],
+    ["lib/x", [[" M", "lib/x"]], false],
+    ["lib", [[" M", "lib/x"]], false],
+    ["plain/x", [], false],
+    ["file", [], false],
+    ["gone/x", [], false],
+    ["link/x", [], false],
+    [".", [], false],
+    ["../submodule-rule/lib/x", [], false],
+    [".git/config", [], false],
+  ];
+  for (const fx of executors) {
+    for (const [path, entries, refused] of cases) {
+      const listed = entries.map(([rawStatus, path]) => ({ rawStatus, path }));
+      const refusal = await checkDiscard(fx, allowedRoot, "submodule-rule", {
+        tracked: listed.filter(({ rawStatus }) => rawStatus[1] !== " "),
+        requested: [path],
+        listed,
+      });
+      expect({ brokered: fx.brokered, path, listed, reason: refusal?.reason }).toEqual({
+        brokered: fx.brokered,
+        path,
+        listed,
+        reason: refused ? "submodule" : undefined,
+      });
+    }
+  }
 });
 
 test("discard is refused when the look at a folder is not possible", async () => {
@@ -594,6 +703,20 @@ test("discard restores beside a file whose name differs only in case, where the 
   expect(res.status).toBe(200);
   expect(await readFile(join(top, "docs/guide.md"), "utf8")).toBe("committed\n");
   expect(await readFile(join(top, "DOCS"), "utf8")).toBe("text of its own\n");
+});
+
+test("discard restores beside a link that leads nowhere and differs only in case, where the disk tells them apart", async () => {
+  const { symlink } = await import("node:fs/promises");
+  const top = await movedDocsRepo("way-case-link");
+  await symlink("nowhere", join(top, "DOCS"));
+  const res = await post("/api/git/discard", {
+    cwd: top,
+    paths: ["docs/guide.md"],
+    confirm: true,
+  });
+  expect(res.status).toBe(200);
+  expect(await readFile(join(top, "docs/guide.md"), "utf8")).toBe("committed\n");
+  expect(await kindAt(join(top, "DOCS"))).toBe("link");
 });
 
 test("discard of an untracked link in the place of a tracked folder removes only the link", async () => {
@@ -680,6 +803,176 @@ test("entriesToDiscard leaves out only what lies below an untracked file asked f
   expect(kept(["notes.txt"], same)).toEqual(["notes.txt", "notes.txt"]);
 });
 
+// A deletion that is staged and a new file at the same path are two rows of
+// the panel with one path. git restore knows no such path any more.
+test("discard of the untracked row removes the new file at the path of a staged deletion", async () => {
+  const top = await patternRepo("staged-deletion", ["notes.txt", "a.txt"]);
+  await git(top, "rm", "-q", "notes.txt");
+  await writeFile(join(top, "notes.txt"), "new\n");
+  const status = await getGit("/api/git/status", { cwd: top });
+  const rows = ((await status.json()) as any).files;
+  expect(rows.map((f: any) => [f.path, f.status, f.section])).toEqual([
+    ["notes.txt", "D", "staged"],
+    ["notes.txt", "??", "changes"],
+  ]);
+  const res = await post("/api/git/discard", {
+    cwd: top,
+    paths: ["notes.txt"],
+    untracked: true,
+    confirm: true,
+  });
+  expect(res.status).toBe(200);
+  expect(await res.json()).toEqual({
+    ok: true,
+    discarded: { tracked: [], untracked: ["notes.txt"] },
+  });
+  expect(await kindAt(join(top, "notes.txt"))).toBe("nothing");
+  // The deletion itself is still staged.
+  expect(await git(top, "status", "--porcelain")).toBe("D  notes.txt\n");
+});
+
+test("discard is refused at the path of a staged deletion when the request does not say that it means the new file", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  const top = await patternRepo("staged-deletion-which", ["notes.txt", "place", "a.txt"]);
+  await git(top, "rm", "-q", "notes.txt", "place");
+  await writeFile(join(top, "notes.txt"), "new\n");
+  await mkdir(join(top, "place"));
+  await writeFile(join(top, "place/mine.txt"), "mine\n");
+  await writeFile(join(top, "a.txt"), "changed\n");
+  const file = await refusedDiscard(top, ["a.txt", "notes.txt"]);
+  expect({ reason: file.reason, paths: file.paths, message: file.message }).toEqual({
+    reason: "staged_deletion",
+    paths: ["notes.txt"],
+    message:
+      'The deletion of "notes.txt" is staged, and something new is at the same path. Nothing was discarded. To delete the new one, use Discard in its row under Untracked. To get the old file back, unstage its deletion first.',
+  });
+  const folder = await refusedDiscard(top, ["place"]);
+  expect({ reason: folder.reason, paths: folder.paths }).toEqual({
+    reason: "staged_deletion",
+    paths: ["place/"],
+  });
+  expect(await readFile(join(top, "notes.txt"), "utf8")).toBe("new\n");
+  expect(await readFile(join(top, "place/mine.txt"), "utf8")).toBe("mine\n");
+  expect(await readFile(join(top, "a.txt"), "utf8")).toBe("changed\n");
+});
+
+test("discard of a staged deletion brings the file back", async () => {
+  const top = await patternRepo("staged-deletion-back", ["docs/deep/guide.md", "notes.txt", "a.txt"]);
+  await git(top, "rm", "-q", "docs/deep/guide.md", "notes.txt");
+  await writeFile(join(top, "a.txt"), "changed\n");
+  await writeFile(join(top, "fresh.txt"), "fresh\n");
+  const one = await post("/api/git/discard", { cwd: top, paths: ["notes.txt"], confirm: true });
+  expect({ status: one.status, answer: await one.json() }).toEqual({
+    status: 200,
+    answer: { ok: true, discarded: { tracked: ["notes.txt"], untracked: [] } },
+  });
+  expect(await readFile(join(top, "notes.txt"), "utf8")).toBe("committed\n");
+  expect(await git(top, "status", "--porcelain")).toBe(
+    " M a.txt\nD  docs/deep/guide.md\n?? fresh.txt\n",
+  );
+  // Together with other paths, also untracked ones.
+  const all = await post("/api/git/discard", { cwd: top, paths: ["."], confirm: true });
+  expect(all.status).toBe(200);
+  expect(await readFile(join(top, "docs/deep/guide.md"), "utf8")).toBe("committed\n");
+  expect(await git(top, "status", "--porcelain")).toBe("");
+});
+
+test("discard of a staged deletion is refused while the file is still there, also when git ignores it", async () => {
+  const top = await patternRepo("staged-deletion-kept", ["local.cfg", "a.txt"]);
+  await writeFile(join(top, "local.cfg"), "of its own\n");
+  await git(top, "rm", "-q", "--cached", "local.cfg");
+  await writeFile(join(top, ".git/info/exclude"), "local.cfg\n");
+  const data = await refusedDiscard(top, ["local.cfg"]);
+  expect({ reason: data.reason, paths: data.paths, message: data.message }).toEqual({
+    reason: "path_in_the_way",
+    paths: ["local.cfg"],
+    message:
+      '"local.cfg" is still there although its deletion is staged, so nothing was discarded: unstage the deletion to have Git track the file again.',
+  });
+  expect(await readFile(join(top, "local.cfg"), "utf8")).toBe("of its own\n");
+  expect(await git(top, "status", "--porcelain")).toBe("D  local.cfg\n");
+});
+
+test("discard of a staged deletion is refused when something else is staged in its place", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  // git would take the other one out of the index to make room, and its text
+  // is nowhere else once its file is gone.
+  const top = await patternRepo("staged-deletion-replaced", ["docs/guide.md", "place"]);
+  await git(top, "rm", "-q", "docs/guide.md", "place");
+  await writeFile(join(top, "docs"), "staged one\n");
+  await mkdir(join(top, "place"));
+  await writeFile(join(top, "place/new.txt"), "staged two\n");
+  await git(top, "add", "docs", "place/new.txt");
+  await rm(join(top, "docs"));
+  await rm(join(top, "place"), { recursive: true });
+  for (const [path, other] of [["docs/guide.md", "docs"], ["place", "place/new.txt"]]) {
+    const data = await refusedDiscard(top, [path]);
+    expect({ reason: data.reason, paths: data.paths, message: data.message }).toEqual({
+      reason: "path_in_the_way",
+      paths: [other],
+      message: `"${other}" is staged in the place of "${path}", so nothing was discarded: commit or unstage "${other}" first.`,
+    });
+  }
+  expect(await git(top, "show", ":docs")).toBe("staged one\n");
+  expect(await git(top, "show", ":place/new.txt")).toBe("staged two\n");
+});
+
+test("discard of a staged deletion whose file cannot be written back says that the deletion is no longer staged", async () => {
+  if (process.getuid?.() === 0) return; // root may write everywhere
+  const { chmod } = await import("node:fs/promises");
+  const top = await patternRepo("staged-deletion-shut", ["docs/guide.md", "docs/other.md"]);
+  await git(top, "rm", "-q", "docs/guide.md");
+  await chmod(join(top, "docs"), 0o500);
+  try {
+    const res = await post("/api/git/discard", { cwd: top, paths: ["docs/guide.md"], confirm: true });
+    const data = (await res.json()) as any;
+    expect({ status: res.status, error: data.error }).toEqual({ status: 400, error: "Git restore failed" });
+    expect(data.message).toStartWith(
+      "The deletion is no longer staged, and some of the changed files may already have been restored: ",
+    );
+  } finally {
+    await chmod(join(top, "docs"), 0o700);
+  }
+  expect(await git(top, "status", "--porcelain")).toBe(" D docs/guide.md\n");
+});
+
+test("discard of an untracked folder named as a folder removes it beside the staged deletion of a file of that name", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  const top = await patternRepo("staged-deletion-folder", ["place", "a.txt"]);
+  await git(top, "rm", "-q", "place");
+  await mkdir(join(top, "place"));
+  await writeFile(join(top, "place/mine.txt"), "mine\n");
+  await writeFile(join(top, "a.txt"), "changed\n");
+  // The slash fits the folder only, so there is no question which one is meant.
+  const res = await post("/api/git/discard", { cwd: top, paths: ["place/"], confirm: true });
+  expect(res.status).toBe(200);
+  expect(await res.json()).toEqual({
+    ok: true,
+    discarded: { tracked: [], untracked: ["place/"] },
+  });
+  expect(await kindAt(join(top, "place"))).toBe("nothing");
+  expect(await git(top, "status", "--porcelain")).toBe(" M a.txt\nD  place\n");
+});
+
+test("a discard that names untracked files only leaves the changes of tracked files alone", async () => {
+  const top = await patternRepo("untracked-only", ["a.txt"]);
+  await writeFile(join(top, "a.txt"), "changed\n");
+  await writeFile(join(top, "fresh.txt"), "fresh\n");
+  const res = await post("/api/git/discard", {
+    cwd: top,
+    paths: ["a.txt", "fresh.txt"],
+    untracked: true,
+    confirm: true,
+  });
+  expect(res.status).toBe(200);
+  expect(((await res.json()) as any).discarded).toEqual({
+    tracked: [],
+    untracked: ["fresh.txt"],
+  });
+  expect(await readFile(join(top, "a.txt"), "utf8")).toBe("changed\n");
+  expect(await kindAt(join(top, "fresh.txt"))).toBe("nothing");
+});
+
 // The rule itself, through the direct executor and through the one of per-user
 // isolation. The latter's requests are answered here by the real file helper,
 // run as the test's own account in place of the root helper.
@@ -736,11 +1029,17 @@ test("checkDiscard finds what is in the way, the same with and without per-user 
     ["MD", "real/below", ["real/below/"]],
     [" T", "real/below", ["real/below/"]],
     [" D", "real/empty", []],
-    [" M", "real/below", []],
     // A link at the path itself is the change being discarded.
     [" T", "link", []],
+    // A staged deletion is brought back only to a free place.
+    ["D ", "real/a", []],
+    ["D ", "real/empty", []],
+    ["D ", "real/file", ["real/file"]],
+    ["D ", "link", ["link"]],
+    ["D ", "real/below", ["real/below/"]],
+    ["D ", "real/file/a", ["real/file"]],
     // Nothing git would write back: gone from the index, or unmerged.
-    ["D ", "real/below", []],
+    ["DU", "real/file/a", []],
     ["UD", "real/file/a", []],
     ["DD", "real/file/a", []],
     ["AA", "real/file/a", []],
@@ -806,9 +1105,21 @@ async function fakeVolume(tree: FakeFolder, tellsApart: boolean) {
         ...about(entry),
       }));
     },
+    // Follows a link, and the made-up links lead nowhere.
     statPath: async (_root: string, path: string) => {
       asked.push(path);
-      return about(find(path));
+      const entry = find(path);
+      if (entry === "symlink") throw new FsExecError("not_found", "no such entry");
+      return about(entry);
+    },
+    // Looks at the entry itself and refuses to describe a link.
+    identity: async (_root: string, path: string) => {
+      asked.push(path);
+      const entry = find(path);
+      if (entry === "symlink") {
+        throw new FsExecError("escape_denied", "final component is a symlink");
+      }
+      return { ...about(entry), dev: "1", ino: "1", uid: 1, gid: 1, size: "0", mtimeNs: "0" };
     },
   };
   const check = (...tracked: Array<[rawStatus: string, path: string]>) =>
@@ -850,6 +1161,20 @@ test("checkDiscard finds what is in the way under another spelling, where the di
   expect((await check([" D", "p\u0159\u00edloha/a"]))?.paths).toEqual([
     "p\u0159\u00edloha".normalize("NFD"),
   ]);
+});
+
+test("checkDiscard sees that a link to nowhere under another spelling is not the tracked name, the same with and without per-user isolation", async () => {
+  const { mkdir, symlink } = await import("node:fs/promises");
+  const { checkDiscard, executors } = await discardChecks();
+  await mkdir(join(allowedRoot, "way-dead-link"));
+  await symlink("nowhere", join(allowedRoot, "way-dead-link/DOCS"));
+  for (const fx of executors) {
+    expect(
+      await checkDiscard(fx, allowedRoot, "way-dead-link", {
+        tracked: [{ rawStatus: " D", path: "docs/guide.md" }],
+      }),
+    ).toBeNull();
+  }
 });
 
 test("checkDiscard walks on into a real folder under another spelling", async () => {
@@ -1008,6 +1333,540 @@ test("checkDiscard finds a repository among the untracked folders, the same with
       paths: ["head/", "repo/", "tree/"],
     });
   }
+});
+
+test("discard of an untracked folder is refused when a repository lies deeper in it", async () => {
+  // git clean would keep the repository, remove what is around it and exit 0.
+  const { mkdir } = await import("node:fs/promises");
+  const top = await patternRepo("nested-deeper", ["a.txt"]);
+  await mkdir(join(top, "fresh/deep"), { recursive: true });
+  await writeFile(join(top, "fresh/mine.txt"), "mine\n");
+  await git(top, "init", "-q", "-b", "main", "fresh/deep/inner");
+  await writeFile(join(top, "fresh/deep/inner/work.txt"), "work\n");
+  await writeFile(join(top, "a.txt"), "changed\n");
+  // A second work tree: its .git is a file.
+  await git(top, "worktree", "add", "-q", "--detach", "fresh/tree");
+  for (const paths of [["fresh"], ["a.txt", "fresh/"], ["."]]) {
+    const data = await refusedDiscard(top, paths);
+    expect({ reason: data.reason, paths: data.paths, message: data.message }).toEqual({
+      reason: "nested_repository",
+      paths: ["fresh/deep/inner/", "fresh/tree/"],
+      message:
+        '"fresh/deep/inner" is a Git repository of its own inside the untracked folder "fresh", so nothing was discarded. Move it elsewhere or delete it in Files, then discard again.',
+    });
+  }
+  expect(await readFile(join(top, "fresh/mine.txt"), "utf8")).toBe("mine\n");
+  expect(await readFile(join(top, "fresh/deep/inner/work.txt"), "utf8")).toBe("work\n");
+  expect(await readFile(join(top, "a.txt"), "utf8")).toBe("changed\n");
+});
+
+// A bare repository has no .git: HEAD, objects and refs lie at its top, and git
+// takes it for an ordinary folder.
+test("discard is refused for a bare repository, for what lies in it and for a folder around it", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  const top = await patternRepo("nested-bare", ["a.txt"]);
+  await changeFiles(top, ["a.txt"]);
+  await git(top, "init", "-q", "--bare", "bare.git");
+  await mkdir(join(top, "bare.git/hooks"), { recursive: true });
+  await writeFile(join(top, "bare.git/hooks/mine"), "mine\n");
+  await mkdir(join(top, "fresh"));
+  await writeFile(join(top, "fresh/mine.txt"), "mine\n");
+  await git(top, "init", "-q", "--bare", "fresh/deep.git");
+  expect(await git(top, "status", "--porcelain")).toBe(" M a.txt\n?? bare.git/\n?? fresh/\n");
+  for (const [paths, named, message] of [
+    [["a.txt", "bare.git/"], "bare.git/", '"bare.git" is a Git repository of its own, so Discard does not remove it.'],
+    [["bare.git"], "bare.git/", '"bare.git" is a Git repository of its own, so Discard does not remove it.'],
+    [
+      ["bare.git/hooks/mine"],
+      "bare.git/hooks/mine",
+      '"bare.git/hooks/mine" lies in "bare.git", which is a Git repository of its own, so Discard does not remove it.',
+    ],
+    [["a.txt", "fresh"], "fresh/deep.git/", '"fresh/deep.git" is a Git repository of its own inside the untracked folder "fresh", so nothing was discarded.'],
+  ] as const) {
+    const data = await refusedDiscard(top, [...paths]);
+    expect({ paths, reason: data.reason, named: data.paths }).toEqual({
+      paths,
+      reason: "nested_repository",
+      named: [named],
+    });
+    expect(data.message).toStartWith(message);
+  }
+  expect(await git(join(top, "bare.git"), "rev-parse", "--is-bare-repository")).toBe("true\n");
+  expect(await git(join(top, "fresh/deep.git"), "rev-parse", "--is-bare-repository")).toBe("true\n");
+  expect(await readFile(join(top, "bare.git/hooks/mine"), "utf8")).toBe("mine\n");
+  expect(await readFile(join(top, "fresh/mine.txt"), "utf8")).toBe("mine\n");
+  expect(await readFile(join(top, "a.txt"), "utf8")).toBe("changed\n");
+});
+
+test("discard is refused for untracked files in a repository made inside a tracked folder", async () => {
+  // The outer repository lists them as its own untracked files, and git clean
+  // removes them there, committed in the inner one or not.
+  const { mkdir } = await import("node:fs/promises");
+  const top = await patternRepo("nested-around", ["a.txt", "lib/anchor"]);
+  const lib = join(top, "lib");
+  await git(lib, "init", "-q", "-b", "main");
+  await writeFile(join(lib, "private"), "mine\n");
+  await mkdir(join(lib, "deep"));
+  await writeFile(join(lib, "deep/file"), "mine\n");
+  await changeFiles(top, ["a.txt", "lib/anchor"]);
+  expect(await git(top, "status", "--porcelain")).toBe(
+    " M a.txt\n M lib/anchor\n?? lib/deep/\n?? lib/private\n",
+  );
+  for (const [paths, named] of [
+    [["lib/private"], ["lib/private"]],
+    [["a.txt", "lib/deep/"], ["lib/deep/"]],
+    [["lib/deep/file"], ["lib/deep/file"]],
+    [["lib"], ["lib/deep/", "lib/private"]],
+  ]) {
+    const data = await refusedDiscard(top, paths);
+    expect({ paths, reason: data.reason, named: data.paths }).toEqual({
+      paths,
+      reason: "nested_repository",
+      named,
+    });
+  }
+  expect((await refusedDiscard(top, ["lib/private"])).message).toBe(
+    '"lib/private" lies in "lib", which is a Git repository of its own, so Discard does not remove it. Delete it in Files if you no longer need it.',
+  );
+  expect(await readFile(join(lib, "private"), "utf8")).toBe("mine\n");
+  expect(await readFile(join(lib, "deep/file"), "utf8")).toBe("mine\n");
+  // The outer repository tracks this one, so its change is discarded as before.
+  expect(await discardOf(top, ["lib/anchor"])).toEqual({
+    status: 200,
+    answer: { ok: true, discarded: { tracked: ["lib/anchor"], untracked: [] } },
+  });
+  expect(await readFile(join(lib, "anchor"), "utf8")).toBe("committed\n");
+});
+
+test("a repository without .git and one around an untracked path are found the same with and without per-user isolation", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  const { checkDiscard, executors } = await discardChecks();
+  const { bareRepositories } = await import("./git-discard-check");
+  const top = join(allowedRoot, "bare-rule");
+  const make = async (folder: string, parts: string[]) => {
+    await mkdir(join(top, folder), { recursive: true });
+    for (const part of parts) {
+      if (part === "HEAD") await writeFile(join(top, folder, part), "ref: refs/heads/main\n");
+      else await mkdir(join(top, folder, part));
+    }
+  };
+  await make("bare", ["HEAD", "objects", "refs"]);
+  await make("no-refs", ["HEAD", "objects"]);
+  await make("no-objects", ["HEAD", "refs"]);
+  await make("no-head", ["objects", "refs"]);
+  await make("in/bare", ["HEAD", "objects", "refs"]);
+  await git(top, "init", "-q", "around");
+  for (const fx of executors) {
+    const refusal = await checkDiscard(fx, allowedRoot, "bare-rule", {
+      tracked: [],
+      untracked: ["bare/", "no-refs/", "no-objects/", "no-head/", "in/bare/x", "around/deep/x", "file"],
+    });
+    expect({ brokered: fx.brokered, reason: refusal?.reason, paths: refusal?.paths }).toEqual({
+      brokered: fx.brokered,
+      reason: "nested_repository",
+      paths: ["bare/", "in/bare/x", "around/deep/x"],
+    });
+    expect(
+      await bareRepositories(fx, allowedRoot, "bare-rule", ["bare/HEAD", "bare/config", "no-refs/HEAD", "HEAD"]),
+    ).toEqual(["bare/"]);
+  }
+});
+
+test("discard says when a part of an untracked folder stayed", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  const top = await patternRepo("untracked-kept", ["a.txt"]);
+  await writeFile(join(top, ".git/info/exclude"), "*.log\nskipped/\n");
+  for (const folder of ["fresh", "gone"]) await mkdir(join(top, folder));
+  await writeFile(join(top, "fresh/file.txt"), "fresh\n");
+  await writeFile(join(top, "fresh/keep.log"), "ignored\n");
+  // A repository in an ignored folder is kept as an ignored file is.
+  await git(top, "init", "-q", "-b", "main", "fresh/skipped/inner");
+  await writeFile(join(top, "gone/file.txt"), "fresh\n");
+  const res = await post("/api/git/discard", {
+    cwd: top,
+    paths: ["fresh/", "gone/"],
+    confirm: true,
+  });
+  expect(res.status).toBe(200);
+  expect(await res.json()).toEqual({
+    ok: true,
+    discarded: { tracked: [], untracked: ["gone/"] },
+    kept: ["fresh/"],
+  });
+  expect(await kindAt(join(top, "gone"))).toBe("nothing");
+  expect(await kindAt(join(top, "fresh/file.txt"))).toBe("nothing");
+  expect(await readFile(join(top, "fresh/keep.log"), "utf8")).toBe("ignored\n");
+  expect(await kindAt(join(top, "fresh/skipped/inner/.git"))).toBe("folder");
+});
+
+test("untrackedMode gives the root helper no argument it refuses", async () => {
+  const { untrackedMode } = await import("./git-discard-check");
+  expect(untrackedMode("legacy")).toEqual(["-unormal"]);
+  expect(untrackedMode("brokered")).toEqual([]);
+});
+
+test("discard looks into untracked folders whatever the repository's own status.showUntrackedFiles says", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  for (const mode of ["no", "all", "normal"]) {
+    const top = await patternRepo(`show-untracked-${mode}`, ["a.txt"]);
+    await git(top, "config", "status.showUntrackedFiles", mode);
+    await writeFile(join(top, ".git/info/exclude"), "*.log\n");
+    await writeFile(join(top, "a.txt"), "changed\n");
+    await mkdir(join(top, "out"));
+    await writeFile(join(top, "out/mine.txt"), "mine\n");
+    await git(top, "init", "-q", "-b", "main", "out/repo");
+    const data = await refusedDiscard(top, ["a.txt", "out"]);
+    expect({ mode, reason: data.reason, paths: data.paths }).toEqual({
+      mode,
+      reason: "nested_repository",
+      paths: ["out/repo/"],
+    });
+    expect(await readFile(join(top, "a.txt"), "utf8")).toBe("changed\n");
+    expect(await readFile(join(top, "out/mine.txt"), "utf8")).toBe("mine\n");
+
+    await mkdir(join(top, "fresh"));
+    await writeFile(join(top, "fresh/file.txt"), "fresh\n");
+    await writeFile(join(top, "fresh/keep.log"), "ignored\n");
+    const res = await post("/api/git/discard", { cwd: top, paths: ["fresh"], confirm: true });
+    expect({ mode, status: res.status, answer: await res.json() }).toEqual({
+      mode,
+      status: 200,
+      answer: { ok: true, discarded: { tracked: [], untracked: [] }, kept: ["fresh/"] },
+    });
+    expect(await readFile(join(top, "fresh/keep.log"), "utf8")).toBe("ignored\n");
+  }
+});
+
+// git clean runs before git restore, so the ignore rules on the disk, which the
+// panel's list was made with, decide what is removed.
+async function discardOf(top: string, paths: string[]): Promise<{ status: number; answer: any }> {
+  const res = await post("/api/git/discard", { cwd: top, paths, confirm: true });
+  return { status: res.status, answer: await res.json() };
+}
+
+test("discard of a changed ignore file and an untracked path removes by the rules that were shown", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  // The change ignores keep.log, which the restored file does not.
+  const more = await patternRepo("ignore-more", ["a.txt", "sub/.gitignore"]);
+  await writeFile(join(more, "sub/.gitignore"), "*.log\n");
+  await mkdir(join(more, "sub/fresh"));
+  await writeFile(join(more, "sub/fresh/file.txt"), "fresh\n");
+  await writeFile(join(more, "sub/fresh/keep.log"), "ignored\n");
+  expect(await discardOf(more, ["sub/.gitignore", "sub/fresh/"])).toEqual({
+    status: 200,
+    answer: {
+      ok: true,
+      discarded: { tracked: ["sub/.gitignore"], untracked: [] },
+      kept: ["sub/fresh/"],
+    },
+  });
+  expect(await readFile(join(more, "sub/.gitignore"), "utf8")).toBe("committed\n");
+  expect(await kindAt(join(more, "sub/fresh/file.txt"))).toBe("nothing");
+  expect(await readFile(join(more, "sub/fresh/keep.log"), "utf8")).toBe("ignored\n");
+
+  // The change no longer ignores x.log, which the restored file does.
+  const less = await patternRepo("ignore-less", ["a.txt"]);
+  await writeFile(join(less, ".gitignore"), "*.log\n");
+  await git(less, "add", ".gitignore");
+  await git(less, "commit", "-q", "-m", "ignore");
+  await rm(join(less, ".gitignore"));
+  await writeFile(join(less, "x.log"), "listed\n");
+  expect(await discardOf(less, [".gitignore", "x.log"])).toEqual({
+    status: 200,
+    answer: { ok: true, discarded: { tracked: [".gitignore"], untracked: ["x.log"] } },
+  });
+  expect(await readFile(join(less, ".gitignore"), "utf8")).toBe("*.log\n");
+  expect(await kindAt(join(less, "x.log"))).toBe("nothing");
+});
+
+test("discard of a changed tracked file that core.excludesFile names keeps what was ignored when the list was made", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  const top = await patternRepo("ignore-excludes-file", ["my-rules"]);
+  await git(top, "config", "core.excludesFile", join(top, "my-rules"));
+  await writeFile(join(top, "my-rules"), "*.log\n");
+  await mkdir(join(top, "fresh"));
+  await writeFile(join(top, "fresh/file.txt"), "fresh\n");
+  await writeFile(join(top, "fresh/keep.log"), "ignored\n");
+  expect(await discardOf(top, ["my-rules", "fresh/"])).toEqual({
+    status: 200,
+    answer: {
+      ok: true,
+      discarded: { tracked: ["my-rules"], untracked: [] },
+      kept: ["fresh/"],
+    },
+  });
+  expect(await readFile(join(top, "my-rules"), "utf8")).toBe("committed\n");
+  expect(await kindAt(join(top, "fresh/file.txt"))).toBe("nothing");
+  expect(await readFile(join(top, "fresh/keep.log"), "utf8")).toBe("ignored\n");
+});
+
+test("discard whose restore fails after the clean says what was removed", async () => {
+  const top = await patternRepo("half-restore", ["a.txt"]);
+  await writeFile(join(top, "a.txt"), "changed\n");
+  await writeFile(join(top, "fresh.txt"), "fresh\n");
+  // git clean needs no lock of the index, git restore does.
+  await writeFile(join(top, ".git/index.lock"), "");
+  const { status, answer } = await discardOf(top, ["a.txt", "fresh.txt"]);
+  expect({ status, error: answer.error, discarded: answer.discarded }).toEqual({
+    status: 400,
+    error: "Git restore failed",
+    discarded: { untracked: ["fresh.txt"] },
+  });
+  expect(answer.message).toStartWith(
+    "The untracked files were removed, and some of the changed files may already have been restored: ",
+  );
+  expect(answer.message).toContain("index.lock");
+  expect(await kindAt(join(top, "fresh.txt"))).toBe("nothing");
+  expect(await readFile(join(top, "a.txt"), "utf8")).toBe("changed\n");
+});
+
+test("discard whose restore fails on one of two files does not say that nothing was restored", async () => {
+  if (process.getuid?.() === 0) return; // root may write everywhere
+  const { chmod, mkdir } = await import("node:fs/promises");
+  const top = await patternRepo("half-restore-one", ["a.txt", "shut/b.txt"]);
+  await changeFiles(top, ["a.txt", "shut/b.txt"]);
+  await writeFile(join(top, "staged.txt"), "staged\n");
+  await git(top, "add", "staged.txt");
+  await writeFile(join(top, ".git/info/exclude"), "*.log\n");
+  await mkdir(join(top, "fresh"));
+  await writeFile(join(top, "fresh/file.txt"), "fresh\n");
+  await writeFile(join(top, "fresh/keep.log"), "ignored\n");
+  await chmod(join(top, "shut"), 0o500);
+  try {
+    const paths = ["a.txt", "shut/b.txt", "staged.txt"];
+    const { status, answer } = await discardOf(top, paths);
+    expect(answer.message).toStartWith("Some of the changed files may already have been restored: ");
+    expect(answer.message).toContain("shut/b.txt");
+    expect({ status, ...answer, message: "" }).toEqual({
+      status: 400,
+      error: "Git restore failed",
+      message: "",
+      staged: ["staged.txt"],
+    });
+    // git went on with the other file.
+    expect(await readFile(join(top, "a.txt"), "utf8")).toBe("committed\n");
+    expect(await readFile(join(top, "shut/b.txt"), "utf8")).toBe("changed\n");
+
+    // After a clean that kept an ignored file.
+    const both = await discardOf(top, ["shut/b.txt", "fresh/", "staged.txt"]);
+    expect(both.answer.message).toStartWith(
+      "The untracked files that Git does not ignore were removed, and some of the changed files may already have been restored: ",
+    );
+    expect({ status: both.status, ...both.answer, message: "" }).toEqual({
+      status: 400,
+      error: "Git restore failed",
+      message: "",
+      discarded: { untracked: [] },
+      kept: ["fresh/"],
+      staged: ["staged.txt"],
+    });
+  } finally {
+    await chmod(join(top, "shut"), 0o700);
+  }
+});
+
+test("discard whose post-checkout hook fails says that files may have been restored", async () => {
+  const top = await patternRepo("half-restore-hook", ["a.txt"]);
+  await writeFile(join(top, "a.txt"), "changed\n");
+  await writeFile(join(top, ".git/hooks/post-checkout"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  const { status, answer } = await discardOf(top, ["a.txt"]);
+  expect({ status, error: answer.error, discarded: answer.discarded }).toEqual({
+    status: 400,
+    error: "Git restore failed",
+    discarded: undefined,
+  });
+  // Git and this hook give no reason of their own.
+  expect(answer.message).toBe("Some of the changed files may already have been restored");
+  expect(await readFile(join(top, "a.txt"), "utf8")).toBe("committed\n");
+});
+
+test("discard whose clean fails restores nothing and says so", async () => {
+  if (process.getuid?.() === 0) return; // root may remove everywhere
+  const { chmod, mkdir } = await import("node:fs/promises");
+  const top = await patternRepo("half-clean", ["a.txt", "shut/b.txt"]);
+  await writeFile(join(top, "a.txt"), "changed\n");
+  await mkdir(join(top, "shut"), { recursive: true });
+  await writeFile(join(top, "shut/fresh.txt"), "fresh\n");
+  await writeFile(join(top, "fresh.txt"), "fresh\n");
+  await writeFile(join(top, "staged.txt"), "staged\n");
+  await git(top, "add", "staged.txt");
+  await chmod(join(top, "shut"), 0o500);
+  try {
+    const paths = ["a.txt", "staged.txt", "fresh.txt", "shut/fresh.txt"];
+    const { status, answer } = await discardOf(top, paths);
+    expect({ status, error: answer.error, discarded: answer.discarded, staged: answer.staged }).toEqual({
+      status: 400,
+      error: "Git clean failed",
+      discarded: undefined,
+      staged: ["staged.txt"],
+    });
+    expect(answer.message).toStartWith(
+      "Some of the untracked files may already have been removed, and the changes of the other files were left as they are: ",
+    );
+    expect(await readFile(join(top, "a.txt"), "utf8")).toBe("changed\n");
+    // git went on after the one it could not remove.
+    expect(await kindAt(join(top, "fresh.txt"))).toBe("nothing");
+    expect(await kindAt(join(top, "shut/fresh.txt"))).toBe("file");
+    // The same for a request that names untracked paths only.
+    const only = await discardOf(top, ["shut/fresh.txt"]);
+    expect({ status: only.status, staged: only.answer.staged }).toEqual({ status: 400, staged: undefined });
+    expect(only.answer.message).toStartWith("Some of the untracked files may already have been removed: ");
+  } finally {
+    await chmod(join(top, "shut"), 0o700);
+  }
+});
+
+test("discard of an unmerged file together with an untracked one is refused before anything is removed", async () => {
+  const top = await patternRepo("unmerged-and-fresh", ["a.txt"]);
+  await setIndexStages(top, "a.txt", [
+    { stage: 1, content: "base\n" },
+    { stage: 2, content: "ours\n" },
+    { stage: 3, content: "theirs\n" },
+  ]);
+  await writeFile(join(top, "fresh.txt"), "fresh\n");
+  const data = await refusedDiscard(top, ["a.txt", "fresh.txt"]);
+  expect({ reason: data.reason, paths: data.paths, message: data.message }).toEqual({
+    reason: "unresolved_conflict",
+    paths: ["a.txt"],
+    message:
+      '"a.txt" has a merge conflict, so nothing was discarded: resolve the conflict first, or discard the other files without it.',
+  });
+  expect(await readFile(join(top, "fresh.txt"), "utf8")).toBe("fresh\n");
+});
+
+// Of a file added with "git add -N" git knows the name only, and git restore
+// writes that back: an empty file.
+test("discard of a file added with git add -N is refused as a whole, so its text stays", async () => {
+  const { rename } = await import("node:fs/promises");
+  const top = await patternRepo("intent-to-add", ["a.txt", "old.txt", "again.txt"]);
+  await writeFile(join(top, "a.txt"), "changed\n");
+  await writeFile(join(top, "fresh.txt"), "fresh\n");
+  await writeFile(join(top, "new.txt"), "only copy\n");
+  await rename(join(top, "old.txt"), join(top, "moved.txt"));
+  await git(top, "rm", "-q", "--cached", "again.txt");
+  await writeFile(join(top, "again.txt"), "something else entirely\n");
+  await git(top, "add", "-N", "new.txt", "moved.txt", "again.txt");
+  const before = await git(top, "status", "--porcelain");
+  // Git shows such a file as added, as the new name of a moved one, or as
+  // added again beside its staged deletion.
+  expect(before).toContain(" A new.txt\n");
+  expect(before).toContain(" R old.txt -> moved.txt\n");
+  expect(before).toContain("DA again.txt\n");
+  for (const [paths, named] of [
+    [["new.txt"], ["new.txt"]],
+    [["a.txt", "fresh.txt", "new.txt"], ["new.txt"]],
+    [["moved.txt", "fresh.txt"], ["moved.txt"]],
+    [["again.txt"], ["again.txt"]],
+    [["."], ["again.txt", "moved.txt", "new.txt"]],
+  ]) {
+    const data = await refusedDiscard(top, paths);
+    expect({ paths, reason: data.reason, named: data.paths.sort() }).toEqual({
+      paths,
+      reason: "intent_to_add",
+      named,
+    });
+  }
+  const { message } = await refusedDiscard(top, ["new.txt"]);
+  expect(message).toBe(
+    'Git knows only the name of "new.txt" and not its text (it was added with "git add -N"), so nothing was discarded: delete the file yourself, or stage and unstage it and then discard again.',
+  );
+  expect(await readFile(join(top, "new.txt"), "utf8")).toBe("only copy\n");
+  expect(await readFile(join(top, "moved.txt"), "utf8")).toBe("committed\n");
+  expect(await readFile(join(top, "again.txt"), "utf8")).toBe("something else entirely\n");
+  expect(await readFile(join(top, "fresh.txt"), "utf8")).toBe("fresh\n");
+  expect(await readFile(join(top, "a.txt"), "utf8")).toBe("changed\n");
+  expect(await git(top, "status", "--porcelain")).toBe(before);
+
+  // What the sentence says works.
+  for (const action of ["stage", "unstage"]) {
+    expect((await post(`/api/git/${action}`, { cwd: top, paths: ["new.txt"] })).status).toBe(200);
+  }
+  expect((await post("/api/git/discard", { cwd: top, paths: ["new.txt"], confirm: true })).status).toBe(200);
+  expect(await kindAt(join(top, "new.txt"))).toBe("nothing");
+});
+
+// Of a file whose changes are all staged the disk and the index are the same,
+// so git restore has nothing to do there.
+test("discard of changes that are all staged is refused, and beside other paths they are named as left", async () => {
+  const { rename } = await import("node:fs/promises");
+  const top = await patternRepo("all-staged", ["a.txt", "b.txt", "both.txt", "old.txt"]);
+  await changeFiles(top, ["a.txt", "both.txt"]);
+  await writeFile(join(top, "new.txt"), "new\n");
+  await rename(join(top, "old.txt"), join(top, "moved.txt"));
+  await git(top, "add", "-A");
+  await writeFile(join(top, "both.txt"), "changed again\n");
+  await writeFile(join(top, "b.txt"), "changed\n");
+  await writeFile(join(top, "fresh.txt"), "fresh\n");
+  for (const path of ["a.txt", "new.txt", "moved.txt"]) {
+    const data = await refusedDiscard(top, [path]);
+    expect({ reason: data.reason, paths: data.paths, message: data.message }).toEqual({
+      reason: "only_staged",
+      paths: [path],
+      message: `The changes of "${path}" are staged, so nothing was discarded: unstage them first, then discard.`,
+    });
+  }
+  const res = await post("/api/git/discard", { cwd: top, paths: ["."], confirm: true });
+  expect({ status: res.status, answer: await res.json() }).toEqual({
+    status: 200,
+    answer: {
+      ok: true,
+      // Of both.txt the change that is not staged is gone.
+      discarded: { tracked: ["b.txt", "both.txt"], untracked: ["fresh.txt"] },
+      staged: ["a.txt", "moved.txt", "new.txt"],
+    },
+  });
+  expect(await readFile(join(top, "both.txt"), "utf8")).toBe("changed\n");
+  expect(await git(top, "status", "--porcelain")).toBe(
+    "M  a.txt\nM  both.txt\nR  old.txt -> moved.txt\nA  new.txt\n",
+  );
+});
+
+test("discard of paths where nothing can be discarded is refused, and beside others they are left out", async () => {
+  const top = await patternRepo("nothing-there", ["clean.txt", "a.txt", "staged.txt"]);
+  await writeFile(join(top, ".git/info/exclude"), "*.log\n");
+  await writeFile(join(top, "keep.log"), "ignored\n");
+  await changeFiles(top, ["a.txt", "staged.txt"]);
+  await git(top, "add", "staged.txt");
+  for (const paths of [["keep.log"], ["gone.txt"], ["clean.txt"], ["keep.log", "gone.txt", "clean.txt"]]) {
+    const data = await refusedDiscard(top, paths);
+    expect({ reason: data.reason, paths: data.paths, message: data.message }).toEqual({
+      reason: "nothing_to_discard",
+      paths,
+      message: `There was nothing to discard at "${paths[0]}".`,
+    });
+  }
+  // Tracked files with changes, asked for as untracked ones.
+  for (const path of ["staged.txt", "a.txt"]) {
+    const res = await post("/api/git/discard", { cwd: top, paths: [path], untracked: true, confirm: true });
+    const { reason, paths } = (await res.json()) as any;
+    expect({ status: res.status, reason, paths }).toEqual({
+      status: 409,
+      reason: "nothing_to_discard",
+      paths: [path],
+    });
+  }
+  expect(await readFile(join(top, "keep.log"), "utf8")).toBe("ignored\n");
+  expect(await readFile(join(top, "a.txt"), "utf8")).toBe("changed\n");
+  expect(await discardOf(top, ["a.txt", "keep.log", "gone.txt"])).toEqual({
+    status: 200,
+    answer: { ok: true, discarded: { tracked: ["a.txt"], untracked: [] } },
+  });
+});
+
+test("foldersLeft names the folders that are still there, the same with and without per-user isolation, and lists a folder once", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  const { foldersLeft } = await import("./git-discard-check");
+  const { executors, ops } = await discardChecks();
+  await mkdir(join(allowedRoot, "left-rule/deep/still"), { recursive: true });
+  const folders = ["deep/", "deep/still/", "deep/gone/", "gone/", "missing/gone/"];
+  for (const fx of executors) {
+    expect(await foldersLeft(fx, allowedRoot, "left-rule", folders)).toEqual(["deep/", "deep/still/"]);
+  }
+  // One call of the root helper for each folder they are in.
+  expect(ops).toEqual(["list", "list", "list"]);
+  // A look that is not possible proves nothing.
+  const failing = { list: () => Promise.reject(Object.assign(new Error("denied"), { code: "EACCES" })) };
+  expect(await foldersLeft(failing, allowedRoot, "", ["still/"])).toEqual(["still/"]);
 });
 
 test("commit --amend rewrites the last message", async () => {
@@ -1346,6 +2205,69 @@ test("commit-files lists the files changed in a single commit", async () => {
   expect(entry.status).toBe("A");
 });
 
+test("commit-files lists what a merge commit changed against its first parent", async () => {
+  const top = join(allowedRoot, "merge-files");
+  await git(allowedRoot, "init", "-b", "main", "merge-files");
+  await git(top, "config", "user.email", "test@deckterm.local");
+  await git(top, "config", "user.name", "DeckTerm Test");
+  // A first commit without a file: nothing to list, and no parent to ask.
+  await git(top, "commit", "--allow-empty", "-m", "empty start");
+  await writeFile(join(top, "a.txt"), "one\n");
+  await git(top, "add", ".");
+  await git(top, "commit", "-m", "add a");
+  await git(top, "checkout", "-b", "side");
+  await writeFile(join(top, "a.txt"), "two\n");
+  await writeFile(join(top, "side.txt"), "side\n");
+  await git(top, "add", ".");
+  await git(top, "commit", "-m", "side work");
+  await git(top, "checkout", "main");
+  await writeFile(join(top, "main.txt"), "main\n");
+  await git(top, "add", ".");
+  await git(top, "commit", "-m", "main work");
+  await git(top, "merge", "--no-ff", "-m", "merge side", "side");
+  const merge = (await git(top, "rev-parse", "HEAD")).trim();
+  await git(top, "commit", "--allow-empty", "-m", "empty end");
+  const filesOf = async (commit: string) => {
+    const res = await app.fetch(
+      new Request(
+        `http://deckterm.test/api/git/commit-files?${new URLSearchParams({ cwd: top, commit })}`,
+      ),
+    );
+    expect(res.status).toBe(200);
+    return ((await res.json()) as any).files.map(
+      (f: any) => `${f.status} ${f.path}`,
+    );
+  };
+  // main.txt came from the first parent itself, so the merge did not change it.
+  expect(await filesOf(merge)).toEqual(["M a.txt", "A side.txt"]);
+  expect(await filesOf("HEAD~1")).toEqual(["M a.txt", "A side.txt"]);
+  // A commit that changed nothing still lists nothing.
+  expect(await filesOf("HEAD")).toEqual([]);
+  expect(await filesOf("HEAD~4")).toEqual([]);
+
+  // Where git cannot read the range to the first parent, the answer is git's
+  // reason, not an empty list.
+  const failureOf = async () => {
+    const res = await app.fetch(
+      new Request(
+        `http://deckterm.test/api/git/commit-files?${new URLSearchParams({ cwd: top, commit: merge })}`,
+      ),
+    );
+    expect(res.status).toBe(400);
+    return ((await res.json()) as any).message;
+  };
+  // A file with the name of the range.
+  const sameName = join(top, `${merge}^1..${merge}`);
+  await writeFile(sameName, "");
+  expect(await failureOf()).toContain("both revision and filename");
+  await rm(sameName);
+  expect(await filesOf(merge)).toEqual(["M a.txt", "A side.txt"]);
+  // A first parent whose object is gone.
+  const parent = (await git(top, "rev-parse", `${merge}^1`)).trim();
+  await rm(join(top, ".git", "objects", parent.slice(0, 2), parent.slice(2)));
+  expect(await failureOf()).toContain("Invalid revision range");
+});
+
 test("commit-files returns the real names of files whose names git prints in quotes", async () => {
   const { writeFileSync } = await import("node:fs");
   const top = join(allowedRoot, "commit-names");
@@ -1647,6 +2569,81 @@ test("show resolves STAGE2 (ours) and STAGE3 (theirs) content for a conflicted p
     );
     await rm(join(repo, "stage-refs.txt"), { force: true });
   }
+});
+
+test("show says 'File not found at commit' only when git says so of the path", async () => {
+  const top = join(allowedRoot, "show-failures");
+  await git(allowedRoot, "init", "-b", "main", "show-failures");
+  await git(top, "config", "user.email", "test@deckterm.local");
+  await git(top, "config", "user.name", "DeckTerm Test");
+  await writeFile(join(top, "a.txt"), "one\n");
+  const show = async (commit: string, path: string, cwd = top) => {
+    const res = await app.fetch(
+      new Request(
+        `http://deckterm.test/api/git/show?${new URLSearchParams({ cwd, commit, path })}`,
+      ),
+    );
+    return [res.status, ((await res.json()) as any).error];
+  };
+  // No commit yet: the page shows the staged file against nothing (404).
+  expect(await show("HEAD", "a.txt")).toEqual([404, "Commit not found"]);
+  await git(top, "add", ".");
+  await git(top, "commit", "-m", "add a");
+  await writeFile(join(top, "untracked.txt"), "new\n");
+
+  const noFile = [404, "File not found at commit"];
+  expect(await show("HEAD", "gone.txt")).toEqual(noFile);
+  expect(await show("HEAD", "two\nlines.txt")).toEqual(noFile);
+  expect(await show("HEAD", "untracked.txt")).toEqual(noFile);
+  expect(await show("INDEX", "gone.txt")).toEqual(noFile);
+  expect(await show("INDEX", "untracked.txt")).toEqual(noFile);
+  expect(await show("STAGE2", "a.txt")).toEqual(noFile);
+
+  expect(await show("HEAD", "a\0.txt")).toEqual([400, "Path holds a NUL character"]);
+
+  // The side before the first commit, and a commit that is not there.
+  expect(await show("HEAD~1", "a.txt")).toEqual([404, "Commit not found"]);
+  expect(await show("no-such-branch", "a.txt")).toEqual([404, "Commit not found"]);
+  // git has other words for a full id than for a short one.
+  for (const id of ["1234567890".repeat(4), "12345678"]) {
+    expect(await show(id, "a.txt")).toEqual([404, "Commit not found"]);
+  }
+
+  const { mkdir } = await import("node:fs/promises");
+  const plain = join(allowedRoot, "show-no-repository");
+  await mkdir(plain);
+  expect(await show("HEAD", "a.txt", plain)).toEqual([404, "Not a git repository"]);
+});
+
+test("a git show that failed for another reason is not answered as a missing file", () => {
+  const dubious = "fatal: detected dubious ownership in repository at '/x'";
+  expect(classifyGitShowFailure(128, `${dubious}\n`)).toEqual({
+    status: 502,
+    body: { error: "Git show failed", message: dubious },
+  });
+  expect(classifyGitShowFailure(143, "")).toEqual({
+    status: 502,
+    body: { error: "Git show failed", message: "git show failed" },
+  });
+  expect(
+    classifyGitShowFailure(429, "isolation_busy: too many concurrent isolated operations"),
+  ).toEqual({
+    status: 429,
+    body: {
+      error: "isolation_busy",
+      message: "isolation_busy: too many concurrent isolated operations",
+    },
+  });
+  // The words inside another message do not count; a warning before git's
+  // own line does not hide it.
+  const missing = "fatal: bad revision 'gone'";
+  expect(
+    classifyGitShowFailure(128, `fatal: cannot read '/x\n${missing}'\n`).status,
+  ).toBe(502);
+  expect(classifyGitShowFailure(128, `warning: odd\n${missing}\n`)).toEqual({
+    status: 404,
+    body: { error: "Commit not found" },
+  });
 });
 
 test("show still rejects a dash-led ref even though STAGE2/STAGE3 sentinels are now accepted", async () => {

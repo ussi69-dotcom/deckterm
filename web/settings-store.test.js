@@ -58,7 +58,7 @@ test("set batches changes into one debounced PUT and updates cache immediately",
           { status: 200 },
         );
       }
-      return new Response(JSON.stringify({ settings: {} }), { status: 200 });
+      return new Response(JSON.stringify({ settings: {}, owner: "o1" }), { status: 200 });
     },
     storage: createFakeStorage(),
     scheduler,
@@ -115,13 +115,14 @@ test("explicit flush rejects an HTTP failure and retains entries for retry", asy
   const store = createSettingsStore({
     fetchImpl: async (_url, options = {}) => {
       if (options.method !== "PUT")
-        return new Response(JSON.stringify({ settings: {} }));
+        return new Response(JSON.stringify({ settings: {}, owner: "o1" }));
       requests.push(JSON.parse(options.body).settings);
       return new Response("no", { status: fail ? 503 : 200 });
     },
     storage: createFakeStorage(),
     scheduler: createFakeScheduler(),
   });
+  await store.load();
   store.set("terminal.scrollbackLimit", 10000);
   await expect(store.flush()).rejects.toThrow("HTTP 503");
   fail = false;
@@ -139,7 +140,7 @@ test("overlapping explicit flushes serialize and retain the newer value after an
   const store = createSettingsStore({
     fetchImpl: async (_url, options = {}) => {
       if (options.method !== "PUT")
-        return new Response(JSON.stringify({ settings: {} }));
+        return new Response(JSON.stringify({ settings: {}, owner: "o1" }));
       sent.push(JSON.parse(options.body).settings);
       if (attempt++ === 0) {
         await new Promise((resolve) => {
@@ -152,6 +153,7 @@ test("overlapping explicit flushes serialize and retain the newer value after an
     storage: createFakeStorage(),
     scheduler: createFakeScheduler(),
   });
+  await store.load();
   store.set("git.autoFetchInterval", 30);
   const firstFlush = store.flush();
   store.set("git.autoFetchInterval", 0);
@@ -182,6 +184,8 @@ test("an automatic scheduled flush serializes behind an explicit flush", async (
   };
   const store = createSettingsStore({
     fetchImpl: async (_url, options = {}) => {
+      if (options.method !== "PUT")
+        return new Response(JSON.stringify({ settings: {}, owner: "o1" }));
       sent.push(JSON.parse(options.body).settings);
       if (attempt++ === 0) {
         await new Promise((resolve) => {
@@ -193,6 +197,7 @@ test("an automatic scheduled flush serializes behind an explicit flush", async (
     storage: createFakeStorage(),
     scheduler,
   });
+  await store.load();
   store.set("git.autoFetchInterval", 30);
   jobs.shift()();
   await Promise.resolve();
@@ -221,7 +226,7 @@ function createServerFake(initial = {}) {
         else server[key] = value;
       }
     }
-    return new Response(JSON.stringify({ settings: { ...server } }), {
+    return new Response(JSON.stringify({ settings: { ...server }, owner: "o1" }), {
       status: 200,
     });
   };
@@ -357,11 +362,11 @@ test("the browser copy never holds the lists, whatever is loaded or written", as
   await store.load();
   expect(store.get(LIST)).toEqual([{ name: "a", command: "x" }]);
   const copy = () => JSON.parse(storage.getItem("deckterm.settings.cache.v1"));
-  expect(copy()).toEqual({ "dock.height": 30 });
+  expect(copy()).toEqual({ "dock.height": 30, "deckterm.copyOwner": "tag-ann" });
   store.setRebased(LIST, [{ name: "b", command: "y" }], (list) => list);
   store.set(FOLDERS, [{ cwd: "/a", label: "a", lastUsedAt: 1 }]);
   store.set("dock.height", 31);
-  expect(copy()).toEqual({ "dock.height": 31 });
+  expect(copy()).toEqual({ "dock.height": 31, "deckterm.copyOwner": "tag-ann" });
   expect(storage.getItem("deckterm.settings.cache.owner.v1")).toBeNull();
 });
 
@@ -388,10 +393,9 @@ test("an old copy that holds the lists never yields them, even with matching tag
   }
 });
 
-// Rewritten in fix round 3: a list change is no longer taken while the
-// owner is unknown, so a failed load learns the owner from the first answer
-// that names it (here the answer of a PUT of an ordinary setting).
-test("every PUT carries the owner the store read; a failed load learns it from the next answer", async () => {
+// A list change is not taken while the owner is unknown, and no PUT goes out
+// either: after a failed load the read in front of the first PUT names it.
+test("every PUT carries the owner the store read; after a failed load the read in front of the first PUT names it", async () => {
   const puts = [];
   let loadFails = false;
   const fetchImpl = async (url, options = {}) => {
@@ -410,13 +414,15 @@ test("every PUT carries the owner the store read; a failed load learns it from t
   expect(puts.at(-1).owner).toBe("tag-ann");
 
   loadFails = true;
-  const late = createSettingsStore({ fetchImpl, storage: createFakeStorage(), scheduler: createFakeScheduler() });
+  const own = createFakeStorage();
+  own.setItem("deckterm.settings.cache.v1", JSON.stringify({ "deckterm.copyOwner": "tag-ann" }));
+  const late = createSettingsStore({ fetchImpl, storage: own, scheduler: createFakeScheduler() });
   await late.load();
   expect(late.owner).toBeNull();
   loadFails = false;
   late.set("dock.height", 2);
   await late.flush();
-  expect(puts.at(-1).owner).toBeUndefined();
+  expect(puts.at(-1)).toEqual({ settings: { "dock.height": 2 }, owner: "tag-ann" });
   expect(late.owner).toBe("tag-ann");
   late.setRebased(LIST, [{ name: "a", command: "x" }], (list) => [...(list || []), { name: "a", command: "x" }]);
   await late.flush();
@@ -723,7 +729,7 @@ test("the server's sentence handed to the page is text of at most 200 characters
   const refused = [];
   const store = createSettingsStore({
     fetchImpl: async (_url, options = {}) => {
-      if (options.method !== "PUT") return new Response(JSON.stringify({ settings: {} }));
+      if (options.method !== "PUT") return new Response(JSON.stringify({ settings: {}, owner: "o1" }));
       return new Response(JSON.stringify({ error: "x".repeat(500) }), { status: 400 });
     },
     storage: createFakeStorage(),
@@ -741,7 +747,7 @@ test("a 400 without DeckTerm's error body is no refusal: no notice, and the valu
   const notices = [];
   const store = createSettingsStore({
     fetchImpl: async (_url, options = {}) => {
-      if (options.method !== "PUT") return new Response(JSON.stringify({ settings: {} }));
+      if (options.method !== "PUT") return new Response(JSON.stringify({ settings: {}, owner: "o1" }));
       puts.push(JSON.parse(options.body).settings);
       if (puts.length === 1) return new Response("<html>Bad Request</html>", { status: 400 });
       return new Response(JSON.stringify({ message: "not ours" }), { status: 400 });
@@ -765,11 +771,12 @@ test("a 400 without DeckTerm's error body is no refusal: no notice, and the valu
 // later and says nothing; the page's one card or notice says it.
 const { setCallerAccountOff } = require("./access-denied.js");
 
-function accountStore({ answer, lists = false } = {}) {
+function accountStore({ answer, lists = false, copy = null } = {}) {
   const calls = [];
   const notices = [];
   const scheduler = createFakeScheduler();
   const storage = createFakeStorage();
+  if (copy) storage.setItem("deckterm.settings.cache.v1", JSON.stringify(copy));
   const store = createSettingsStore({
     fetchImpl: async (url, options = {}) => {
       calls.push(options.method || "GET");
@@ -820,6 +827,32 @@ test("a turned-off account: no setting is sent, none is kept, and no caller sees
   expect(notices).toEqual([]);
 });
 
+test("a refused first load (401 or 403): writes wait until an answer names whose settings they are, and go only over that person's own copy", async () => {
+  for (const [status, own] of [[401, true], [403, true], [401, false], [403, false]]) {
+    let refuse = true;
+    const { store, calls, notices, scheduler } = accountStore({
+      copy: own ? { "deckterm.copyOwner": "o1" } : null,
+      answer: () =>
+        refuse
+          ? new Response("{}", { status })
+          : new Response(JSON.stringify({ settings: {}, owner: "o1", versions: {} }), { status: 200 }),
+    });
+    await store.load();
+    calls.length = 0;
+    expect(store.set("dock.height", 40)).toBe(true);
+    await scheduler.runAll();
+    await expect(store.flush()).rejects.toThrow("refused");
+    expect([status, calls, notices]).toEqual([status, [], []]);
+    expect(store.get("dock.height")).toBe(40);
+    // The page reads again when it comes back into view, and is let in.
+    refuse = false;
+    await store.refresh("attention.seen");
+    await store.flush();
+    expect(calls).toEqual(own ? ["GET", "PUT"] : ["GET"]);
+    expect(store.get("dock.height")).toBe(own ? 40 : undefined);
+  }
+});
+
 test("a turned-off account: a flush that is reading the lists sends no PUT after it", async () => {
   const { store, calls } = accountStore({ lists: true });
   await store.load();
@@ -854,3 +887,499 @@ test("a turned-off account: a first load without an answer is not tried again, a
     setCallerAccountOff(false);
   }
 });
+
+// A first load without an answer. The browser's copy is shown meanwhile, and
+// it may be another person's: it carries the owner tag of the person it was
+// made for, nothing is written before an answer names who is signed in, and
+// what was changed on top of somebody else's copy is dropped.
+const COPY_KEY = "deckterm.settings.cache.v1";
+const COPY_OWNER = "deckterm.copyOwner";
+
+// One browser and one server. `down` fails every request; `who` is signed in.
+function sharedBrowser({ who = "ann", copy = null } = {}) {
+  const storage = createFakeStorage();
+  if (copy) storage.setItem(COPY_KEY, JSON.stringify(copy));
+  const server = { who, down: true, people: {}, requests: [], puts: [] };
+  const mine = () => (server.people[server.who] ||= {});
+  const jobs = [];
+  const replaced = [];
+  // What the store said was dropped, per replacement.
+  const dropped = [];
+  const ownerChanges = [];
+  const open = () => {
+    const store = createSettingsStore({
+      storage,
+      scheduler: {
+        schedule: (fn, ms) => jobs.push({ fn, ms }),
+        cancel: (id) => {
+          if (jobs[id - 1]) jobs[id - 1].fn = null;
+        },
+      },
+      onCopyReplaced: (keys) => {
+        replaced.push(store.owner);
+        dropped.push(keys);
+      },
+      onOwnerChanged: () => ownerChanges.push(store.owner),
+      fetchImpl: async (_url, options = {}) => {
+        const method = options.method || "GET";
+        server.requests.push(method);
+        if (server.down) return jsonResponse({}, 503);
+        if (method === "PUT") {
+          const body = JSON.parse(options.body);
+          server.puts.push({ who: server.who, ...body });
+          if (body.owner && body.owner !== `tag-${server.who}`) {
+            return jsonResponse({ reason: "settings_owner_changed" }, 409);
+          }
+          Object.assign(mine(), body.settings);
+        }
+        return jsonResponse({ settings: structuredClone(mine()), owner: `tag-${server.who}`, versions: {} });
+      },
+    });
+    return store;
+  };
+  const runJobs = async (wanted) => {
+    for (const job of jobs.filter((entry) => entry.fn && wanted(entry.ms))) {
+      const { fn } = job;
+      job.fn = null;
+      await fn();
+      await Bun.sleep(0); // the debounced flush is not awaited by its timer
+    }
+  };
+  return {
+    storage,
+    server,
+    replaced,
+    dropped,
+    ownerChanges,
+    open,
+    copy: () => JSON.parse(storage.getItem(COPY_KEY)),
+    runRetry: () => runJobs((ms) => ms >= 1000),
+    runDebounce: () => runJobs((ms) => ms < 1000),
+  };
+}
+
+const ANN_TABS = { schemaVersion: 1, tabs: [{ type: "file", ref: "/work/ann/plan.md" }], activeKey: null };
+
+test("the browser copy remembers whose it is; the tag is no setting", async () => {
+  const browser = sharedBrowser();
+  browser.server.down = false;
+  browser.server.people.ann = { "dock.height": 7, "files.defaultCwd": "/work/ann", "layout.editorTabs": ANN_TABS };
+  const store = browser.open();
+  await store.load();
+  // The same keys as before, and the tag beside them.
+  expect(browser.copy()).toEqual({ ...browser.server.people.ann, [COPY_OWNER]: "tag-ann" });
+  browser.server.down = true;
+  const offline = browser.open();
+  await offline.load();
+  expect(offline.get("files.defaultCwd")).toBe("/work/ann");
+  expect(offline.get("layout.editorTabs")).toEqual(ANN_TABS);
+  expect(offline.get(COPY_OWNER)).toBeUndefined();
+  offline.set("dock.height", 8);
+  expect(browser.copy()).toEqual({ ...browser.server.people.ann, "dock.height": 8, [COPY_OWNER]: "tag-ann" });
+});
+
+test("the same person after a failed first load: only what they changed is sent, with the tag, and nothing else of theirs is overwritten", async () => {
+  for (const named of ["flush", "retry", "refresh"]) {
+    const browser = sharedBrowser({
+      copy: { "dock.height": 7, "files.defaultCwd": "/work/old", "layout.editorTabs": ANN_TABS, [COPY_OWNER]: "tag-ann" },
+    });
+    // Another device saved a newer folder and newer tabs meanwhile.
+    const newer = { "dock.height": 7, "files.defaultCwd": "/work/new", "layout.editorTabs": { ...ANN_TABS, tabs: [] } };
+    browser.server.people.ann = { ...newer };
+    const store = browser.open();
+    await store.load();
+    // Their own copy is shown meanwhile.
+    expect(store.get("files.defaultCwd")).toBe("/work/old");
+    expect(store.set("dock.height", 40)).toBe(true);
+    await expect(store.flush()).rejects.toThrow("HTTP 503");
+    expect(browser.server.requests).toEqual(["GET", "GET"]);
+    browser.server.down = false;
+    if (named === "retry") await browser.runRetry();
+    if (named === "refresh") await store.refresh("attention.seen");
+    if (named === "flush") await store.flush();
+    // After a retry the change goes out by itself.
+    if (named === "retry") {
+      await browser.runDebounce();
+      expect(browser.server.puts).toHaveLength(1);
+    }
+    await store.flush();
+    expect(browser.server.puts).toEqual([{ who: "ann", settings: { "dock.height": 40 }, owner: "tag-ann" }]);
+    expect(browser.server.people.ann).toEqual({ ...newer, "dock.height": 40 });
+    expect(store.get("dock.height")).toBe(40);
+    expect(browser.replaced).toEqual([]);
+  }
+});
+
+test("a change that waits as a step goes out after the retry that got its answer, with the tag", async () => {
+  const browser = sharedBrowser({ copy: { [COPY_OWNER]: "tag-ann" } });
+  const store = browser.open();
+  await store.load();
+  expect(store.setRebased("layout.order", ["a"], (order) => [...(order || []), "a"])).toBe(true);
+  await expect(store.flush()).rejects.toThrow("HTTP 503");
+  browser.server.down = false;
+  browser.server.people.ann = { "layout.order": ["b"] };
+  await browser.runRetry();
+  await browser.runDebounce();
+  expect(browser.server.puts).toEqual([{ who: "ann", settings: { "layout.order": ["b", "a"] }, owner: "tag-ann" }]);
+});
+
+test("another person after a failed first load: the copy gives way to their settings and what was changed on top of it is dropped", async () => {
+  for (const tag of ["tag-ann", null]) {
+    for (const named of ["flush", "debounce", "retry", "refresh", "load"]) {
+      const browser = sharedBrowser({
+        who: "ben",
+        copy: { "files.defaultCwd": "/work/ann", "layout.editorTabs": ANN_TABS, ...(tag ? { [COPY_OWNER]: tag } : {}) },
+      });
+      browser.server.people.ben = { "dock.height": 3, [LIST]: [{ name: "mine", command: "ls" }], "attention.seen": { b: 1 } };
+      const before = structuredClone(browser.server.people.ben);
+      const store = browser.open();
+      await store.load();
+      store.set("dock.height", 40);
+      store.set("files.defaultCwd", store.get("files.defaultCwd"));
+      store.setRebased("layout.order", ["a"], () => ["a"]);
+      browser.server.down = false;
+      if (named === "flush") await store.flush();
+      if (named === "debounce") await browser.runDebounce();
+      if (named === "retry") await browser.runRetry();
+      if (named === "load") await store.load();
+      if (named === "refresh") {
+        const pageHeld = { "ann-session": 9 };
+        expect(await store.refresh("attention.seen", (local, remote) => ({ ...local, ...remote, ...pageHeld }))).toEqual({ b: 1 });
+      }
+      expect([named, browser.server.puts, browser.server.people.ben]).toEqual([named, [], before]);
+      expect(store.owner).toBe("tag-ben");
+      expect(store.ownerChanged).toBe(false);
+      expect(store.get("dock.height")).toBe(3);
+      expect(store.get("files.defaultCwd")).toBeUndefined();
+      expect(store.get("layout.editorTabs")).toBeUndefined();
+      expect(store.get("layout.order")).toBeUndefined();
+      expect(store.get(LIST)).toEqual(before[LIST]);
+      expect(browser.copy()).toEqual({ "dock.height": 3, "attention.seen": { b: 1 }, [COPY_OWNER]: "tag-ben" });
+      expect(browser.replaced).toEqual(["tag-ben"]);
+      expect(browser.ownerChanges).toEqual([]);
+      // From now on it is an ordinary page of theirs.
+      store.set("dock.height", 5);
+      await store.flush();
+      expect(browser.server.puts).toEqual([{ who: "ben", settings: { "dock.height": 5 }, owner: "tag-ben" }]);
+    }
+  }
+});
+
+test("a replaced copy tells the page which changes were dropped, once, and says so when there were none", async () => {
+  for (const copy of [null, { "files.defaultCwd": "/work/ann", [COPY_OWNER]: "tag-ann" }]) {
+    for (const changed of [true, false]) {
+      const browser = sharedBrowser({ who: "ben", copy });
+      const store = browser.open();
+      await store.load();
+      if (changed) {
+        store.set("dock.height", 40);
+        store.setRebased("layout.order", ["a"], () => ["a"]);
+      }
+      browser.server.down = false;
+      await browser.runRetry();
+      await store.refresh("attention.seen");
+      await store.load();
+      expect(browser.dropped).toEqual([changed ? ["dock.height", "layout.order"] : []]);
+    }
+  }
+});
+
+test("without a copy in the browser nobody knows who made the changes before the first answer: they are dropped", async () => {
+  for (const named of ["flush", "retry", "refresh", "load"]) {
+    const browser = sharedBrowser();
+    browser.server.people.ann = { "dock.height": 3 };
+    const store = browser.open();
+    await store.load();
+    store.set("dock.height", 40);
+    store.setRebased("layout.order", ["a"], () => ["a"]);
+    // Whose this copy is was never known.
+    expect(browser.copy()).toEqual({ "dock.height": 40, "layout.order": ["a"] });
+    browser.server.down = false;
+    if (named === "flush") await store.flush();
+    if (named === "retry") await browser.runRetry();
+    if (named === "refresh") await store.refresh("attention.seen");
+    if (named === "load") await store.load();
+    await browser.runDebounce();
+    expect([named, browser.server.puts]).toEqual([named, []]);
+    expect(store.get("dock.height")).toBe(3);
+    expect(store.get("layout.order")).toBeUndefined();
+    expect(browser.replaced).toEqual(["tag-ann"]);
+    expect(browser.copy()).toEqual({ "dock.height": 3, [COPY_OWNER]: "tag-ann" });
+    store.set("dock.height", 41);
+    await store.flush();
+    expect(browser.server.puts).toEqual([{ who: "ann", settings: { "dock.height": 41 }, owner: "tag-ann" }]);
+  }
+});
+
+test("a change made while the first load is on its way follows the same rule", async () => {
+  for (const tag of ["tag-ann", "tag-ben", null]) {
+    const browser = sharedBrowser({ copy: tag ? { [COPY_OWNER]: tag } : null });
+    browser.server.down = false;
+    browser.server.people.ann = { "dock.height": 3 };
+    const store = browser.open();
+    const loading = store.load();
+    store.set("dock.height", 40);
+    await loading;
+    await browser.runDebounce();
+    expect([tag, browser.server.puts.map((put) => put.settings)]).toEqual([tag, tag === "tag-ann" ? [{ "dock.height": 40 }] : []]);
+    // The page has read nothing before this answer.
+    expect(browser.replaced).toEqual([]);
+  }
+});
+
+test("a change made over one person's copy does not pass to the person whose copy a later load finds", async () => {
+  const browser = sharedBrowser({ who: "ben", copy: { [COPY_OWNER]: "tag-ann" } });
+  const store = browser.open();
+  await store.load();
+  store.set("dock.height", 40);
+  // Another tab saved the next person's copy meanwhile.
+  browser.storage.setItem(COPY_KEY, JSON.stringify({ [COPY_OWNER]: "tag-ben" }));
+  await store.load();
+  browser.server.down = false;
+  await store.flush();
+  await browser.runRetry();
+  await browser.runDebounce();
+  expect(browser.server.puts).toEqual([]);
+});
+
+test("a first load that answers takes the server's settings, whoever the copy belongs to, and the page is told nothing", async () => {
+  const browser = sharedBrowser({ who: "ben", copy: { "files.defaultCwd": "/work/ann", [COPY_OWNER]: "tag-ann" } });
+  browser.server.down = false;
+  browser.server.people.ben = { "dock.height": 3 };
+  const store = browser.open();
+  await store.load();
+  expect(store.get("files.defaultCwd")).toBeUndefined();
+  expect(store.get("dock.height")).toBe(3);
+  expect(browser.replaced).toEqual([]);
+  expect(browser.copy()).toEqual({ "dock.height": 3, [COPY_OWNER]: "tag-ben" });
+});
+
+test("a later load without an answer never brings another person's copy into the page", async () => {
+  const browser = sharedBrowser();
+  browser.server.down = false;
+  browser.server.people.ann = { "dock.height": 7 };
+  const store = browser.open();
+  await store.load();
+  browser.storage.setItem(COPY_KEY, JSON.stringify({ "files.defaultCwd": "/work/ben", [COPY_OWNER]: "tag-ben" }));
+  browser.server.down = true;
+  await store.load();
+  expect(store.get("files.defaultCwd")).toBeUndefined();
+  expect(store.get("dock.height")).toBe(7);
+});
+
+test("a change made before the first load has ended leaves the browser's copy as it is", async () => {
+  const browser = sharedBrowser({ copy: { "files.defaultCwd": "/work/ann", [COPY_OWNER]: "tag-ann" } });
+  const store = browser.open();
+  store.set("dock.height", 40);
+  expect(browser.copy()).toEqual({ "files.defaultCwd": "/work/ann", [COPY_OWNER]: "tag-ann" });
+  await store.load();
+  expect(store.get("files.defaultCwd")).toBe("/work/ann");
+  expect(store.get("dock.height")).toBe(40);
+  browser.server.down = false;
+  await store.flush();
+  expect(browser.server.puts).toEqual([{ who: "ann", settings: { "dock.height": 40 }, owner: "tag-ann" }]);
+});
+
+test("an answer that names no owner lets nothing out; a change made under it is dropped once one is named", async () => {
+  const requests = [];
+  let owner;
+  const store = createSettingsStore({
+    fetchImpl: async (_url, options = {}) => {
+      requests.push(options.method || "GET");
+      return jsonResponse({ settings: {}, owner });
+    },
+    storage: createFakeStorage(),
+    scheduler: createFakeScheduler(),
+  });
+  await store.load();
+  store.set("dock.height", 40);
+  await expect(store.flush()).rejects.toThrow("names no owner");
+  expect(requests).toEqual(["GET", "GET"]);
+  owner = "tag-ann";
+  await store.flush();
+  expect(requests).toEqual(["GET", "GET", "GET"]);
+  expect(store.get("dock.height")).toBeUndefined();
+  store.set("dock.height", 41);
+  await store.flush();
+  expect(requests).toEqual(["GET", "GET", "GET", "PUT"]);
+});
+
+test("a refused read in front of a write sends nothing and keeps the change", async () => {
+  let status = 503;
+  const puts = [];
+  const storage = createFakeStorage();
+  storage.setItem(COPY_KEY, JSON.stringify({ [COPY_OWNER]: "tag-ann" }));
+  const store = createSettingsStore({
+    fetchImpl: async (_url, options = {}) => {
+      if (options.method === "PUT") puts.push(JSON.parse(options.body));
+      return jsonResponse({ settings: {}, owner: "tag-ann", versions: {} }, status);
+    },
+    storage,
+    scheduler: createFakeScheduler(),
+  });
+  await store.load();
+  store.set("dock.height", 40);
+  status = 401;
+  await expect(store.flush()).rejects.toThrow("refused");
+  expect(puts).toEqual([]);
+  status = 200;
+  await store.flush();
+  expect(puts).toEqual([{ settings: { "dock.height": 40 }, owner: "tag-ann" }]);
+});
+
+// The page's part (web/app.js): restoring is not a change, and what the page
+// still holds of a replaced copy goes.
+test("restoring the editor tabs writes nothing, also when no tab could be opened again", async () => {
+  const EditorTabs = require("./editor-tabs.js");
+  const { page, sets } = await editorTabsPage(EditorTabs, { "layout.editorTabs": ANN_TABS });
+  page.canReopenTab = async () => false; // the server does not answer
+  await page.restoreEditorTabs();
+  expect(page.editorTabs.model.state.tabs).toEqual([]);
+  page.canReopenTab = async () => true;
+  await page.restoreEditorTabs();
+  expect(page.editorTabs.model.state.tabs.map((tab) => tab.ref)).toEqual(["/work/ann/plan.md"]);
+  expect(sets).toEqual([]);
+  // What the person opens is a change.
+  page.editorTabs.model.open(EditorTabs.makeFileTab("/work/ann/new.md", { preview: false }));
+  expect(sets.map(([key]) => key)).toEqual(["layout.editorTabs"]);
+});
+
+test("the layout's version stamp and its empty tab list are written only over settings whose owner is known", async () => {
+  const app = await Bun.file(new URL("./app.js", import.meta.url)).text();
+  expect(app.match(/IdeShell\.migrateLayoutState\(/g)).toHaveLength(1);
+  expect(app).toMatch(/if \(this\.settingsStore\?\.owner\)\s+window\.IdeShell\.migrateLayoutState\(this\.settingsStore\);/);
+});
+
+test("a replaced copy: the page takes the person's folder, tabs and seen marks, and keeps only a tab with unsaved changes", async () => {
+  const EditorTabs = require("./editor-tabs.js");
+  const settings = { "layout.editorTabs": ANN_TABS };
+  const { page, sets } = await editorTabsPage(EditorTabs, settings);
+  await page.restoreEditorTabs();
+  page.editorTabs.model.open(EditorTabs.makeFileTab("/work/shared/draft.md", { preview: false }));
+  page.editorTabHandles.set("file:/work/shared/draft.md", { isDirty: () => true });
+  sets.length = 0;
+  // A restore of the old copy is still asking the server when it is replaced.
+  let letGo;
+  page.canReopenTab = () => new Promise((resolve) => (letGo = resolve));
+  const late = page.restoreEditorTabs();
+  page.canReopenTab = async () => true;
+  settings["layout.editorTabs"] = { ...ANN_TABS, tabs: [{ type: "file", ref: "/work/ben/notes.md" }] };
+  page._attentionSeen = { "ann-session": 9 };
+  page.showReplacedSettings();
+  letGo(true);
+  await late;
+  await Bun.sleep(0);
+  expect(page.editorTabs.model.state.tabs.map((tab) => tab.ref)).toEqual(["/work/ben/notes.md", "/work/shared/draft.md"]);
+  expect(page.steps).toEqual([["folder", ""], "settings applied, quiet", "launcher", "settings list", "layout"]);
+  expect(page._attentionSeen).toBeNull();
+  expect(page.notificationSettingsInitialized).toBe(true);
+  expect(sets).toEqual([]);
+});
+
+test("a replaced copy: the person reads once that changes were not saved, and nothing when none of theirs was dropped", async () => {
+  const { page } = await editorTabsPage(require("./editor-tabs.js"), {});
+  page.showReplacedSettings([]);
+  // The page itself marks what was looked at: no change that anybody misses.
+  page.showReplacedSettings(["attention.seen"]);
+  expect(page.notices).toEqual([]);
+  page.showReplacedSettings(["attention.seen", "dock.height"]);
+  expect(page.notices).toHaveLength(1);
+  expect(page.notices[0]).toMatchObject({
+    key: "settings-replaced",
+    kind: "warning",
+    body: "Your settings were read from the server just now, and changes made before that were not saved.",
+  });
+  const app = await Bun.file(new URL("./app.js", import.meta.url)).text();
+  expect(app).toContain("onCopyReplaced: (dropped) => this.showReplacedSettings(dropped),");
+});
+
+test("a replaced copy that ends the IDE mode: a restore still asking the server puts nothing back", async () => {
+  const EditorTabs = require("./editor-tabs.js");
+  const { page, sets } = await editorTabsPage(EditorTabs, { "layout.editorTabs": ANN_TABS });
+  let letGo;
+  page.canReopenTab = () => new Promise((resolve) => (letGo = resolve));
+  const late = page.restoreEditorTabs();
+  page.ideShell.applyMode = () => (page.isIdeModeActive = () => false);
+  page.showReplacedSettings();
+  letGo(true);
+  await late;
+  expect(page.editorTabs.model.state.tabs).toEqual([]);
+  expect(sets).toEqual([]);
+});
+
+test("no saved tab comes back while the person's account is turned off, Settings included, and the server is not asked", async () => {
+  const EditorTabs = require("./editor-tabs.js");
+  const { setCallerAccountOff } = require("./access-denied");
+  const saved = { ...ANN_TABS, tabs: [{ type: "settings", ref: "global" }, ...ANN_TABS.tabs] };
+  const { page, sets } = await editorTabsPage(EditorTabs, { "layout.editorTabs": saved });
+  const open = () => page.editorTabs.model.state.tabs.map((tab) => tab.type);
+  const asked = [];
+  let letGo;
+  page.canReopenTab = (tab) => {
+    asked.push(tab.type);
+    return new Promise((resolve) => (letGo = resolve));
+  };
+  try {
+    // The page learns of the account while the tabs are being looked at.
+    const late = page.restoreEditorTabs();
+    await Bun.sleep(0);
+    setCallerAccountOff(true);
+    page.canReopenTab = async (tab) => void asked.push(tab.type);
+    letGo(true);
+    await Promise.race([late, Bun.sleep(50)]);
+    expect(open()).toEqual([]);
+    // It knew before.
+    asked.length = 0;
+    await page.restoreEditorTabs();
+    expect([asked, open()]).toEqual([[], []]);
+    // Nothing is saved as closed.
+    expect(sets).toEqual([]);
+  } finally {
+    setCallerAccountOff(false);
+  }
+  page.canReopenTab = async () => true;
+  await page.restoreEditorTabs();
+  expect(open()).toEqual(["settings", "file"]);
+});
+
+// The editor-tab methods of app.js over the real model and a plain store.
+async function editorTabsPage(EditorTabs, settings) {
+  const app = await Bun.file(new URL("./app.js", import.meta.url)).text();
+  const method = (name) => {
+    const start = app.search(new RegExp("\\n  (async )?" + name + "\\(.*\\) \\{\\n"));
+    if (start < 0) throw new Error("no method " + name);
+    return app.slice(start, app.indexOf("\n  }\n", start) + 4);
+  };
+  const sets = [];
+  // The controller without its page: the model and the app's hook.
+  class EditorTabsController {
+    constructor({ onChange }) {
+      this.model = new EditorTabs.EditorTabsModel();
+      this.model.onChange = onChange;
+    }
+    restoreState(state) {
+      this.model.setState(state);
+    }
+  }
+  const names = ["initEditorTabs", "restoreEditorTabs", "setRestoredEditorTabs", "showReplacedSettings"];
+  const page = new Function("window", "document", `return new (class {${names.map(method).join("\n")}})();`)(
+    { EditorTabs: { ...EditorTabs, EditorTabsController }, AccessDenied: require("./access-denied") },
+    {},
+  );
+  page.settingsStore = { get: (key, fallback) => settings[key] ?? fallback, set: (...args) => sets.push(args) };
+  page.isIdeModeActive = () => true;
+  page.canReopenTab = async () => true;
+  page.steps = [];
+  page.notices = [];
+  page.notify = (notice) => page.notices.push(notice);
+  page.terminals = new Map();
+  page.setDirectoryValue = (value, { persist }) => page.steps.push(persist ? "SAVED" : ["folder", value]);
+  page.settingsRuntime = {
+    applyAll: () => page.steps.push(`settings applied, ${page.notificationSettingsInitialized ? "with sounds" : "quiet"}`),
+  };
+  page.refreshWorkspaceLauncher = async () => page.steps.push("launcher");
+  page.settingsManager = { renderList: () => page.steps.push("settings list") };
+  page.ideShell = { applyMode: () => page.steps.push("layout") };
+  page.initEditorTabs();
+  return { page, sets };
+}
