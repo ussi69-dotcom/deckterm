@@ -16,6 +16,7 @@ release candidate.
 - Files, Git, search and terminals, without per-user isolation: `ALLOWED_FILE_ROOTS=/` (with `DECKTERM_ALLOW_ROOT_FILESYSTEM=1`) means every folder. Before, everything below `/` was refused. What needs the Trash (delete, replace in files, an upload over a file) works only in folders that the setting names beside `/`.
 - Terminals: when the start folder of a new terminal is a file, the terminal starts in the folder that holds it. Before, it started in another folder or failed. A task whose folder has become a file is refused, also when only its checks are run.
 - Git: `GET /api/git/commit-files`, `GET /api/git/show` and `GET /api/git/diff` answer a range (`a..b`) in the place of a commit with 400 "Invalid commit reference", and take `HEAD^` and `HEAD~` like `HEAD^1` and `HEAD~1`.
+- Terminals, with per-user isolation: when a person's link to their Unix account is suspended or removed, or the account has changed, their open terminals say so in one sentence. Before, an internal word such as `os_mapping_deleted` was printed after the prompt.
 
 ## [1.0.0-rc.24] - 2026-12-29
 

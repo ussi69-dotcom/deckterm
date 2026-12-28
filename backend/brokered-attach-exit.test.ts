@@ -2349,6 +2349,28 @@ describe("with the web server started", () => {
   const disablePerson = (userId: string) =>
     ownerRequest("PATCH", `/api/users/${userId}`, { disabled: true });
 
+  for (const [what, name, uid, takeAway] of [
+    ["suspended", "yrsa", 63117, suspendLink],
+    ["removed", "yann", 63118, (userId: string) => ownerRequest("DELETE", `/api/os-mappings/${userId}`, {})],
+  ] as const) {
+    test(`the pages of a person whose Unix account link is ${what} get one plain sentence and close as before`, async () => {
+      const opened = await openSession(name, uid);
+      const { ws, received } = await openSocket(opened.id, `${name}-sub`);
+      const closed = new Promise<[number, string]>((resolve) =>
+        ws.addEventListener("close", (event) => {
+          const { code, reason } = event as CloseEvent;
+          resolve([code, reason]);
+        }),
+      );
+      await takeAway(opened.userId);
+      const [code, reason] = await closed;
+      // No code of its own: the page connects again as after any other close.
+      expect([code, reason]).toEqual([1000, ""]);
+      expect(received.text).not.toContain("os_mapping");
+      expect(received.text.split("Your Unix account link has changed; an administrator can say more.")).toHaveLength(2);
+    }, 15_000);
+  }
+
   for (const [what, name, uid, takeAway, refusal, reason] of [
     [
       "suspended",

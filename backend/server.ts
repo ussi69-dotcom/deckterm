@@ -11173,14 +11173,22 @@ async function stopSessionOfRevoked(term: Terminal): Promise<void> {
 // The steps that take a terminal down. One that fails (a process that has
 // exited, a socket that is closed) must not skip those after it.
 
+const ACCOUNT_LINK_CHANGED_TEXT =
+  "\r\nYour Unix account link has changed; an administrator can say more.\r\n";
+
 function closeSocketsOfRevoked(term: Terminal, reason: string) {
   try {
-    // What is sent here is written into the terminal. An account that is turned
-    // off is told by the close itself, and the last output stays as it was.
+    // What is sent here is written into the terminal, so never the reason itself.
+    // An account that is turned off is told by the close itself, and the last
+    // output stays as it was. A changed link to a Unix account gets a sentence,
+    // and the page connects again as after any other close.
     if (reason === ACCOUNT_OFF_CLOSE.reason) {
       closeTerminalSockets(term.id, undefined, ACCOUNT_OFF_CLOSE);
     } else {
-      closeTerminalSockets(term.id, reason);
+      closeTerminalSockets(
+        term.id,
+        reason.startsWith("os_mapping") ? ACCOUNT_LINK_CHANGED_TEXT : undefined,
+      );
     }
   } catch (err) {
     logFailure("revocation", `closeTerminalSockets failed for ${term.id}`, err);
