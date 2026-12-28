@@ -7396,7 +7396,8 @@ function gitRevisionMissing(stderr: string): boolean {
 
 // The answer of GET /api/git/show when git failed for another reason than a
 // file that is not there. A commit or a repository that is not there is 404
-// as well: the page shows such a side of a diff as empty.
+// as well: the page shows the side before the first commit as empty, and any
+// other such side as a failure (gitShowSide in web/git-error.js).
 export function classifyGitShowFailure(exitCode: number, stderr: string) {
   if (gitRevisionMissing(stderr)) {
     return { status: 404 as const, body: { error: "Commit not found" } };

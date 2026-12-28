@@ -6051,27 +6051,33 @@ class GitManager {
         this.fetchRevisionContent(prevRef, path),
         this.fetchRevisionContent(ref, path),
       ]);
-      await this.renderMergeDiff(original, modified, path);
+      const error = original.error || modified.error;
+      if (error) {
+        diffEl.innerHTML = `<p class="error">${this.escapeHtml(error)}</p>`;
+        return;
+      }
+      await this.renderMergeDiff(original.text, modified.text, path);
     } catch (err) {
       console.error("Timeline diff error:", err);
       diffEl.innerHTML = '<p class="error">Failed to load revision diff</p>';
     }
   }
 
-  // Fetches a file's content at a git ref via /api/git/show. A 404 (path absent
-  // at that ref — additions/deletions/empty-tree side) and any other failure
-  // map to "" so the diff renders as a clean add/delete instead of erroring.
+  // One side of a revision diff via /api/git/show: { text }, or { error } with
+  // the sentence to show (gitShowSide in git-error.js). The side before a
+  // file's first commit is empty without asking: the empty tree is no commit.
   async fetchRevisionContent(ref, relPath) {
+    if (ref === window.GitTimeline.EMPTY_TREE_SHA) return { text: "" };
+    let answer = null;
     try {
       const cwd = this.state.cwd || this.currentCwd;
       const params = new URLSearchParams({ cwd, commit: ref, path: relPath });
       const res = await fetch(`/api/git/show?${params.toString()}`);
-      if (!res.ok) return "";
-      const data = await res.json();
-      return typeof data.content === "string" ? data.content : "";
+      answer = { status: res.status, body: await res.json().catch(() => null) };
     } catch (err) {
-      return "";
+      console.error("Revision read error:", err);
     }
+    return gitShowSide(answer);
   }
 
   async toggleStage(path, isCurrentlyStaged) {
@@ -18067,15 +18073,27 @@ class TerminalManager {
   async mountEditorDiffTab(hostEl, tab) {
     const r = tab.ref || {};
     const key = window.EditorTabs.tabKey(tab);
+    const showFailure = (text) => {
+      hostEl.replaceChildren();
+      const err = document.createElement("p");
+      err.className = "muted";
+      err.textContent = text;
+      hostEl.appendChild(err);
+    };
     try {
       const [original, modified] = await this.fetchDiffTabSources(r);
+      const error = original.error || modified.error;
+      if (error) {
+        showFailure(error);
+        return;
+      }
       // Reuse the GitManager's CodeMirror merge-view machinery (split/inline per
       // the diff-layout preference) — rendered into the tab body, not #git-diff.
       if (window.gitManager?.renderMergeDiffInto) {
         const view = await window.gitManager.renderMergeDiffInto(
           hostEl,
-          original,
-          modified,
+          original.text,
+          modified.text,
           r.relPath,
         );
         // Register a teardown handle so closing/clearing the tab destroys the
@@ -18090,11 +18108,7 @@ class TerminalManager {
         }
       }
     } catch {
-      hostEl.replaceChildren();
-      const err = document.createElement("p");
-      err.className = "muted";
-      err.textContent = "Failed to load diff.";
-      hostEl.appendChild(err);
+      showFailure("Failed to load diff.");
     }
   }
 
@@ -18119,39 +18133,45 @@ class TerminalManager {
     }
   }
 
-  // Resolve a diff tab's two document sides through the gated git/file endpoints.
+  // Resolve a diff tab's two document sides through the gated git/file
+  // endpoints: each is { text }, or { error } with the sentence to show.
   async fetchDiffTabSources(ref) {
     const cwd = ref.cwd || this.currentCwd || "";
     const relPath = ref.relPath;
     const mode = ref.mode || "working";
-    const showAt = async (commit) => {
-      const params = new URLSearchParams({ cwd, commit, path: relPath });
-      const res = await fetch(`/api/git/show?${params.toString()}`);
-      if (res.status === 404) return "";
-      if (!res.ok) return "";
-      const data = await res.json().catch(() => ({}));
-      return typeof data.content === "string" ? data.content : "";
+    const showAt = async (commit, options) => {
+      let answer = null;
+      try {
+        const params = new URLSearchParams({ cwd, commit, path: relPath });
+        const res = await fetch(`/api/git/show?${params.toString()}`);
+        answer = { status: res.status, body: await res.json().catch(() => null) };
+      } catch (err) {
+        console.error("Diff side read error:", err);
+      }
+      return gitShowSide(answer, options);
     };
+    // The older side of a first commit, or of a repository without a commit.
+    const showBefore = (commit) => showAt(commit, { noCommitIsEmpty: true });
     const worktree = async () => {
       if (await this.gitRepoRootUnknown(cwd)) {
         notifyGitTopUnknown();
-        return "";
+        return { text: "" };
       }
       const abs = gitTopFilePath(cwd, relPath, await this.gitRepoRoot(cwd));
       const res = await fetch(
         `/api/files/content?path=${encodeURIComponent(abs)}`,
       );
-      if (!res.ok) return "";
+      if (!res.ok) return { text: "" };
       const data = await res.json().catch(() => ({}));
-      return typeof data.content === "string" ? data.content : "";
+      return { text: typeof data.content === "string" ? data.content : "" };
     };
     if (mode === "staged") {
       // Staged side: the gated /api/git/show route maps "INDEX" → git's :0
       // (server rejects a raw ":0" — its commit regex disallows the colon).
-      return Promise.all([showAt("HEAD"), showAt("INDEX")]);
+      return Promise.all([showBefore("HEAD"), showAt("INDEX")]);
     }
     if (mode === "commit" && ref.commit) {
-      return Promise.all([showAt(`${ref.commit}~1`), showAt(ref.commit)]);
+      return Promise.all([showBefore(`${ref.commit}~1`), showAt(ref.commit)]);
     }
     if (mode === "conflict") {
       // Merge conflict (Track D slice D3): ours (index stage 2) vs theirs
@@ -18161,7 +18181,7 @@ class TerminalManager {
       return Promise.all([showAt("STAGE2"), showAt("STAGE3")]);
     }
     // working tree (default): HEAD vs the on-disk file.
-    return Promise.all([showAt("HEAD"), worktree()]);
+    return Promise.all([showBefore("HEAD"), worktree()]);
   }
 
   // Open a diff as an editor tab (the SCM list in slice 5 calls this). cwd

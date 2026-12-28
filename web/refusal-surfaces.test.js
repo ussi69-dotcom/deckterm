@@ -994,7 +994,7 @@ test("nothing the person presses sends a request while the account is turned off
 test("a press in an open Git panel sends nothing while the account is turned off, and the panel's own reads show the sentence", () =>
   withFreshFlag(async () => {
     const GitScm = require("./git-scm.js");
-    const { formatGitError } = require("./git-error.js");
+    const { formatGitError, gitShowSide } = require("./git-error.js");
     const { GitStatusStore } = require("./git-status-store.js");
     const asked = [];
     let explained = 0;
@@ -1024,6 +1024,7 @@ test("a press in an open Git panel sends nothing while the account is turned off
       {
         ...GitScm,
         formatGitError,
+        gitShowSide,
         fetch: answer,
         console: { error() {}, warn() {} },
         window: {
@@ -1420,3 +1421,140 @@ test("the page start writes no setting for a turned-off account", () =>
     expect((await start({ copy: null }))[0]).toContain("settings.migratedV1");
     expect(await start({ refused: true, copy: null })).toEqual([]);
   }));
+
+// The two views that compare a file at two commits: a side that could not be
+// read is told, and never drawn as an empty side.
+const NOT_HERE = "This repository was cloned only in part.";
+const SHOW_CASES = [
+  [jsonAnswer(409, { error: "Git show failed", message: NOT_HERE }), `Git show failed: ${NOT_HERE}`],
+  [jsonAnswer(502, { error: "Git show failed", message: "fatal: <odd>" }), "Git show failed: fatal: <odd>"],
+  [jsonAnswer(404, { error: "Not a git repository" }), "Not a git repository"],
+  [jsonAnswer(403, USER_DISABLED), OFF_SENTENCE],
+  [null, "Could not reach the server. Check your connection, then try again."],
+];
+const NO_FILE = jsonAnswer(404, { error: "File not found at commit" });
+const NO_COMMIT = jsonAnswer(404, { error: "Commit not found" });
+const textAnswer = (content) => jsonAnswer(200, { content });
+
+// Stands in for the show route: `answers` by commit, null = no answer at all.
+function showRoute(answers, asked = []) {
+  return async (url) => {
+    const commit = new URL(url, "http://page.test").searchParams.get("commit");
+    asked.push(commit);
+    if (!answers[commit]) throw new TypeError("Failed to fetch");
+    return answers[commit];
+  };
+}
+
+function historyDiff(answers, asked) {
+  const { formatGitError, gitShowSide } = require("./git-error.js");
+  const element = { innerHTML: "", textContent: "", classList: { remove() {} } };
+  const git = buildMethods(
+    ["showTimelineDiff", "fetchRevisionContent"],
+    {
+      formatGitError,
+      gitShowSide,
+      fetch: showRoute(answers, asked),
+      console: { error() {} },
+      window: { GitTimeline: require("./git-timeline.js") },
+    },
+    APP.indexOf("\nclass GitManager {"),
+  );
+  const drawn = [];
+  Object.assign(git, {
+    panel: { querySelector: () => element },
+    state: {
+      cwd: "/x",
+      timelinePath: "a.txt",
+      timelineEntries: [
+        { hash: "new", shortHash: "new" },
+        { hash: "old", shortHash: "old", isRoot: true },
+      ],
+    },
+    escapeHtml: (text) => String(text).replaceAll("<", "&lt;").replaceAll(">", "&gt;"),
+    renderMergeDiff: async (...args) => void drawn.push(args),
+  });
+  return { git, element, drawn };
+}
+
+test("Git panel history: a side that could not be read is told in place of the diff", async () => {
+  for (const [answer, sentence] of [...SHOW_CASES, [NO_COMMIT, "Commit not found"]]) {
+    for (const failing of ["old", "new"]) {
+      const { git, element, drawn } = historyDiff({ old: textAnswer("1"), new: textAnswer("2"), [failing]: answer });
+      await git.showTimelineDiff(0);
+      expect(drawn).toEqual([]);
+      expect(element.innerHTML).toBe(`<p class="error">${git.escapeHtml(sentence)}</p>`);
+    }
+  }
+});
+
+test("Git panel history: a file that is not there at a commit, and the side before its first commit, stay empty", async () => {
+  const absent = historyDiff({ old: NO_FILE, new: textAnswer("2") });
+  await absent.git.showTimelineDiff(0);
+  expect(absent.drawn).toEqual([["", "2", "a.txt"]]);
+  // Nothing comes before the first commit, so the server is not asked for it.
+  const asked = [];
+  const first = historyDiff({ old: textAnswer("1") }, asked);
+  await first.git.showTimelineDiff(1);
+  expect(first.drawn).toEqual([["", "1", "a.txt"]]);
+  expect(asked).toEqual(["old"]);
+});
+
+async function openDiffTabWith(ref, answers, { disk = "disk" } = {}) {
+  const { gitShowSide } = require("./git-error.js");
+  const show = showRoute(answers);
+  const drawn = [];
+  const host = { children: [], replaceChildren() { this.children = []; }, appendChild(el) { this.children.push(el); } };
+  const page = buildMethods(["mountEditorDiffTab", "fetchDiffTabSources"], {
+    ...require("./git-scm.js"),
+    gitShowSide,
+    console: { error() {} },
+    fetch: async (url) => (url.startsWith("/api/files/content?") ? textAnswer(disk) : show(url)),
+    document: { createElement: (tag) => ({ tag }) },
+    window: {
+      EditorTabs: { tabKey: () => "key" },
+      gitManager: { renderMergeDiffInto: async (el, ...args) => void drawn.push(args) },
+    },
+  });
+  page.gitRepoRootUnknown = async () => false;
+  page.gitRepoRoot = async () => "/x";
+  await page.mountEditorDiffTab(host, { ref: { cwd: "/x", relPath: "a.txt", ...ref } });
+  return { drawn, shown: host.children.map((el) => [el.tag, el.className, el.textContent]) };
+}
+
+test("IDE diff tab: a side that could not be read is told in place of the diff, in every mode", async () => {
+  const modes = [
+    [{ mode: "commit", commit: "c1" }, ["c1~1", "c1"]],
+    [{ mode: "staged" }, ["HEAD", "INDEX"]],
+    [{ mode: "conflict" }, ["STAGE2", "STAGE3"]],
+    [{ mode: "working" }, ["HEAD"]],
+  ];
+  for (const [ref, commits] of modes) {
+    for (const failing of commits) {
+      for (const [answer, sentence] of SHOW_CASES) {
+        const answers = Object.fromEntries(commits.map((commit) => [commit, textAnswer(commit)]));
+        const tab = await openDiffTabWith(ref, { ...answers, [failing]: answer });
+        expect([ref.mode, failing, tab.drawn]).toEqual([ref.mode, failing, []]);
+        expect(tab.shown).toEqual([["p", "muted", sentence]]);
+      }
+    }
+  }
+  // The commit itself is not there.
+  const gone = await openDiffTabWith({ mode: "commit", commit: "c1" }, { "c1~1": NO_COMMIT, c1: NO_COMMIT });
+  expect([gone.drawn, gone.shown]).toEqual([[], [["p", "muted", "Commit not found"]]]);
+});
+
+test("IDE diff tab: a file that is not there, and the side before the first commit, stay empty", async () => {
+  const commit = { mode: "commit", commit: "c1" };
+  for (const [ref, answers, sides] of [
+    [commit, { "c1~1": NO_FILE, c1: textAnswer("new") }, ["", "new"]],
+    [commit, { "c1~1": textAnswer("old"), c1: NO_FILE }, ["old", ""]],
+    [commit, { "c1~1": NO_COMMIT, c1: textAnswer("new") }, ["", "new"]],
+    [{ mode: "staged" }, { HEAD: NO_COMMIT, INDEX: textAnswer("new") }, ["", "new"]],
+    [{ mode: "working" }, { HEAD: NO_COMMIT }, ["", "disk"]],
+    [{ mode: "conflict" }, { STAGE2: textAnswer("ours"), STAGE3: NO_FILE }, ["ours", ""]],
+  ]) {
+    const tab = await openDiffTabWith(ref, answers);
+    expect([tab.drawn, tab.shown]).toEqual([[[...sides, "a.txt"]], []]);
+  }
+});

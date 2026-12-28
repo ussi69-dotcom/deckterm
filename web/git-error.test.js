@@ -1,5 +1,5 @@
 import { test, expect } from "bun:test";
-import { formatGitError, formatGitCheckoutError } from "./git-error";
+import { formatGitError, formatGitCheckoutError, gitShowSide } from "./git-error";
 
 test("formatGitCheckoutError surfaces the git stderr reason", () => {
   expect(
@@ -123,4 +123,59 @@ test("formatGitError: a refusal of the isolation resolver reads as a sentence", 
   );
   expect(text).toContain("own Unix account");
   expect(text).not.toContain("OS isolation denied");
+});
+
+// One side of a diff, from the answer of GET /api/git/show: only a file that
+// is not there at that commit is an empty side.
+test("gitShowSide: the text of the file, also an empty one", () => {
+  expect(gitShowSide({ status: 200, body: { content: "one\n" } })).toEqual({ text: "one\n" });
+  expect(gitShowSide({ status: 200, body: { content: "" } })).toEqual({ text: "" });
+});
+
+test("gitShowSide: a file that is not there at the commit is an empty side", () => {
+  expect(gitShowSide({ status: 404, body: { error: "File not found at commit" } })).toEqual({ text: "" });
+});
+
+test("gitShowSide: a commit or a repository that is not there is a failure", () => {
+  const noCommit = { status: 404, body: { error: "Commit not found" } };
+  const noRepository = { status: 404, body: { error: "Not a git repository" } };
+  expect(gitShowSide(noCommit)).toEqual({ error: "Commit not found" });
+  expect(gitShowSide(noRepository)).toEqual({ error: "Not a git repository" });
+  // The side before the first commit: there the missing commit is ordinary.
+  expect(gitShowSide(noCommit, { noCommitIsEmpty: true })).toEqual({ text: "" });
+  expect(gitShowSide(noRepository, { noCommitIsEmpty: true })).toEqual({ error: "Not a git repository" });
+  // A 404 of something else than the route (no JSON) says nothing of the file.
+  expect(gitShowSide({ status: 404, body: null }, { noCommitIsEmpty: true })).toEqual({
+    error: "This version of the file could not be read",
+  });
+});
+
+test("gitShowSide: any other failure carries the server's sentence", () => {
+  const message = "This repository was cloned only in part.";
+  expect(gitShowSide({ status: 409, body: { error: "Git show failed", message } })).toEqual({
+    error: `Git show failed: ${message}`,
+  });
+  expect(gitShowSide({ status: 502, body: { error: "Git show failed", message: "fatal: odd" } })).toEqual({
+    error: "Git show failed: fatal: odd",
+  });
+  expect(gitShowSide({ status: 502, body: null })).toEqual({
+    error: "This version of the file could not be read",
+  });
+  expect(gitShowSide({ status: 400, body: { error: "Path required" } })).toEqual({ error: "Path required" });
+  expect(gitShowSide({ status: 429, body: { error: "isolation_busy" } }).error).toContain("Wait a moment");
+});
+
+test("gitShowSide: a 403 is explained as every refusal is", () => {
+  const body = { error: "Forbidden path", reason: "no_matching_root", path: "/srv/elsewhere" };
+  expect(gitShowSide({ status: 403, body })).toEqual({ error: formatGitError(body, "", 403) });
+  expect(gitShowSide({ status: 403, body }).error).toContain("/srv/elsewhere");
+});
+
+test("gitShowSide: no answer, or one that cannot be read, is a failure", () => {
+  expect(gitShowSide(null)).toEqual({
+    error: "Could not reach the server. Check your connection, then try again.",
+  });
+  for (const body of [null, {}, { content: null }]) {
+    expect(gitShowSide({ status: 200, body })).toEqual({ error: "The server's answer could not be read." });
+  }
 });

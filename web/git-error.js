@@ -44,16 +44,43 @@ function formatGitError(payload, fallback = "Git operation failed", status) {
   return base;
 }
 
+// One side of a diff, from the answer of GET /api/git/show: `answer` is
+// { status, body } (body null when it is no JSON), or null when no answer came.
+// { text } is what the view draws, "" for a file that is not there at that
+// commit; { error } is the sentence shown in place of the diff.
+// `noCommitIsEmpty` is for the older side, where a missing commit is ordinary:
+// the first commit has no parent, a new repository has no commit yet.
+function gitShowSide(answer, { noCommitIsEmpty = false } = {}) {
+  if (!answer) {
+    return { error: "Could not reach the server. Check your connection, then try again." };
+  }
+  const { status, body } = answer;
+  if (status === 200) {
+    return typeof body?.content === "string"
+      ? { text: body.content }
+      : { error: "The server's answer could not be read." };
+  }
+  if (
+    status === 404 &&
+    (body?.error === "File not found at commit" ||
+      (noCommitIsEmpty && body?.error === "Commit not found"))
+  ) {
+    return { text: "" };
+  }
+  return { error: formatGitError(body, "This version of the file could not be read", status) };
+}
+
 // Thin wrapper kept for the checkout call-sites and their existing tests.
 function formatGitCheckoutError(payload) {
   return formatGitError(payload, "Checkout failed");
 }
 
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { formatGitError, formatGitCheckoutError };
+  module.exports = { formatGitError, formatGitCheckoutError, gitShowSide };
 }
 
 if (typeof exports !== "undefined") {
   exports.formatGitError = formatGitError;
   exports.formatGitCheckoutError = formatGitCheckoutError;
+  exports.gitShowSide = gitShowSide;
 }
