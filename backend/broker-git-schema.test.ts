@@ -226,7 +226,7 @@ const REFUSE: Case[] = [
 
 describe("broker git/search schema — accepts canonical route argv", () => {
   const res = runMatrix(ACCEPT);
-  for (const [name] of ACCEPT) {
+  for (const [name, , ops] of ACCEPT) {
     test(name, () => {
       expect(res[name]?.ok).toBe(true);
       // The rebuilt argv always starts with the tool binary; git carries the
@@ -236,7 +236,7 @@ describe("broker git/search schema — accepts canonical route argv", () => {
         expect(argv[0]).toBe("/usr/bin/grep");
         expect(argv).toContain("--exclude-dir=.git");
       } else {
-        expect(argv.slice(0, 9)).toEqual([
+        expect(argv.slice(0, 11)).toEqual([
           "/usr/bin/git",
           "-c",
           "core.pager=cat",
@@ -246,12 +246,11 @@ describe("broker git/search schema — accepts canonical route argv", () => {
           "core.hooksPath=/dev/null",
           "-c",
           "log.showSignature=false",
+          "-c",
+          "diff.submodule=short",
         ]);
         // A caller-supplied -c can never appear (schema rebuilds argv).
-        const callerC = argv
-          .slice(9)
-          .some((a, idx, arr) => a === "-c" && arr[idx - 1] !== undefined);
-        expect(callerC).toBe(false);
+        expect(argv.slice(argv.indexOf(ops[0]!))).not.toContain("-c");
       }
     });
   }
@@ -282,8 +281,8 @@ describe("broker git schema — rev-parse forms are rebuilt as fixed tokens", ()
     ],
   ]);
   test("each accepted form reaches git exactly as asked", () => {
-    expect(res.top?.argv?.slice(9)).toEqual(["rev-parse", "--show-toplevel"]);
-    expect(res.top_form?.argv?.slice(9)).toEqual([
+    expect(res.top?.argv?.slice(11)).toEqual(["rev-parse", "--show-toplevel"]);
+    expect(res.top_form?.argv?.slice(11)).toEqual([
       "rev-parse",
       "--is-inside-work-tree",
       "--show-toplevel",
@@ -294,14 +293,18 @@ describe("broker git schema — rev-parse forms are rebuilt as fixed tokens", ()
 });
 
 // The argument lists the helper builds, run by git (as this account) in a
-// repository that asks git to check signatures with a program of its own.
+// repository whose own settings name a program (the cases of
+// git-readonly.test.ts).
 describe.skipIf(!Bun.which("git"))(
-  "broker git schema — a repository's signature program is not started",
+  "broker git schema — a program the repository names is not started",
   () => {
     const READS: Case[] = [
       ["log", "git", ["log", "--max-count=50", "--format=%h|%H|%s|%an|%aI", "--graph", "--"]],
-      ["show_commit", "git", ["show", "--format=", "--color=never", "main"]],
+      ["show_signed", "git", ["show", "--format=", "--color=never", "other"]],
       ["stash_list", "git", ["stash", "list", "--format=%gd%x09%s"]],
+      ["branch_list", "git", ["branch", "-a", "--format=%(refname:short)"]],
+      ["diff_inner", "git", ["diff", "--color=never"]],
+      ["show_inner", "git", ["show", "--format=", "--color=never", "main"]],
     ];
     const res = runMatrix(READS);
     let hostile: HostileGitRepo;

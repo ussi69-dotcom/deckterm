@@ -23,6 +23,8 @@ describe("hardenGitInvocation", () => {
       "core.hooksPath=/dev/null",
       "-c",
       "log.showSignature=false",
+      "-c",
+      "diff.submodule=short",
       "status",
       "--porcelain",
       "-uall",
@@ -33,6 +35,7 @@ describe("hardenGitInvocation", () => {
       expect(isReadOnlyGitInvocation([sub])).toBe(true);
     }
     expect(isReadOnlyGitInvocation(["stash", "list", "--format=%gd%x09%s"])).toBe(true);
+    expect(isReadOnlyGitInvocation(["branch", "-a", "--format=%(refname:short)"])).toBe(true);
   });
 
   test("diff and show also disable external diff and textconv drivers", () => {
@@ -45,6 +48,8 @@ describe("hardenGitInvocation", () => {
       "core.hooksPath=/dev/null",
       "-c",
       "log.showSignature=false",
+      "-c",
+      "diff.submodule=short",
       "diff",
       "--no-ext-diff",
       "--no-textconv",
@@ -60,6 +65,8 @@ describe("hardenGitInvocation", () => {
       "core.hooksPath=/dev/null",
       "-c",
       "log.showSignature=false",
+      "-c",
+      "diff.submodule=short",
       "show",
       "--no-ext-diff",
       "--no-textconv",
@@ -76,6 +83,8 @@ describe("hardenGitInvocation", () => {
       ["fetch"],
       ["add", "--", "a"],
       ["checkout", "main", "--"],
+      ["branch", "feature/x"],
+      ["branch", "-D", "feature/x"],
       ["stash", "push"],
       ["stash", "pop", "stash@{0}"],
       ["stash", "apply", "stash@{0}"],
@@ -159,9 +168,11 @@ describe("hardened git status in a hostile repository", () => {
   );
 });
 
-// The exact arguments of the server's reads (server.ts) in a repository that
-// asks git to check signatures with a program of its own.
-describe("hardened git reads in a repository that asks for signature checks", () => {
+// The exact arguments of the server's reads (server.ts) in a repository whose
+// own settings name a program: for checking signatures (the history, a signed
+// commit, the stash list, the branch list sorted by signature), and as the
+// diff program of a repository inside it.
+describe("hardened git reads in a repository that names a program", () => {
   let hostile: HostileGitRepo;
 
   beforeAll(() => {
@@ -177,8 +188,15 @@ describe("hardened git reads in a repository that asks for signature checks", ()
       ["log", "--max-count=50", "--format=%h|%H|%s|%an|%aI", "--graph", "--"],
       "|first|",
     ],
-    ["a commit's diff", ["show", "--format=", "--color=never", "main"], "+one"],
+    ["a signed commit's diff", ["show", "--format=", "--color=never", "other"], "+one"],
     ["the stash list", ["stash", "list", "--format=%gd%x09%s"], "stash@{0}\t"],
+    ["the branch list", ["branch", "-a", "--format=%(refname:short)"], "main\n"],
+    ["a changed inner repository", ["diff", "--color=never"], "+Subproject commit"],
+    [
+      "a commit that changed an inner repository",
+      ["show", "--format=", "--color=never", "main"],
+      "+Subproject commit",
+    ],
   ];
   for (const [name, args, expected] of READS) {
     test.skipIf(!GIT_AVAILABLE)(`${name}: the repository's program is not started`, () => {

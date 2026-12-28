@@ -5,10 +5,12 @@
 // read — core.fsmonitor, hooks (post-index-change fires when `git status`
 // refreshes the index), external diff / textconv drivers, and the signature
 // program that log.showSignature has git start for every signed commit of a
-// history, a shown commit or the stash list. The git panel and the live-cwd
-// follow run these reads in whatever directory a terminal enters, so an
-// extracted archive with a hostile .git/config must not get code execution
-// from them. This mirrors the broker's fixed git profile
+// history, a shown commit or the stash list (branch.sort can ask for the same
+// check in the branch list). With diff.submodule=diff, git also diffs inside a
+// submodule, where that repository's own diff drivers would run. The git panel
+// and the live-cwd follow run these reads in whatever directory a terminal
+// enters, so an extracted archive with a hostile .git/config must not get
+// code execution from them. This mirrors the broker's fixed git profile
 // (scripts/broker/deckterm-broker build_git_argv), which already applies the
 // same -c options to every brokered git call.
 //
@@ -39,11 +41,28 @@ const READ_ONLY_GIT_CONFIG = [
   "core.hooksPath=/dev/null",
   "-c",
   "log.showSignature=false",
+  // git's own default; "diff" starts a git diff in the submodule that does
+  // not get the --no-ext-diff and --no-textconv of the outer one.
+  "-c",
+  "diff.submodule=short",
+];
+
+// For the branch list: a repository's branch.sort can name the signature as a
+// sort key. The check then finds no program it could start; the list, and an
+// order by any other key, stay as they are.
+const NO_SIGNATURE_PROGRAM_CONFIG = [
+  "-c",
+  "gpg.program=/dev/null",
+  "-c",
+  "gpg.ssh.program=/dev/null",
+  "-c",
+  "gpg.x509.program=/dev/null",
 ];
 
 export function isReadOnlyGitInvocation(args: string[]): boolean {
-  // Of stash only the list is a read (a log underneath).
+  // Of stash and branch only the lists are reads (a stash list is a log).
   if (args[0] === "stash") return args[1] === "list";
+  if (args[0] === "branch") return args[1] === "-a";
   return READ_ONLY_GIT_SUBCOMMANDS.has(args[0] ?? "");
 }
 
@@ -59,11 +78,15 @@ export function hardenGitInvocation(args: string[]): {
 } {
   if (!isReadOnlyGitInvocation(args)) return { argv: args, env: {} };
   const [sub, ...rest] = args;
+  const config =
+    sub === "branch"
+      ? [...READ_ONLY_GIT_CONFIG, ...NO_SIGNATURE_PROGRAM_CONFIG]
+      : READ_ONLY_GIT_CONFIG;
   const subArgs = DIFF_RENDERING_SUBCOMMANDS.has(sub)
     ? [sub, "--no-ext-diff", "--no-textconv", ...rest]
     : args;
   return {
-    argv: [...READ_ONLY_GIT_CONFIG, ...subArgs],
+    argv: [...config, ...subArgs],
     env: { GIT_OPTIONAL_LOCKS: "0" },
   };
 }

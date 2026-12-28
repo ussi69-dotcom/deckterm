@@ -1245,6 +1245,8 @@ test("projectRoot is the hardened git top level of an allowed cwd", async () => 
     "core.hooksPath=/dev/null",
     "-c",
     "log.showSignature=false",
+    "-c",
+    "diff.submodule=short",
     "rev-parse",
     "--show-toplevel",
   ]);

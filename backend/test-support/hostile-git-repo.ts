@@ -88,6 +88,23 @@ gpgsig -----BEGIN PGP SIGNATURE-----
   sign("refs/stash");
   git("config", "log.showSignature", "true");
   git("config", "gpg.program", program);
+  // Two branches to sort, by a key for which git checks each one's signature.
+  git("branch", "other");
+  git("config", "branch.sort", "signature");
+  // A repository inside this one with a diff program of its own, and the
+  // setting that has git diff show the changes in it.
+  git("init", "-q", "-b", "main", "inner");
+  git("-C", "inner", "commit", "-q", "--allow-empty", "-m", "empty");
+  git("add", "inner");
+  git("commit", "-qm", "inner");
+  writeFileSync(join(repo, "inner", "b.txt"), "one\n");
+  git("-C", "inner", "add", "b.txt");
+  git("-C", "inner", "commit", "-qm", "one");
+  git("-C", "inner", "config", "diff.external", program);
+  git("commit", "-qam", "inner changed");
+  writeFileSync(join(repo, "inner", "b.txt"), "two\n");
+  git("-C", "inner", "commit", "-qam", "two");
+  git("config", "diff.submodule", "diff");
 
   return {
     git,

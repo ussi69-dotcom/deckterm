@@ -462,8 +462,9 @@ the person's own account under isolation, or are refused:
   server's own path check is policy only, never the boundary.
 - **Git is a hardened execution surface, and its guarantee is isolation between user ids, not
   confinement inside the granted folder.** The root helper runs git with global and system
-  configuration, pager, fsmonitor, hooks, the signature check of a history
-  (`log.showSignature`), external diff and textconv switched off and the
+  configuration, pager, fsmonitor, hooks, the signature checks of a history and
+  of a branch list (`log.showSignature`, `branch.sort`), external diff and textconv switched
+  off, also for the diff of a submodule (`diff.submodule` stays at `short`), and the
   repository search capped at the granted folder's parent (`GIT_CEILING_DIRECTORIES`), and
   rebuilds every argument list from a fixed schema (no `-c`, `--exec`, `--no-index` or pathspec
   magic). But changing into a folder is not a chroot: a determined repository configuration
