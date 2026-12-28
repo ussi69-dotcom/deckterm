@@ -345,7 +345,8 @@ export async function checkDiscard(
   // untracked files of the outer repository, and git clean removes them.
   const nested: Array<{ path: string; repository: string }> = [];
   for (const path of asked.untracked ?? []) {
-    for (const folder of [...foldersAbove(path), ...(path.endsWith("/") ? [path.slice(0, -1)] : [])]) {
+    // Of a path that ends with a slash these are the folder itself too.
+    for (const folder of foldersAbove(path)) {
       if (!looksBare(await entriesOf(folder)) && !(await holdsRepository(folder))) continue;
       nested.push({ path, repository: folder });
       break;
