@@ -39,6 +39,7 @@ import {
   heldValue,
   holderLine,
   holderRows,
+  holderStrip,
   holderUsage,
   isServerPanel,
   unheldState,
@@ -1194,6 +1195,42 @@ describe("the rows of the holders' table", () => {
     const ids = (...list) => holderRows(holders(...list)).map(({ id }) => id);
     expect(ids(plain(), second, first)).toEqual(["c:a", "c:b", "p:4242:77"]);
     expect(ids(first, plain(), second)).toEqual(["c:a", "c:b", "p:4242:77"]);
+  });
+});
+
+describe("the server's cards as one holder has them", () => {
+  const gpu = (index, overrides = {}) => ({ index, name: "Example GPU", utilPercent: 50, memoryUsedBytes: 42 * GIB, memoryTotalBytes: 82 * GIB, powerW: 300, ...overrides });
+  const free = { utilPercent: 0, memoryUsedBytes: 0 };
+  const reading = (gpus, ...list) => ({ gpus, holders: holders(...list) });
+  const strip = (summary, id = "c:3f2a9c1d7b4e", indexes = [0, 1, 2, 3]) => holderStrip(summary, id, indexes);
+  const gpus = [gpu(0), gpu(1), gpu(2, free), gpu(3)];
+
+  test("held cards say what they do now, with this holder's own memory; the others who has them", () => {
+    const places = strip(reading(gpus, holder(), plain()));
+    expect(places.map(({ index, held }) => [index, held])).toEqual([[0, true], [1, true], [2, false], [3, false]]);
+    expect(places[0]).toMatchObject({ busy: { text: "50%", share: 50 }, memory: { text: "41 GiB", share: 50 }, power: "300 W", note: "" });
+    expect(places.slice(2).map(({ note }) => note)).toEqual(["Free", "python · demo"]);
+    expect(places[3].busy).toBeUndefined();
+  });
+
+  test("a card held by two is told as shared, in both rows", () => {
+    const beside = plain({ cards: [{ index: 1, memoryUsedBytes: GIB, processes: 1 }] });
+    const summary = reading(gpus, holder(), beside);
+    expect(strip(summary)[1]).toMatchObject({ held: true, note: "Shared with python · demo", memory: { text: "41 GiB" } });
+    expect(strip(summary, beside.id)[1]).toMatchObject({ held: true, note: "Shared with vLLM · example-model-70b", memory: { text: "1 GiB" } });
+  });
+
+  test("a card that is in no reading keeps its place, and nothing is called zero or free", () => {
+    const places = strip(reading([gpu(0)], holder()), undefined, [0]);
+    expect(places.map(({ index }) => index)).toEqual([0, 1]);
+    expect(places[1]).toMatchObject({ held: true, busy: { text: "n/a", share: null }, memory: { text: "41 GiB", share: null }, power: "n/a" });
+    expect(strip(reading([gpu(0)], holder()), undefined, [0, 1, 2])[2]).toMatchObject({ held: false, note: "n/a" });
+  });
+
+  test("nothing for a holder that is not listed, or while nobody knows", () => {
+    expect(strip(reading(gpus, plain()))).toEqual([]);
+    expect(strip({ gpus, holders: null })).toEqual([]);
+    expect(strip(null)).toEqual([]);
   });
 });
 

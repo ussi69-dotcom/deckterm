@@ -1224,6 +1224,41 @@
       .sort((a, b) => (a.cards[0]?.index ?? Infinity) - (b.cards[0]?.index ?? Infinity) || (a.id < b.id ? -1 : 1));
   }
 
+  // The server's cards as one holder has them, for the strip under its row: those it
+  // holds with what they do now, the others with who has them. indexes: the cards the
+  // page knows; one that is held but in no reading is there too. Busy and power are the
+  // whole card's, the memory is this holder's own.
+  function holderStrip(summary, holderId, indexes, { missedPolls = 0 } = {}) {
+    const list = holdersOf(summary?.holders);
+    const holder = list.find(({ id }) => id === holderId);
+    if (!holder) return [];
+    const held = new Map(cardsHeld(holder).map((card) => [card.index, card]));
+    return [...new Set([...indexes, ...held.keys()])]
+      .sort((a, b) => a - b)
+      .map((index) => {
+        const gpu = cardOf(summary, index);
+        const place = { ...namedCard(index), held: held.has(index) };
+        if (!place.held) {
+          const line = holderLine(summary.holders, index, {
+            missing: !gpu,
+            memoryUsedBytes: gpu?.memoryUsedBytes,
+            utilPercent: gpu?.utilPercent,
+            powerW: gpu?.powerW,
+            unheld: unheldState(summary, index, { missedPolls }),
+          });
+          return { ...place, note: line.text, spoken: `${place.label}, not held by it: ${line.spoken}` };
+        }
+        const bytes = held.get(index).memoryUsedBytes;
+        const busy = { text: percentText(gpu?.utilPercent), share: shareOf(gpu?.utilPercent, 100) };
+        const memory = { text: bytesText(bytes), share: shareOf(bytes, gpu?.memoryTotalBytes) };
+        const power = wattsText(gpu?.powerW);
+        const others = list.filter((other) => other !== holder && cardsHeld(other).some((card) => card.index === index));
+        const note = others.length === 0 ? "" : `Shared with ${others.map((other) => holderText(other, { short: true })).join(", ")}`;
+        const spoken = `${place.label}, held by it: busy ${busy.text}, memory ${memory.text}, power ${power}${note && `. ${note}`}`;
+        return { ...place, busy, memory, power, note, spoken };
+      });
+  }
+
   // ---------------------------------------------------------------- groups
 
   // The summary's groups field: absent from an older server, null when it is
@@ -3186,6 +3221,7 @@
     holderLine,
     holderName,
     holderRows,
+    holderStrip,
     holderText,
     holderUsage,
     hostPauses,
