@@ -23091,22 +23091,31 @@ export function createWebApp(
       return gitTopRefusal(c, "Git restore failed", discardAt.reason);
     }
     g.git = discardAt.at;
+    // The route's own reads of the status, before it changes anything, with
+    // git's messages in English (gitReadFailure reads them).
     // -z: names arrive raw; without it git C-quotes a name with a space or
     // a non-ASCII character and restore/clean would get the quoted text.
-    const status = await runGit(g.git, [
-      "status",
-      "--porcelain",
-      "-z",
-      ...untrackedMode(g.git.ctx.kind),
-      "--",
-      ...gitPathspecs(g.git.ctx.kind, paths),
-    ]);
-    if (!status.ok) {
-      return c.json(
-        { error: "Git status failed", message: status.stderr.trim() },
+    const readStatus = (paths: string[], ...mode: string[]) =>
+      runGit(
+        g.git,
+        [
+          "status",
+          "--porcelain",
+          "-z",
+          ...mode,
+          "--",
+          ...gitPathspecs(g.git.ctx.kind, paths),
+        ],
+        undefined,
+        GIT_PROBE_ENV,
+      );
+    const statusFailed = (stderr: string) =>
+      c.json(
+        { error: "Git status failed", message: gitReadFailure(stderr, "") },
         400,
       );
-    }
+    const status = await readStatus(paths, ...untrackedMode(g.git.ctx.kind));
+    if (!status.ok) return statusFailed(status.stderr);
     const untracked: string[] = [];
     const tracked: string[] = [];
     // A rename record contributes only its new path: the old one is gone
@@ -23154,20 +23163,8 @@ export function createWebApp(
     // asked, in one call, however many folders there are.
     const folders = untracked.filter((path) => path.endsWith("/"));
     if (!refusal && folders.length > 0) {
-      const inside = await runGit(g.git, [
-        "status",
-        "--porcelain",
-        "-z",
-        "-uall",
-        "--",
-        ...gitPathspecs(g.git.ctx.kind, folders),
-      ]);
-      if (!inside.ok) {
-        return c.json(
-          { error: "Git status failed", message: inside.stderr.trim() },
-          400,
-        );
-      }
+      const inside = await readStatus(folders, "-uall");
+      if (!inside.ok) return statusFailed(inside.stderr);
       const files = parseGitStatusPorcelainZ(inside.output).entries.map(({ path }) => path);
       try {
         const bare = await bareRepositories(fx, g.git.root, g.git.reldir, files);
@@ -23181,19 +23178,8 @@ export function createWebApp(
       .filter(({ rawStatus }) => rawStatus === "D ")
       .map(({ path }) => path);
     if (!refusal && deleted.length > 0) {
-      const around = await runGit(g.git, [
-        "status",
-        "--porcelain",
-        "-z",
-        "--",
-        ...gitPathspecs(g.git.ctx.kind, placesOf(deleted)),
-      ]);
-      if (!around.ok) {
-        return c.json(
-          { error: "Git status failed", message: around.stderr.trim() },
-          400,
-        );
-      }
+      const around = await readStatus(placesOf(deleted));
+      if (!around.ok) return statusFailed(around.stderr);
       refusal = stagedInPlaceOf(
         deleted,
         parseGitStatusPorcelainZ(around.output).entries,

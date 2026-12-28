@@ -2933,6 +2933,18 @@ for (const kind of GIT_KINDS) test(`in a repository that was cloned only in part
     partial.lose("main^{tree}");
     expect(await ask("log", { path: "a.txt" })).toEqual(fails(400, "Git log failed", "log"));
     expect(await ask("status")).toEqual(fails(502, "Git status failed", "status"));
+    // Discard reads the status before it changes anything. Where git does not
+    // say that it did not fetch, nobody can tell this from a damaged repository,
+    // so the answer stays git's own words.
+    const discard = await post("/api/git/discard", {
+      cwd: partial.repo,
+      paths: ["a.txt"],
+      confirm: true,
+    });
+    expect({ status: discard.status, body: await discard.json() }).toEqual(
+      fails(400, "Git status failed", "status"),
+    );
+    expect(await readFile(join(partial.repo, "a.txt"), "utf8")).toBe("three\n");
     expect(partial.started()).toBe(false);
   } finally {
     partial.remove();
