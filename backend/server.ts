@@ -21385,9 +21385,16 @@ export function createWebApp(
     return status.ok && status.output.startsWith("## No commits yet on ");
   }
 
-  // The files a commit changed, or a range of two commits, in the one form of
-  // diff-tree that the root helper allows. Fails when a commit is not there.
-  function gitChangedFiles(git: GitCwd, revision: string) {
+  // The files a commit changed, in the one form of diff-tree that the root
+  // helper allows; with "^-1" what it changed against its first parent. Fails
+  // when a commit is not there. That form has no "--", and git refuses a
+  // revision that is also the name of a file or folder where it starts, with
+  // "^-1" the part before it. So the commit is always spelled with "^{commit}",
+  // and a folder named after a commit's id is in nobody's way. The id is
+  // written once: the helper takes at most 128 characters, and a range of two
+  // SHA-256 ids has more.
+  function gitChangedFiles(git: GitCwd, commit: string, against: "" | "^-1" = "") {
+    const revision = `${commit}^{commit}${against}`;
     return runGit(
       git,
       ["diff-tree", "--no-commit-id", "--name-status", "-r", "--root", revision],
@@ -22728,10 +22735,9 @@ export function createWebApp(
     let res = await gitChangedFiles(g.git, commit);
     if (res.ok && !res.output) {
       // diff-tree prints nothing for a merge commit: ask for the difference
-      // to its first parent. A first commit without a file has no parent to
-      // name; its empty list stands. (The root helper allows no "--" after the
-      // range, so a file of that very name makes git refuse: a failure.)
-      const merged = await gitChangedFiles(g.git, `${commit}^1..${commit}`);
+      // to its first parent. A first commit without a file has no parent, and
+      // git does not know the revision then; its empty list stands.
+      const merged = await gitChangedFiles(g.git, commit, "^-1");
       if (merged.ok || !gitRevisionUnknown(merged.stderr)) res = merged;
     }
     if (!res.ok) {
@@ -23306,12 +23312,12 @@ export function createWebApp(
       if (!ok) {
         let failed = { code: exitCode, stderr };
         if (gitRevisionMissing(stderr)) {
-          // The file or the commit is not there. It is the file when the
-          // commit can be compared with itself; the index (":0") has no
-          // commit that could be missing.
+          // The file or the commit is not there. It is the file when git can
+          // list what the commit changed; the index (":0") has no commit that
+          // could be missing.
           const at = ref.startsWith(":")
             ? null
-            : await gitChangedFiles(g.git, `${ref}..${ref}`);
+            : await gitChangedFiles(g.git, ref);
           if (!at || at.ok) {
             return c.json({ error: "File not found at commit" }, 404);
           }

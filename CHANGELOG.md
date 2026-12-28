@@ -9,7 +9,9 @@ release candidate.
 
 ### Fixed
 
-- Git panel and IDE Source Control: with per-user isolation, Discard finds untracked files also where the repository's own setting `status.showUntrackedFiles` hides them. Before, that setting still counted there, and such a file stayed. An administrator does not have to do anything: it also works with the root helper that is already installed. For API users: a request that names an untracked folder removes the files in it and leaves the empty folder.
+- Git panel and IDE Source Control: with per-user isolation, Discard finds untracked files also where the repository's own setting `status.showUntrackedFiles` hides them. Before, that setting still counted there, and such a file stayed. An administrator does not have to do anything: this and the two repairs of the Git history below also work with the root helper that is already installed. For API users: a request that names an untracked folder removes the files in it and leaves the empty folder.
+- Git history: a folder that is named after a commit's id no longer breaks that commit's list of files. Before, the list showed a failure from Git.
+- Git history: with per-user isolation, the files of a merge are listed also in a repository with SHA-256 ids, and a file that is not there at a commit is told as that. Before, both failed.
 
 ## [1.0.0-rc.23] - 2026-12-28
 

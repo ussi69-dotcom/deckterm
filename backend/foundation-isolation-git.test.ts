@@ -313,6 +313,59 @@ function commitAll(top: string, message: string): string {
   return git(top, "rev-parse", "HEAD");
 }
 
+/** An empty first commit, one with files, and a merge that brings side.txt. */
+function mergedRepo(name: string, ...init: string[]) {
+  const top = newRepo(name, ...init);
+  const empty = commitAll(top, "empty start");
+  for (const path of ["a.txt", "a b.txt", "gone.txt"]) put(top, path, "one\n");
+  const files = commitAll(top, "files");
+  git(top, "checkout", "-q", "-b", "side");
+  put(top, "side.txt", "side\n");
+  commitAll(top, "side");
+  git(top, "checkout", "-q", "main");
+  put(top, "main.txt", "main\n");
+  commitAll(top, "main");
+  git(top, "merge", "-q", "--no-ff", "-m", "merge", "side");
+  return { top, empty, files, merge: git(top, "rev-parse", "HEAD") };
+}
+
+const canMakeSha256 = (() => {
+  const dir = mkdtempSync(join(tmpdir(), "dk-isogit-sha-"));
+  try {
+    return Bun.spawnSync([GIT, "init", "-q", "--object-format=sha256", dir]).exitCode === 0;
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+})();
+
+// The longest revisions that the routes send: a SHA-256 id has 64 characters.
+test.skipIf(!canMakeSha256)(
+  "in a repository with SHA-256 ids the files of a merge are listed, and a file that is not there is told from a commit that is not",
+  async () => {
+    const { top, empty, files, merge } = mergedRepo("long-ids", "--object-format=sha256");
+    const filesOf = async (commit: string) => {
+      const { status, answer } = await ask("GET /api/git/commit-files", { cwd: top, commit });
+      return { status, files: answer.files?.map((f: any) => f.status + " " + f.path) };
+    };
+    expect(merge).toHaveLength(64);
+    expect(await filesOf(merge)).toEqual({ status: 200, files: ["A side.txt"] });
+    expect(await filesOf(files)).toEqual({
+      status: 200,
+      files: ["A a b.txt", "A a.txt", "A gone.txt"],
+    });
+    expect(await filesOf(empty)).toEqual({ status: 200, files: [] });
+    for (const [commit, error] of [
+      [merge + "~1", "File not found at commit"],
+      [files + "~9", "Commit not found"],
+      ["12345678".repeat(8), "Commit not found"],
+    ] as const) {
+      const { status, answer, calls } = await ask("GET /api/git/show", { cwd: top, commit, path: "side.txt" });
+      expect({ commit, status, error: answer.error }).toEqual({ commit, status: 404, error });
+      expect(calls.some((call) => call.refused)).toBe(false);
+    }
+  },
+);
+
 // ── Discard under isolation, whatever status.showUntrackedFiles says ──
 
 describe("discard under isolation finds untracked files whatever the repository's setting says", () => {

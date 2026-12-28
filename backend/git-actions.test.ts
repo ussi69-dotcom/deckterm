@@ -2245,7 +2245,7 @@ test("commit-files lists what a merge commit changed against its first parent", 
   expect(await filesOf("HEAD")).toEqual([]);
   expect(await filesOf("HEAD~4")).toEqual([]);
 
-  // Where git cannot read the range to the first parent, the answer is git's
+  // Where git cannot read the commit or its first parent, the answer is git's
   // reason, not an empty list.
   const failureOf = async () => {
     const res = await app.fetch(
@@ -2256,8 +2256,8 @@ test("commit-files lists what a merge commit changed against its first parent", 
     expect(res.status).toBe(400);
     return ((await res.json()) as any).message;
   };
-  // A file with the name of the range.
-  const sameName = join(top, `${merge}^1..${merge}`);
+  // A file with the very name of the revision that git is asked for.
+  const sameName = join(top, `${merge}^{commit}`);
   await writeFile(sameName, "");
   expect(await failureOf()).toContain("both revision and filename");
   await rm(sameName);
@@ -2265,7 +2265,55 @@ test("commit-files lists what a merge commit changed against its first parent", 
   // A first parent whose object is gone.
   const parent = (await git(top, "rev-parse", `${merge}^1`)).trim();
   await rm(join(top, ".git", "objects", parent.slice(0, 2), parent.slice(2)));
-  expect(await failureOf()).toContain("Invalid revision range");
+  expect(await failureOf()).toContain("unable to read tree");
+});
+
+test("commit-files lists the files of a commit also where a folder has the commit's name", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  const top = await patternRepo("commit-named-folder", ["a.txt"]);
+  const first = (await git(top, "rev-parse", "HEAD")).trim();
+  await git(top, "checkout", "-q", "-b", "side");
+  await writeFile(join(top, "side.txt"), "side\n");
+  await git(top, "add", ".");
+  await git(top, "commit", "-q", "-m", "side");
+  const ordinary = (await git(top, "rev-parse", "HEAD")).trim();
+  await git(top, "checkout", "-q", "main");
+  await git(top, "merge", "-q", "--no-ff", "-m", "merge", "side");
+  const merge = (await git(top, "rev-parse", "HEAD")).trim();
+  for (const name of [first, ordinary, merge, "HEAD"]) await mkdir(join(top, name));
+  for (const [commit, files] of [
+    [first, ["A a.txt"]],
+    [ordinary, ["A side.txt"]],
+    [merge, ["A side.txt"]],
+    ["HEAD", ["A side.txt"]],
+    ["HEAD~1", ["A a.txt"]],
+  ] as const) {
+    const res = await getGit("/api/git/commit-files", { cwd: top, commit });
+    const answer = (await res.json()) as any;
+    expect({ commit, status: res.status, message: answer.message }).toEqual({
+      commit,
+      status: 200,
+      message: undefined,
+    });
+    expect(answer.files.map((f: any) => `${f.status} ${f.path}`)).toEqual([...files]);
+  }
+  // A commit that is not there stays a failure with git's reason.
+  const gone = await getGit("/api/git/commit-files", { cwd: top, commit: "1234567890".repeat(4) });
+  expect(gone.status).toBe(400);
+  expect(((await gone.json()) as any).message).toContain("unknown revision");
+  // The show route still tells a missing file from a missing commit.
+  for (const [commit, error] of [
+    [ordinary, "File not found at commit"],
+    [merge, "File not found at commit"],
+    ["1234567890".repeat(4), "Commit not found"],
+  ]) {
+    const res = await getGit("/api/git/show", { cwd: top, commit, path: "gone.txt" });
+    expect({ commit, status: res.status, error: ((await res.json()) as any).error }).toEqual({
+      commit,
+      status: 404,
+      error,
+    });
+  }
 });
 
 test("commit-files returns the real names of files whose names git prints in quotes", async () => {

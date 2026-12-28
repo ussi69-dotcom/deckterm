@@ -138,8 +138,16 @@ quote, a backslash or a control character in quotes with escapes, and the page t
 name. The server now reads such a name back exactly (`readGitPrintedName()`); a name that cannot be read back
 (bytes that are not valid UTF-8) is left out rather than returned as a wrong path.
 
-That form prints nothing for a merge commit. The server then asks for the range from the commit's first parent to the
-commit, in the same form, so a merge lists what it changed against its first parent.
+That form prints nothing for a merge commit. The server then asks for the difference to the commit's first parent, in
+the same form, so a merge lists what it changed against that parent.
+
+The form has no `--`, and git refuses a revision that is also the name of a file or folder in the folder it starts in.
+So the server never sends the bare id: a commit is spelled `<commit>^{commit}`, a merge against its first parent
+`<commit>^{commit}^-1` (without `^{commit}`, git would still compare the part before `^-1` with the names on the disk).
+A folder named after a commit's id therefore changes nothing. Both spellings hold the id once and stay below the 128
+characters that the root helper of every release takes, also with the 64 characters of a SHA-256 id.
+`GET /api/git/show` asks the first one to tell a file that is not there from a commit that is not. With per-user
+isolation a branch or tag name of more than 116 characters can be too long for the list of files; the page sends the id.
 
 ## 5. Git history: a failure is shown as a failure
 
