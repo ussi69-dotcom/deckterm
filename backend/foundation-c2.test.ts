@@ -523,10 +523,16 @@ test("C2-1n: a root that is set through a link inside another root never leads o
         await rm(join(allowedRoot, "moved.txt"), { recursive: true, force: true });
         await rm(probe, { recursive: true, force: true });
       }
-      expect(seen[1].read).toEqual(seen[0].read);
-      expect(seen[2].read).toEqual(seen[0].read);
-      expect(seen[1].download).toEqual(seen[0].download);
-      expect(seen[2].download).toEqual(seen[0].download);
+      // A refusal is compared whole; an answer about something that was made
+      // holds times and ids, so there the status is.
+      const comparable = (answers: Awaited<ReturnType<typeof answersFor>>) =>
+        Object.entries(answers).map(([route, { status, body }]) => [
+          route,
+          status,
+          status === 200 || status === 201 ? "" : body,
+        ]);
+      expect(comparable(seen[1])).toEqual(comparable(seen[0]));
+      expect(comparable(seen[2])).toEqual(comparable(seen[0]));
     }
   } finally {
     await rm(current, { force: true });

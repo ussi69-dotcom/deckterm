@@ -58,7 +58,13 @@ test("terminal create falls back to an allowed root for a within-roots-but-delet
 
   process.env.HOME = linkedHome;
   process.env.DECKTERM_STATE_DIR = stateDir;
-  process.env.ALLOWED_FILE_ROOTS = projectRoot;
+  // A second allowed root is set through a link that lies inside the first.
+  const viaRoot = join(outsideRoot, "via");
+  const viaCurrent = join(projectRoot, "via-current");
+  await mkdir(join(projectRoot, "via-data"));
+  await symlink("via-data", viaCurrent);
+  await symlink(viaCurrent, viaRoot);
+  process.env.ALLOWED_FILE_ROOTS = `${projectRoot},${viaRoot}`;
   process.env.TMUX_BACKEND = "0";
   process.env.CF_ACCESS_REQUIRED = "0";
   process.env.DECKTERM_RUNTIME_ENV = "development";
@@ -146,6 +152,16 @@ test("terminal create falls back to an allowed root for a within-roots-but-delet
     }
     await rm(link);
   }
+
+  // Where that second root leads is read once. When the link inside is changed
+  // later, a terminal still starts there, whatever is outside.
+  expect(JSON.parse((await start(viaRoot)).body).cwd).toBe(join(projectRoot, "via-data"));
+  await rm(viaCurrent);
+  await symlink(`${probe}/../../${basename(projectRoot)}/via-data`, viaCurrent);
+  await mkdir(probe);
+  expect(JSON.parse((await start(viaRoot)).body).cwd).toBe(join(projectRoot, "via-data"));
+  await rm(probe, { recursive: true });
+  expect(JSON.parse((await start(viaRoot)).body).cwd).toBe(join(projectRoot, "via-data"));
 
   // A link to a folder inside is followed; when that folder is gone, the
   // terminal starts in the nearest folder that is there, as for any other.
