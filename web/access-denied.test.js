@@ -787,6 +787,7 @@ const PINNED_VARIABLE_REASONS = [
   "staged_deletion",
   "unresolved_conflict",
   "intent_to_add",
+  "submodule",
   "only_staged",
   // The Unix account link routes: reactivate (drift, ineligible:<rule>) and
   // unlink (`reason: failure`).
@@ -818,6 +819,7 @@ const NOT_EXPLAINED_HERE = {
   staged_deletion: "server sentence",
   unresolved_conflict: "server sentence",
   intent_to_add: "server sentence",
+  submodule: "server sentence",
   only_staged: "server sentence",
   // Test runs only (the Playwright actor namespace).
   e2e_run_actor: "tests only",

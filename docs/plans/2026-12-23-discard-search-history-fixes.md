@@ -19,6 +19,11 @@ any git write):
   top folder down. A leading part that exists and is not a real folder (a file, a symbolic link, a special file) is
   in the way. At the path itself a folder with something in it is in the way when the status says the file is
   deleted or changed its type in the work tree; a submodule, which is rightly a folder, is not.
+- A submodule is refused, by its own path, by a path inside it, and when a folder of the request holds one with changes.
+  `git restore` leaves it as it is and exits 0; with `submodule.recurse` it resets the files and the commit inside.
+  Status shows it as a modified path (new commits, changed or untracked files inside), and a modified path that is a
+  folder is a submodule. For a path inside one status lists nothing, so for such a path the route looks at every folder
+  of it for a `.git`. Beside other paths of a folder, one whose new commit is staged is left and named in `staged`.
 - An untracked folder is a repository of its own when its `.git` is a file or a link, or a folder that holds `HEAD`,
   and also when it is a bare one: `HEAD`, `objects` and `refs` lie at its top. Git takes a bare one for an ordinary
   folder, and `git clean` removes it.
@@ -52,8 +57,8 @@ any git write):
   that names nothing else is refused. Beside other paths it is left out, and the answer names it in `staged`, not
   among the `discarded` paths: nothing of it can be lost, and a folder with one staged file can still be discarded.
 - Each of these cases refuses the **whole** request with 409, a reason (`path_in_the_way`, `nested_repository`,
-  `staged_deletion`, `unresolved_conflict`, `intent_to_add`, `only_staged` when nothing else is named), the paths and
-  one sentence for the person. Nothing is restored and nothing is removed, also not the other paths of the same
+  `staged_deletion`, `unresolved_conflict`, `intent_to_add`, `submodule`, `only_staged` when nothing else is named),
+  the paths and one sentence for the person. Nothing is restored and nothing is removed, also not the other paths of the same
   request. A look that fails refuses too.
 - A requested path that is exactly an untracked file or link means "remove this one". The tracked entries that
   status lists below that name (`docs/guide.md` for the file `docs`) are neither restored nor looked at, unless
@@ -68,6 +73,9 @@ any git write):
   folder) is not among the `discarded` paths of the answer; the answer names it in `kept`.
 
 **Limits that stay.** Something that appears in the way between the look and git's own work is not protected.
+A submodule whose folder is missing has the status of a deleted file, so it is not refused: Git makes the folder again,
+empty (with `submodule.recurse`, with its files), and nothing is lost. A path inside an ignored repository is refused
+with the sentence for a submodule, because status lists neither.
 A `.git` folder that holds only `HEAD`, and a `.git` link that leads nowhere, are refused although git would remove
 the folder: the link's target may only be away for the moment. When a folder lists two names that differ only in case
 or in the Unicode form of their letters and the disk takes one of them for the tracked name, the request is refused,

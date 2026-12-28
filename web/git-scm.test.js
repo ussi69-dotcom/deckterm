@@ -1126,6 +1126,7 @@ test("app.js: the sentence of every discard refusal is shown in the panel and ha
     "staged_deletion",
     "unresolved_conflict",
     "intent_to_add",
+    "submodule",
     "only_staged",
   ]) {
     answer = { error: "Discard refused", reason, paths: ["a.txt"], message };

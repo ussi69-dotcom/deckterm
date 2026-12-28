@@ -55,6 +55,7 @@ release candidate.
 - While an account is turned off, an open Monitor, the command palette and the Files panel no longer send requests that the server refuses, the badge of the app's icon loses its number, and a Settings tab that was open in IDE mode does not come back when you return to it.
 - Recent folders: without tmux, a reload of the page no longer adds folders from a terminal's old output that arrives late.
 - Discard no longer removes a bare Git repository (a folder without `.git` that holds the repository itself), nor untracked files that belong to another repository made inside a folder with tracked files. It is refused and the message names the repository.
+- Discard of a submodule, or of a path inside one, is refused, and the message says that its changes are discarded inside it. Before, the answer said that it was discarded while nothing had changed, and with the Git setting `submodule.recurse` work inside the submodule could be overwritten.
 
 ## [1.0.0-rc.22] - 2026-12-27
 

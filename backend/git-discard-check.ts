@@ -22,6 +22,7 @@ export type DiscardRefusal = {
     | "staged_deletion"
     | "unresolved_conflict"
     | "intent_to_add"
+    | "submodule"
     | "only_staged";
   /** What the refusal is about, as git status writes it: a folder ends with a slash. */
   paths: string[];
@@ -72,6 +73,13 @@ function canBeRestored(rawStatus: string): boolean {
   return rawStatus === "D " || (rawStatus[0] !== "D" && !isUnmerged(rawStatus));
 }
 
+const withoutSlash = (path: string): string => posix.normalize(path).replace(/\/+$/, "");
+
+/** The top folder itself, or a path that cannot be compared with the listed
+ *  ones. An absolute path of slashes only is "" after withoutSlash(). */
+const isNotBelowTop = (path: string): boolean =>
+  path === "" || /^(\/|\.$|\.\.(\/|$))/.test(path);
+
 /**
  * The status entries a discard acts on. A requested path that is exactly an
  * untracked file or link means "remove this one": git also lists the tracked
@@ -93,13 +101,8 @@ export function entriesToDiscard<Entry extends { rawStatus: string; path: string
   );
   const alone = requested.filter((path) => files.has(path));
   if (alone.length === 0) return entries;
-  const others = requested
-    .filter((path) => !files.has(path))
-    .map((path) => posix.normalize(path).replace(/\/+$/, ""));
-  // An absolute path of slashes only is "" here.
-  if (others.some((path) => path === "" || /^(\/|\.$|\.\.(\/|$))/.test(path))) {
-    return entries;
-  }
+  const others = requested.filter((path) => !files.has(path)).map(withoutSlash);
+  if (others.some(isNotBelowTop)) return entries;
   return entries.filter(
     ({ rawStatus, path }) =>
       rawStatus === "??" ||
@@ -135,6 +138,9 @@ export async function checkDiscard(
   asked: {
     tracked: Array<{ rawStatus: string; path: string }>;
     untracked?: string[];
+    /** The paths of the request, and all that status lists for them. */
+    requested?: string[];
+    listed?: Array<{ rawStatus: string; path: string }>;
   },
 ): Promise<DiscardRefusal | null> {
   // With something new at the path of a staged deletion nobody can tell which
@@ -241,6 +247,7 @@ export async function checkDiscard(
     return names;
   };
 
+  const submodules: string[] = [];
   const blocking = new Map<string, string>();
   for (const { rawStatus, path } of asked.tracked) {
     if (!canBeRestored(rawStatus)) continue;
@@ -291,11 +298,10 @@ export async function checkDiscard(
       // submodule is rightly a folder and is listed as modified. An empty
       // folder holds nothing that could be lost. Anything but a folder at
       // this very path is the change the person discards.
-      if (
-        kind === "dir" &&
-        (gone || /[DT]/.test(rawStatus[1] ?? "")) &&
-        (await entriesOf(place)).size > 0
-      ) {
+      if (kind !== "dir") continue;
+      if (!gone && !/[DT]/.test(rawStatus[1] ?? "")) {
+        submodules.push(path);
+      } else if ((await entriesOf(place)).size > 0) {
         blocking.set(
           `${onDisk}/`,
           `"${onDisk}" is a folder with something in it now, where a file has to be${sameName}. ${MOVE_IT}`,
@@ -347,7 +353,53 @@ export async function checkDiscard(
       message: `${what} a Git repository of its own, so Discard does not remove it. Delete it in Files if you no longer need it.`,
     };
   }
+
+  // git restore leaves a submodule as it is, or with submodule.recurse resets
+  // the work inside it, which the list never showed. Status lists nothing for
+  // a path inside one, and one whose commit is staged is not among the tracked
+  // entries here, so the requested paths themselves are looked at too.
+  if (submodules.length > 0) return submoduleRefusal(submodules);
+  const listedAs = new Map(
+    (asked.listed ?? [])
+      .filter(({ rawStatus }) => rawStatus !== "??")
+      .map(({ rawStatus, path }) => [path, rawStatus]),
+  );
+  const covered = new Set(
+    (asked.listed ?? []).flatMap(({ path }) => [withoutSlash(path), ...foldersAbove(path)]),
+  );
+  for (const path of (asked.requested ?? []).map(withoutSlash)) {
+    if (isNotBelowTop(path)) continue;
+    const rawStatus = listedAs.get(path);
+    if (rawStatus !== undefined) {
+      if (rawStatus[0] === "D" || /[DT]/.test(rawStatus[1])) continue;
+      const { dir, base } = posix.parse(path);
+      if ((await entriesOf(dir)).get(base) === "dir") return submoduleRefusal([path]);
+    }
+    if (covered.has(path)) continue;
+    let above = "";
+    for (const folder of [...foldersAbove(path), path]) {
+      const kind = (await entriesOf(above)).get(posix.basename(folder));
+      if (kind !== "dir") break; // no folder, or a link, which is not followed
+      if (await holdsRepository(folder)) {
+        const what = folder === path ? `"${folder}" is` : `"${path}" lies in "${folder}", which is`;
+        return {
+          reason: "submodule",
+          paths: [path],
+          message: `${what} a Git repository of its own (a submodule, for example), so nothing was discarded: DeckTerm does not discard changes there, do that inside it.`,
+        };
+      }
+      above = folder;
+    }
+  }
   return null;
+}
+
+function submoduleRefusal(paths: string[]): DiscardRefusal {
+  return {
+    reason: "submodule",
+    paths,
+    message: `"${paths[0]}" is a submodule, so nothing was discarded: DeckTerm does not discard the changes of a submodule, do that inside it.`,
+  };
 }
 
 /** Whether a folder with these entries is a bare repository: it has no .git, and git clean removes it. */

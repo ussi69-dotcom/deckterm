@@ -513,7 +513,7 @@ test("discard still restores where nothing would be lost", async () => {
   expect(await kindAt(join(top, "fresh/file.txt"))).toBe("nothing");
 });
 
-test("discard still restores a submodule's pointer when its folder is there or missing", async () => {
+test("discard of a submodule is refused, and one whose folder is missing gets an empty folder back", async () => {
   const { rename } = await import("node:fs/promises");
   const top = await patternRepo("way-submodule", ["a.txt"]);
   await git(top, "init", "-b", "main", "sub");
@@ -526,13 +526,120 @@ test("discard still restores a submodule's pointer when its folder is there or m
   await git(top, "add", "sub");
   await git(top, "commit", "-m", "add sub");
   await writeFile(join(sub, "s.txt"), "changed\n");
-  const discard = () =>
-    post("/api/git/discard", { cwd: top, paths: ["sub"], confirm: true });
-  expect((await discard()).status).toBe(200);
+  expect((await refusedDiscard(top, ["sub"])).reason).toBe("submodule");
   expect(await readFile(join(sub, "s.txt"), "utf8")).toBe("changed\n");
   await rename(sub, join(allowedRoot, "way-submodule-moved"));
-  expect((await discard()).status).toBe(200);
+  // The status says the same as for a deleted file, and nothing can be lost.
+  expect(await git(top, "status", "--porcelain")).toBe(" D sub\n");
+  expect((await discardOf(top, ["sub"])).status).toBe(200);
   expect(await kindAt(sub)).toBe("folder");
+  expect(await git(top, "status", "--porcelain")).toBe("");
+});
+
+// git restore leaves a submodule as it is and exits 0; with submodule.recurse
+// it resets the files and the commit inside, which the list never showed.
+test("discard that names a submodule or a path inside one is refused as a whole, and nothing inside changes", async () => {
+  const from = await patternRepo("submodule-from", ["f.txt"]);
+  const top = await patternRepo("submodule-discard", ["a.txt", "staged.txt"]);
+  await git(top, "-c", "protocol.file.allow=always", "submodule", "--quiet", "add", from, "deep/lib");
+  await git(top, "commit", "-q", "-m", "add the submodule");
+  await git(top, "config", "submodule.recurse", "true");
+  const lib = join(top, "deep/lib");
+  await git(lib, "config", "user.email", "test@deckterm.local");
+  await git(lib, "config", "user.name", "DeckTerm Test");
+  await writeFile(join(top, "a.txt"), "changed\n");
+  await writeFile(join(top, "fresh.txt"), "fresh\n");
+  const refused = async (state: string, status: string, requests: string[][]) => {
+    expect(await git(top, "status", "--porcelain", "--", "deep")).toBe(status);
+    const head = await git(lib, "rev-parse", "HEAD");
+    const inside = await git(lib, "status", "--porcelain");
+    for (const paths of requests) {
+      const data = await refusedDiscard(top, paths);
+      expect({ state, paths, reason: data.reason }).toEqual({ state, paths, reason: "submodule" });
+    }
+    expect(await git(lib, "rev-parse", "HEAD")).toBe(head);
+    expect(await git(lib, "status", "--porcelain")).toBe(inside);
+    expect(await readFile(join(top, "a.txt"), "utf8")).toBe("changed\n");
+    expect(await readFile(join(top, "fresh.txt"), "utf8")).toBe("fresh\n");
+  };
+  const named = [["deep/lib"], ["./deep/lib/"], ["a.txt", "fresh.txt", "deep/lib"], ["deep/lib/f.txt"], ["a.txt", "deep/lib/f.txt"]];
+  const around = [["deep"], ["."]];
+
+  await writeFile(join(lib, "new.txt"), "mine\n");
+  await refused("only an untracked file inside", " M deep/lib\n", [...named, ...around]);
+  await writeFile(join(lib, "f.txt"), "mine\n");
+  await refused("a changed file inside", " M deep/lib\n", [...named, ...around]);
+  expect(await readFile(join(lib, "f.txt"), "utf8")).toBe("mine\n");
+  expect((await refusedDiscard(top, ["a.txt", "deep/lib"])).message).toBe(
+    '"deep/lib" is a submodule, so nothing was discarded: DeckTerm does not discard the changes of a submodule, do that inside it.',
+  );
+  expect((await refusedDiscard(top, ["a.txt", "deep/lib/f.txt"])).message).toBe(
+    '"deep/lib/f.txt" lies in "deep/lib", which is a Git repository of its own (a submodule, for example), so nothing was discarded: DeckTerm does not discard changes there, do that inside it.',
+  );
+  await git(lib, "add", ".");
+  await git(lib, "commit", "-q", "-m", "mine");
+  await refused("a new commit", " M deep/lib\n", [...named, ...around]);
+  await git(top, "add", "deep/lib");
+  await refused("its commit is staged", "M  deep/lib\n", named);
+  // Beside other paths of a folder a staged one is left, as a staged file is.
+  expect(await discardOf(top, ["."])).toEqual({
+    status: 200,
+    answer: {
+      ok: true,
+      discarded: { tracked: ["a.txt"], untracked: ["fresh.txt"] },
+      staged: ["deep/lib"],
+    },
+  });
+  expect(await readFile(join(lib, "f.txt"), "utf8")).toBe("mine\n");
+  // Also when the request asks for untracked files only.
+  const res = await post("/api/git/discard", { cwd: top, paths: ["deep/lib"], untracked: true, confirm: true });
+  expect({ status: res.status, reason: ((await res.json()) as any).reason }).toEqual({ status: 409, reason: "submodule" });
+});
+
+test("checkDiscard tells a submodule from a file, the same with and without per-user isolation", async () => {
+  const { mkdir, symlink } = await import("node:fs/promises");
+  const { checkDiscard, executors } = await discardChecks();
+  const top = join(allowedRoot, "submodule-rule");
+  await mkdir(join(top, "plain"), { recursive: true });
+  await writeFile(join(top, "file"), "x");
+  await git(top, "init", "-q", "lib");
+  await symlink("lib", join(top, "link"));
+  const cases: Array<[asked: string, listed: Array<[string, string]>, refused: boolean]> = [
+    ["lib", [[" M", "lib"]], true],
+    ["lib", [["M ", "lib"]], true],
+    ["lib/", [["AM", "lib"]], true],
+    ["file", [[" M", "file"]], false],
+    ["file", [["M ", "file"]], false],
+    // Not listed: inside a repository of its own, or nothing at all. A tracked
+    // file beside a new repository is listed and stays one that can be named.
+    ["lib/x", [], true],
+    ["lib/x/y", [[" M", "file"]], true],
+    ["lib/x", [[" M", "lib/x"]], false],
+    ["lib", [[" M", "lib/x"]], false],
+    ["plain/x", [], false],
+    ["file", [], false],
+    ["gone/x", [], false],
+    ["link/x", [], false],
+    [".", [], false],
+    ["../submodule-rule/lib/x", [], false],
+    [".git/config", [], false],
+  ];
+  for (const fx of executors) {
+    for (const [path, entries, refused] of cases) {
+      const listed = entries.map(([rawStatus, path]) => ({ rawStatus, path }));
+      const refusal = await checkDiscard(fx, allowedRoot, "submodule-rule", {
+        tracked: listed.filter(({ rawStatus }) => rawStatus[1] !== " "),
+        requested: [path],
+        listed,
+      });
+      expect({ brokered: fx.brokered, path, listed, reason: refusal?.reason }).toEqual({
+        brokered: fx.brokered,
+        path,
+        listed,
+        reason: refused ? "submodule" : undefined,
+      });
+    }
+  }
 });
 
 test("discard is refused when the look at a folder is not possible", async () => {
@@ -922,7 +1029,6 @@ test("checkDiscard finds what is in the way, the same with and without per-user 
     ["MD", "real/below", ["real/below/"]],
     [" T", "real/below", ["real/below/"]],
     [" D", "real/empty", []],
-    [" M", "real/below", []],
     // A link at the path itself is the change being discarded.
     [" T", "link", []],
     // A staged deletion is brought back only to a free place.

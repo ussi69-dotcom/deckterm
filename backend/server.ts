@@ -22972,18 +22972,15 @@ export function createWebApp(
     // from the index, so `restore --worktree` would reject it.
     // An untracked file asked for by its own path is only removed: the
     // tracked files that status lists below its name are not touched.
-    const named = entriesToDiscard(
-      paths,
-      parseGitStatusPorcelainZ(status.output).entries,
-    ).filter(({ rawStatus }) => body.untracked !== true || rawStatus === "??");
+    const listed = parseGitStatusPorcelainZ(status.output).entries;
+    const named = entriesToDiscard(paths, listed).filter(
+      ({ rawStatus }) => body.untracked !== true || rawStatus === "??",
+    );
     // Changes that are all staged stay as they are, and the answer says so.
     const staged = named
       .filter(({ rawStatus }) => isOnlyStaged(rawStatus))
       .map(({ path }) => path);
     const entries = named.filter(({ rawStatus }) => !isOnlyStaged(rawStatus));
-    if (staged.length > 0 && entries.length === 0) {
-      return c.json({ error: "Discard refused", ...onlyStagedRefusal(staged) }, 409);
-    }
     for (const { rawStatus, path } of entries) {
       (rawStatus === "??" ? untracked : tracked).push(path);
     }
@@ -23002,10 +22999,15 @@ export function createWebApp(
         {
           tracked: entries.filter(({ rawStatus }) => rawStatus !== "??"),
           untracked,
+          requested: paths,
+          listed,
         },
       );
     } catch (err) {
       return fsErrorResponse(c, err, "Discard refused");
+    }
+    if (!refusal && staged.length > 0 && entries.length === 0) {
+      refusal = onlyStagedRefusal(staged);
     }
     // The same for a repository deeper in an untracked folder. Git itself is
     // asked, in one call, however many folders there are.
@@ -23025,10 +23027,10 @@ export function createWebApp(
           400,
         );
       }
-      const listed = parseGitStatusPorcelainZ(inside.output).entries.map(({ path }) => path);
+      const files = parseGitStatusPorcelainZ(inside.output).entries.map(({ path }) => path);
       try {
-        const bare = await bareRepositories(fx, g.git.root, g.git.reldir, listed);
-        refusal = repositoryInside(folders, [...listed, ...bare]);
+        const bare = await bareRepositories(fx, g.git.root, g.git.reldir, files);
+        refusal = repositoryInside(folders, [...files, ...bare]);
       } catch (err) {
         return fsErrorResponse(c, err, "Discard refused");
       }
