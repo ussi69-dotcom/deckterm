@@ -4549,15 +4549,26 @@ class GitManager {
       );
       const data = await res.json();
 
-      if (data.error) {
-        return;
+      // The list from before stays, and the panel's line says why.
+      if (!res.ok || data.error || !Array.isArray(data.branches)) {
+        const error =
+          res.ok && !data.error
+            ? "The server's answer could not be read."
+            : formatGitError(data, "The branches could not be read", res.status);
+        this.showCommitStatus(error, "error");
+        return { ok: false, error };
       }
 
-      this.state.branches.list = data.branches || [];
+      this.showCommitStatus("");
+      this.state.branches.list = data.branches;
       this.state.branches.current = data.current || this.state.branches.current;
       this.renderBranches();
+      return { ok: true };
     } catch (err) {
       console.error("Load branches error:", err);
+      const error = "The branches could not be read: network error";
+      this.showCommitStatus(error, "error");
+      return { ok: false, error };
     }
   }
 

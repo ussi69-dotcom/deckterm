@@ -825,6 +825,26 @@ test("every action of the view shows the sentence of its failure, and the next o
   expect(statusEl.textContent).toBe("");
 });
 
+test("opening the Branches section says why the branches could not be read", async () => {
+  const gm = makeFakeGm();
+  const { ctl, container } = makeScmController({ gm });
+  ctl.mount(container);
+  const statusEl = makeFakeEl();
+  ctl.root._subs[".ide-scm-commit-status"] = statusEl;
+  const header = { dataset: { section: "branches" } };
+  const press = () => ctl.onSectionsClick({ target: { closest: (sel) => (sel === ".ide-scm-section-header" ? header : null) } });
+  const settle = () => new Promise((r) => setTimeout(r, 0));
+  gm.loadBranches = async () => ({ ok: false, error: "Git branch failed: fatal: bad ref" });
+  press();
+  await settle();
+  expect([ctl.collapsed.branches, statusEl.textContent]).toEqual([false, "Git branch failed: fatal: bad ref"]);
+  press(); // closed again
+  gm.loadBranches = async () => ({ ok: true });
+  press();
+  await settle();
+  expect(statusEl.textContent).toBe("");
+});
+
 test("an action that worked leaves the sentence of another one that failed meanwhile", async () => {
   const gm = makeFakeGm();
   const { ctl, container } = makeScmController({ gm });

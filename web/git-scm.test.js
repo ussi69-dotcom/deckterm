@@ -1151,6 +1151,7 @@ test("app.js: the sentence of every discard refusal is shown in the panel and ha
 function gitActionPanel() {
   const { formatGitError } = require("./git-error.js");
   const text = [
+    "  async loadBranches() {",
     "  async switchBranch(branch) {",
     "  async syncAction(op) {",
     "  async stashPush() {",
@@ -1201,6 +1202,7 @@ function gitActionPanel() {
       page.refreshes += 1;
     },
     renderSyncState() {},
+    renderBranches() {},
     toggleBranches() {},
     showListedSelectionDiff() {},
   });
@@ -1258,6 +1260,30 @@ test("app.js: every action hands its caller the sentence the Git panel shows, al
   // Without the Git actions on this server the same sentence goes both ways.
   page.window.AccessDenied = { describeUnavailableSurface: () => ({ text: "Not here." }) };
   expect(await page.git.syncAction("pull")).toEqual({ ok: false, error: "Not here." });
+});
+
+test("app.js: a list of branches that could not be read says why and keeps the old one", async () => {
+  const page = gitActionPanel();
+  const { git, line } = page;
+  git.state.branches.list = ["main", "old"];
+  const lost = () => {
+    throw new TypeError("Failed to fetch");
+  };
+  for (const [answer, error] of [
+    [() => ({ error: "Git branch failed", message: "fatal: bad ref" }), "Git branch failed: fatal: bad ref"],
+    [() => ({ error: "Not a git repository", reason: "not_a_repository" }), "Not a git repository"],
+    [() => ({}), "The server's answer could not be read."],
+    [lost, "The branches could not be read: network error"],
+  ]) {
+    page.answer = answer;
+    line.textContent = "";
+    expect(await git.loadBranches()).toEqual({ ok: false, error });
+    expect([line.textContent, line.className]).toEqual([error, "git-commit-status error"]);
+    expect(git.state.branches).toEqual({ current: "main", list: ["main", "old"] });
+  }
+  page.answer = () => ({ branches: ["main", "new"] });
+  expect(await git.loadBranches()).toEqual({ ok: true });
+  expect([line.textContent, git.state.branches.list]).toEqual(["", ["main", "new"]]);
 });
 
 test("app.js: a discard that failed or got no answer reads the status again and keeps its sentence", async () => {

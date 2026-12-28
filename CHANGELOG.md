@@ -22,6 +22,7 @@ release candidate.
 
 - Git panel: in the history of a file with more than 50 commits, the oldest commit in the list shows what it changed. Before, it showed the whole file as added.
 - IDE mode: after a reload, a diff tab stays open and says why when one side of the file could not be read, for example because it is not on the server's disk. Before, the tab was gone without a word.
+- Git panel and IDE Source Control: when the list of branches cannot be read, the view says why and keeps the list it had. Before, nothing was shown.
 
 ## [1.0.0-rc.24] - 2026-12-29
 

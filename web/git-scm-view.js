@@ -1119,7 +1119,7 @@ class GitScmViewController {
       } else if (section === "branches") {
         this.collapsed.branches = !this.collapsed.branches;
         if (!this.collapsed.branches)
-          void gm.loadBranches?.().then(() => this.render());
+          void this.runAction(gm.loadBranches?.());
         else this.render();
       } else if (section === "stashes") {
         this.collapsed.stashes = !this.collapsed.stashes;
