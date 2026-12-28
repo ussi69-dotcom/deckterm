@@ -5,8 +5,8 @@
     "": {
       "name": "web-terminal",
       "dependencies": {
-        "@hono/cloudflare-access": "0.4.1",
-        "hono": "4.13.27",
+        "@hono/cloudflare-access": "0.4.2",
+        "hono": "4.13.28",
         "oauth4webapi": "3.8.9",
         "web-push": "3.6.7",
       },
@@ -82,7 +82,7 @@
 
     "@fontsource/jetbrains-mono": ["@fontsource/jetbrains-mono@5.3.1", "", {}, "sha512-3OfoLKmS/+uhTMWUhJRlrzkw/1L0fFQ76nMa6KEa4XooF2vI1h8kFIf2G7LOt9GMiYnXWHBfFKwDjrpjqy/5bQ=="],
 
-    "@hono/cloudflare-access": ["@hono/cloudflare-access@0.4.1", "", { "peerDependencies": { "hono": ">=4.0.0" } }, "sha512-l7oMt2NkyNxLn9gAr/lZD2/CIf0TquVagUTTS489P4sLUyTo1qiwCpgp5+FQ+Qa85KntaogMF8d8NorT9ilU/g=="],
+    "@hono/cloudflare-access": ["@hono/cloudflare-access@0.4.2", "", { "peerDependencies": { "hono": ">=4.0.0" } }, "sha512-v16N0axj4XFBj7JwF+BRNqQg+mBVkk6uq/KbERA/r4DcIeWdMtXFOAhtKGRpw9/4q/CEnWyFer+x4i03SfOYFg=="],
 
     "@lezer/common": ["@lezer/common@1.5.2", "", {}, "sha512-sxQE460fPZyU3sdc8lafxiPwJHBzZRy/udNFynGQky1SePYBdhkBl1kOagA9uT3pxR8K09bOrmTUqA9wb/PjSQ=="],
 
@@ -188,7 +188,7 @@
 
     "highlight.js": ["highlight.js@11.12.0", "", {}, "sha512-nbfWpyRMcMrPMmDwJB+dhX/eiaPKtc2RB+0QZskqJ3WjRA/FDS0e9hZrx8EC/lbEv8gXy98FcDbNa/dspAaJMg=="],
 
-    "hono": ["hono@4.13.27", "", {}, "sha512-5C6wX4P3eIpQpE7bLNu5ED904q9OrKPP4DkXBlu/PAW20332ttTi/bbZF9j5PC60g7jkSxe6BOzkB6XLciq2mQ=="],
+    "hono": ["hono@4.13.28", "", {}, "sha512-LasKPaq2ZPkVTAOZj374th7lD1UXJx3Pl6dBmGzMi1KAoLd9JIiRABP8mlA3oKKF5JQmVD3EtBMUjVY6CtCwtw=="],
 
     "http_ece": ["http_ece@1.2.0", "", {}, "sha512-JrF8SSLVmcvc5NducxgyOrKXe3EsyHMgBFgSaIUGmArKe+rwr0uphRkRXvwiom3I+fpIfoItveHrfudL8/rxuA=="],
 
