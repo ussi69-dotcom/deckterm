@@ -1237,12 +1237,14 @@ test("projectRoot is the hardened git top level of an allowed cwd", async () => 
   const h = projectRootHarness({ "/w/app/src": "/w/app" });
   expect(await h.detect("/w/app/src")).toBe("/w/app");
   expect(h.calls).toHaveLength(1);
-  // hardenGitInvocation: fsmonitor and hooks off, no optional locks.
+  // hardenGitInvocation: fsmonitor, hooks and signature checks off, no optional locks.
   expect(h.calls[0].args).toEqual([
     "-c",
     "core.fsmonitor=false",
     "-c",
     "core.hooksPath=/dev/null",
+    "-c",
+    "log.showSignature=false",
     "rev-parse",
     "--show-toplevel",
   ]);

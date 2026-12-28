@@ -3,16 +3,18 @@
 //
 // A repository's own .git/config can name programs git runs during a plain
 // read — core.fsmonitor, hooks (post-index-change fires when `git status`
-// refreshes the index), external diff / textconv drivers. The git panel and
-// the live-cwd follow run these reads in whatever directory a terminal
-// enters, so an extracted archive with a hostile .git/config must not get
-// code execution from them. This mirrors the broker's fixed git profile
+// refreshes the index), external diff / textconv drivers, and the signature
+// program that log.showSignature has git start for every signed commit of a
+// history, a shown commit or the stash list. The git panel and the live-cwd
+// follow run these reads in whatever directory a terminal enters, so an
+// extracted archive with a hostile .git/config must not get code execution
+// from them. This mirrors the broker's fixed git profile
 // (scripts/broker/deckterm-broker build_git_argv), which already applies the
 // same -c options to every brokered git call.
 //
-// Writes (commit, push, pull, fetch, checkout, add, …) are left alone: users
-// rely on their hooks there. Clean/smudge filter drivers can still run during
-// status; the frontend only refreshes git while the panel is visible.
+// Writes (commit, push, pull, fetch, checkout, add, stash push, …) are left
+// alone: users rely on their hooks there. Clean/smudge filter drivers can still
+// run during status; the frontend only refreshes git while the panel is visible.
 
 const READ_ONLY_GIT_SUBCOMMANDS = new Set([
   "status",
@@ -35,17 +37,21 @@ const READ_ONLY_GIT_CONFIG = [
   "core.fsmonitor=false",
   "-c",
   "core.hooksPath=/dev/null",
+  "-c",
+  "log.showSignature=false",
 ];
 
 export function isReadOnlyGitInvocation(args: string[]): boolean {
+  // Of stash only the list is a read (a log underneath).
+  if (args[0] === "stash") return args[1] === "list";
   return READ_ONLY_GIT_SUBCOMMANDS.has(args[0] ?? "");
 }
 
 /**
  * The argv (after `git`) and extra env for one legacy git run. Read-only
- * subcommands get fsmonitor and hooks disabled, external diff / textconv
- * drivers off, and GIT_OPTIONAL_LOCKS=0 (no opportunistic index write);
- * everything else is returned unchanged.
+ * subcommands get fsmonitor, hooks and signature checks disabled, external
+ * diff / textconv drivers off, and GIT_OPTIONAL_LOCKS=0 (no opportunistic
+ * index write); everything else is returned unchanged.
  */
 export function hardenGitInvocation(args: string[]): {
   argv: string[];

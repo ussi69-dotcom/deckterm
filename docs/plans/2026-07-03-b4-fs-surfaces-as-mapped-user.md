@@ -240,7 +240,7 @@ resolves **inside** the granted root — so a `.git` above the grant can't be di
 **Hardening env (fixed, per D-B4-6):** `GIT_CONFIG_GLOBAL=/dev/null
 GIT_CONFIG_SYSTEM=/dev/null GIT_TERMINAL_PROMPT=0 GIT_OPTIONAL_LOCKS=0 GIT_LITERAL_PATHSPECS=1
 GIT_CEILING_DIRECTORIES=<parent-of-root> HOME=<user home>`; base argv carries `-c core.pager=cat
--c core.fsmonitor=false -c core.hooksPath=/dev/null`, and `diff`/`show` add `--no-ext-diff
+-c core.fsmonitor=false -c core.hooksPath=/dev/null -c log.showSignature=false`, and `diff`/`show` add `--no-ext-diff
 --no-textconv`. `GIT_LITERAL_PATHSPECS=1` neutralizes `:(top)`/`:/`/`:(glob)` pathspec magic
 (Codex #3), so a relpath operand can only ever mean a literal path under cwd. **Ceiling is the
 root's PARENT** (S2 Codex #1) — a `.git` at the granted root is still discovered, but discovery

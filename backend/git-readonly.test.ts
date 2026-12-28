@@ -11,6 +11,7 @@ import {
   isReadOnlyGitInvocation,
   gitPathInSubmoduleMessage,
 } from "./git-readonly";
+import { makeHostileGitRepo, type HostileGitRepo } from "./test-support/hostile-git-repo";
 
 describe("hardenGitInvocation", () => {
   test("read-only subcommands get fsmonitor/hooks off and no optional locks", () => {
@@ -20,6 +21,8 @@ describe("hardenGitInvocation", () => {
       "core.fsmonitor=false",
       "-c",
       "core.hooksPath=/dev/null",
+      "-c",
+      "log.showSignature=false",
       "status",
       "--porcelain",
       "-uall",
@@ -29,6 +32,7 @@ describe("hardenGitInvocation", () => {
     for (const sub of ["log", "ls-files", "diff-tree", "rev-parse", "check-ignore"]) {
       expect(isReadOnlyGitInvocation([sub])).toBe(true);
     }
+    expect(isReadOnlyGitInvocation(["stash", "list", "--format=%gd%x09%s"])).toBe(true);
   });
 
   test("diff and show also disable external diff and textconv drivers", () => {
@@ -39,6 +43,8 @@ describe("hardenGitInvocation", () => {
       "core.fsmonitor=false",
       "-c",
       "core.hooksPath=/dev/null",
+      "-c",
+      "log.showSignature=false",
       "diff",
       "--no-ext-diff",
       "--no-textconv",
@@ -52,6 +58,8 @@ describe("hardenGitInvocation", () => {
       "core.fsmonitor=false",
       "-c",
       "core.hooksPath=/dev/null",
+      "-c",
+      "log.showSignature=false",
       "show",
       "--no-ext-diff",
       "--no-textconv",
@@ -69,6 +77,9 @@ describe("hardenGitInvocation", () => {
       ["add", "--", "a"],
       ["checkout", "main", "--"],
       ["stash", "push"],
+      ["stash", "pop", "stash@{0}"],
+      ["stash", "apply", "stash@{0}"],
+      ["stash", "drop", "stash@{0}"],
     ]) {
       const out = hardenGitInvocation(args);
       expect(out.argv).toEqual(args);
@@ -146,6 +157,40 @@ describe("hardened git status in a hostile repository", () => {
       expect(existsSync(marker)).toBe(false);
     },
   );
+});
+
+// The exact arguments of the server's reads (server.ts) in a repository that
+// asks git to check signatures with a program of its own.
+describe("hardened git reads in a repository that asks for signature checks", () => {
+  let hostile: HostileGitRepo;
+
+  beforeAll(() => {
+    if (!GIT_AVAILABLE) return;
+    hostile = makeHostileGitRepo();
+  });
+
+  afterAll(() => hostile?.remove());
+
+  const READS: [string, string[], string][] = [
+    [
+      "the history",
+      ["log", "--max-count=50", "--format=%h|%H|%s|%an|%aI", "--graph", "--"],
+      "|first|",
+    ],
+    ["a commit's diff", ["show", "--format=", "--color=never", "main"], "+one"],
+    ["the stash list", ["stash", "list", "--format=%gd%x09%s"], "stash@{0}\t"],
+  ];
+  for (const [name, args, expected] of READS) {
+    test.skipIf(!GIT_AVAILABLE)(`${name}: the repository's program is not started`, () => {
+      // As it is, git does start it: the repository really asks for it.
+      expect(hostile.probe(args).started).toBe(true);
+      const { argv, env } = hardenGitInvocation(args);
+      const res = hostile.probe(argv, env);
+      expect(res.started).toBe(false);
+      expect(res.code).toBe(0);
+      expect(res.output).toContain(expected);
+    });
+  }
 });
 
 // The top folder comes from git's own output, and a repository's own

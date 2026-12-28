@@ -1087,13 +1087,14 @@ def build_git_argv(git_path, operands):
     sub = operands[0]
     rest = operands[1:]
     # Fixed hardening -c options prepended by the broker (B4 §3, D-B4-6): pager,
-    # fsmonitor, and hooks can execute commands from repo-local config; neutralize
-    # them. GIT_CONFIG_*, CEILING, and LITERAL_PATHSPECS are set via env in
-    # build_git_env(). External diff / textconv drivers are killed per-subcommand
-    # below with --no-ext-diff / --no-textconv (Codex S2 #2). Note: this bounds
+    # fsmonitor, hooks, and the signature program that log.showSignature starts
+    # (log, show, stash list) can execute commands from repo-local config;
+    # neutralize them. GIT_CONFIG_*, CEILING, and LITERAL_PATHSPECS are set via
+    # env in build_git_env(). External diff / textconv drivers are killed
+    # per-subcommand below with --no-ext-diff / --no-textconv (Codex S2 #2). Note: this bounds
     # git's execution surface but is UID containment, not a chroot — see §3.4.
     base = [git_path, "-c", "core.pager=cat", "-c", "core.fsmonitor=false",
-            "-c", "core.hooksPath=/dev/null"]
+            "-c", "core.hooksPath=/dev/null", "-c", "log.showSignature=false"]
 
     def out(args):
         return base + args

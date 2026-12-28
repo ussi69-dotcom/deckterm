@@ -1,5 +1,6 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { join } from "node:path";
+import { makeHostileGitRepo, type HostileGitRepo } from "./test-support/hostile-git-repo";
 
 /**
  * B4-S2 broker git/search SCHEMA tests. These exercise the broker's pure argv
@@ -235,7 +236,7 @@ describe("broker git/search schema — accepts canonical route argv", () => {
         expect(argv[0]).toBe("/usr/bin/grep");
         expect(argv).toContain("--exclude-dir=.git");
       } else {
-        expect(argv.slice(0, 7)).toEqual([
+        expect(argv.slice(0, 9)).toEqual([
           "/usr/bin/git",
           "-c",
           "core.pager=cat",
@@ -243,10 +244,12 @@ describe("broker git/search schema — accepts canonical route argv", () => {
           "core.fsmonitor=false",
           "-c",
           "core.hooksPath=/dev/null",
+          "-c",
+          "log.showSignature=false",
         ]);
         // A caller-supplied -c can never appear (schema rebuilds argv).
         const callerC = argv
-          .slice(7)
+          .slice(9)
           .some((a, idx, arr) => a === "-c" && arr[idx - 1] !== undefined);
         expect(callerC).toBe(false);
       }
@@ -279,8 +282,8 @@ describe("broker git schema — rev-parse forms are rebuilt as fixed tokens", ()
     ],
   ]);
   test("each accepted form reaches git exactly as asked", () => {
-    expect(res.top?.argv?.slice(7)).toEqual(["rev-parse", "--show-toplevel"]);
-    expect(res.top_form?.argv?.slice(7)).toEqual([
+    expect(res.top?.argv?.slice(9)).toEqual(["rev-parse", "--show-toplevel"]);
+    expect(res.top_form?.argv?.slice(9)).toEqual([
       "rev-parse",
       "--is-inside-work-tree",
       "--show-toplevel",
@@ -289,3 +292,34 @@ describe("broker git schema — rev-parse forms are rebuilt as fixed tokens", ()
     ]);
   });
 });
+
+// The argument lists the helper builds, run by git (as this account) in a
+// repository that asks git to check signatures with a program of its own.
+describe.skipIf(!Bun.which("git"))(
+  "broker git schema — a repository's signature program is not started",
+  () => {
+    const READS: Case[] = [
+      ["log", "git", ["log", "--max-count=50", "--format=%h|%H|%s|%an|%aI", "--graph", "--"]],
+      ["show_commit", "git", ["show", "--format=", "--color=never", "main"]],
+      ["stash_list", "git", ["stash", "list", "--format=%gd%x09%s"]],
+    ];
+    const res = runMatrix(READS);
+    let hostile: HostileGitRepo;
+
+    beforeAll(() => {
+      hostile = makeHostileGitRepo();
+    });
+
+    afterAll(() => hostile?.remove());
+
+    for (const [name, , args] of READS) {
+      test(name, () => {
+        expect(hostile.probe(args).started).toBe(true);
+        const run = hostile.probe(res[name]!.argv!.slice(1));
+        expect(run.started).toBe(false);
+        expect(run.code).toBe(0);
+        expect(run.output).not.toBe("");
+      });
+    }
+  },
+);
