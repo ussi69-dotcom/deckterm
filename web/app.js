@@ -14840,6 +14840,8 @@ class TerminalManager {
   }
 
   async switchGitBranchFromPalette(cwd, branch) {
+    // A palette that was open when the account was turned off has old rows.
+    if (window.AccessDenied?.callerAccountOff?.()) return this.explainAccountOff();
     const nextCwd = String(cwd || "").trim();
     const nextBranch = String(branch || "").trim();
     if (!nextCwd || !nextBranch) return;

@@ -893,7 +893,7 @@ test("nothing the person presses sends a request while the account is turned off
     let explained = 0;
     const SessionActions = require("./session-actions.js");
     const AgentOverview = require("./agent-overview.js");
-    const git = { show: async () => void asked.push("GET /api/git/status"), hide() {} };
+    const git = { show: async () => void asked.push("GET /api/git/status"), hide() {}, state: { cwd: "/other" } };
     const page = buildMethods(
       [
         "scheduleTerminalClose",
@@ -907,6 +907,7 @@ test("nothing the person presses sends a request while the account is turned off
         "undoRecentSessionClose",
         "openSettings",
         "openFileExplorer",
+        "switchGitBranchFromPalette",
       ],
       {
         window: { AccessDenied, SessionActions, AgentOverview, gitManager: git },
@@ -949,6 +950,7 @@ test("nothing the person presses sends a request while the account is turned off
     page.createTerminal = async () => void asked.push("create");
     page.estimateInitialTerminalSize = () => ({ cols: 80, rows: 24 });
     page.isIdeModeActive = () => true;
+    page.commandPaletteGitCache = new Map();
     page.editorTabs = { openSettings: () => asked.push("Settings") };
     page.getActiveWorkspaceContext = () => ({ workspaceId: "ws-1", cwd: "/x" });
     page.isWindowedSurfaces = () => false;
@@ -971,6 +973,7 @@ test("nothing the person presses sends a request while the account is turned off
       Settings: () => page.openSettings(),
       Files: () => page.openFileExplorer(),
       Git: () => page.openGitPanel(),
+      "a branch in an open command palette": () => page.switchGitBranchFromPalette("/x", "next"),
       "the close of a tab": () => page.scheduleTerminalClose("t1", { label: "proj", canUndo: true }),
     };
     for (const [name, press] of Object.entries(presses)) {
