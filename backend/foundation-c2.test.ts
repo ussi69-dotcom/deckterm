@@ -1,8 +1,19 @@
 import { ApiRequest as Request } from "./test-support/api-request";
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  readlink,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import { basename, join } from "node:path";
 import { forbiddenRootDetail } from "./forbidden-root";
 import {
   bootstrapFirstAdmin,
@@ -186,7 +197,6 @@ test("C2-1c: a read says 'missing' only for a name that is not there below a fol
     [at("gone.txt"), true],
     [at("folder", "gone.txt"), true],
     [at("link-inside", "gone.txt"), true],
-    [join(outside, "link-back", "gone.txt"), false],
     // The folder is gone as well, or the one above it.
     [at("no-folder", "gone.txt"), true],
     [at("no-folder", "deep", "gone.txt"), true],
@@ -201,6 +211,9 @@ test("C2-1c: a read says 'missing' only for a name that is not there below a fol
     [join(outside, "there.txt"), false],
     [join(outside, "gone.txt"), false],
     [join(outside, "no-folder", "gone.txt"), false],
+    // A link outside the allowed roots is not looked at, wherever it leads.
+    [join(outside, "link-back"), false],
+    [join(outside, "link-back", "gone.txt"), false],
     [at("link-to-file"), false],
     [at("link-outside", "there.txt"), false],
     [at("link-outside", "gone.txt"), true],
@@ -240,6 +253,140 @@ test.skipIf(process.getuid?.() === 0)(
     }
   },
 );
+
+// One request, with its whole answer as it was sent.
+async function send(method: string, route: string, body?: unknown) {
+  const form = body instanceof FormData;
+  const res = await app.fetch(
+    new Request(`http://deckterm.test${route}`, {
+      method,
+      ...(form ? { body } : {}),
+      ...(body && !form
+        ? { headers: { "content-type": "application/json" }, body: JSON.stringify(body) }
+        : {}),
+    }),
+  );
+  return { status: res.status, body: await res.text() };
+}
+
+// What every route that takes a path answers for this one.
+async function answersFor(path: string) {
+  const asked = encodeURIComponent(path);
+  const upload = new FormData();
+  upload.append("file", new Blob(["new"]), "new.txt");
+  return {
+    read: await send("GET", `/api/files/content?path=${asked}`),
+    download: await send("GET", `/api/files/download?path=${asked}`),
+    remove: await send("DELETE", `/api/files?path=${asked}`),
+    save: await send("PUT", "/api/files/content", { path, content: "new" }),
+    create: await send("PUT", "/api/files/content", { path, content: "new", createOnly: true }),
+    folder: await send("POST", `/api/files/mkdir?path=${asked}`),
+    renameTo: await send("POST", "/api/files/rename", { from: join(allowedRoot, "hello.txt"), to: path }),
+    renameFrom: await send("POST", "/api/files/rename", { from: path, to: join(allowedRoot, "moved.txt") }),
+    tree: await send("GET", `/api/files/tree?cwd=${asked}`),
+    search: await send("POST", "/api/files/search", { cwd: path, query: "there" }),
+    replace: await send("POST", "/api/files/replace", { cwd: path, query: "there", replacement: "x", preview: true }),
+    upload: await send("POST", `/api/files/upload?path=${asked}`, upload),
+    trash: await send("GET", `/api/files/trash?path=${asked}`),
+    git: await send("GET", `/api/git/status?cwd=${asked}`),
+    task: await send("POST", "/api/tasks", { title: "t", description: "d", projectRoot: path }),
+  };
+}
+
+// Every entry of a folder with what is in it, links as links.
+async function entriesOf(folder: string): Promise<string[]> {
+  const out: string[] = [];
+  for (const name of (await readdir(folder)).sort()) {
+    const path = join(folder, name);
+    const st = await lstat(path);
+    if (st.isDirectory()) {
+      out.push(`${path}/`, ...(await entriesOf(path)));
+    } else {
+      out.push(`${path}: ${st.isSymbolicLink() ? await readlink(path) : await readFile(path, "utf8")}`);
+    }
+  }
+  return out;
+}
+
+// Written out, not joined: join() would take the ".." away.
+test.each([
+  ["leads out of them", (probe: string, relative: string) => [probe, relative, `${probe}/a.txt`]],
+  [
+    "leads out of them and back",
+    (probe: string, relative: string, root: string) => [
+      `${probe}/../../${root}`,
+      `${relative}/../../${root}`,
+    ],
+  ],
+  [
+    "leads out of them and back to a name that is not there",
+    (probe: string, _relative: string, root: string) => [`${probe}/../../${root}/new`],
+  ],
+])("C2-1e: a path whose way leaves the allowed folders is refused the same way whatever is outside: a link that %s", async (_what, targets) => {
+  const link = join(allowedRoot, "leads-out");
+  const probe = join(outsideRoot, "probe");
+  const states = {
+    folder: async () => {
+      await mkdir(probe);
+      await writeFile(join(probe, "a.txt"), "there");
+    },
+    file: () => writeFile(probe, "there"),
+    nothing: async () => {},
+  };
+  for (const target of targets(probe, `../${basename(outsideRoot)}/probe`, basename(allowedRoot))) {
+    for (const path of [link, join(link, "a.txt"), join(link, "hello.txt"), join(link, "gone", "new.txt")]) {
+      const seen: Array<Awaited<ReturnType<typeof answersFor>>> = [];
+      for (const make of Object.values(states)) {
+        await make();
+        await symlink(target, link);
+        const before = [await entriesOf(allowedRoot), await entriesOf(outsideRoot)];
+        try {
+          seen.push(await answersFor(path));
+          expect([await entriesOf(allowedRoot), await entriesOf(outsideRoot)]).toEqual(before);
+        } finally {
+          await rm(link, { recursive: true, force: true });
+          await rm(probe, { recursive: true, force: true });
+          await rm(join(allowedRoot, "new"), { recursive: true, force: true });
+          await rm(join(allowedRoot, "moved.txt"), { recursive: true, force: true });
+          await writeFile(join(allowedRoot, "hello.txt"), "hi");
+        }
+      }
+      for (const answers of seen) {
+        for (const [route, { status }] of Object.entries(answers)) {
+          expect([route, status]).toEqual([route, 403]);
+        }
+      }
+    }
+  }
+}, 60_000);
+
+test("C2-1f: a link inside an allowed root to a place inside it works, whether something is there or not", async () => {
+  const folder = join(allowedRoot, "links");
+  const at = (name: string) => join(folder, name);
+  await mkdir(at("sub"), { recursive: true });
+  for (const target of [at("real.txt"), "real.txt", "sub/../real.txt", `../${basename(folder)}/real.txt`]) {
+    await writeFile(at("real.txt"), "real");
+    await symlink(target, at("link"));
+    const read = await send("GET", `/api/files/content?path=${encodeURIComponent(at("link"))}`);
+    expect(read.status).toBe(200);
+    expect(JSON.parse(read.body)).toMatchObject({ path: at("real.txt"), content: "real" });
+    // A save goes to the file the link leads to, and the link stays.
+    const save = await send("PUT", "/api/files/content", { path: at("link"), content: "saved" });
+    expect(JSON.parse(save.body)).toMatchObject({ ok: true, path: at("real.txt") });
+    expect(await readFile(at("real.txt"), "utf8")).toBe("saved");
+    expect(await readlink(at("link"))).toBe(target);
+
+    // The target is gone: the read is refused, and a save puts the file in the
+    // place of the link; the link's target is not created.
+    await rm(at("real.txt"));
+    expect(await refusedRead(at("link"))).toEqual(refusal(at("link"), true));
+    const over = await send("PUT", "/api/files/content", { path: at("link"), content: "new" });
+    expect(JSON.parse(over.body)).toMatchObject({ ok: true, path: at("link") });
+    expect((await lstat(at("link"))).isFile()).toBe(true);
+    expect(await readdir(folder)).toEqual(["link", "sub"]);
+    await rm(at("link"));
+  }
+});
 
 test("C2-2: task create with a forbidden root is denied and writes a foundation audit deny row", async () => {
   const res = await app.fetch(

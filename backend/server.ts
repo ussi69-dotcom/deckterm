@@ -762,6 +762,9 @@ import {
 import {
   forbiddenRootDetail,
   rejectedPathMayBeMissing,
+  type AllowedRoot,
+  type PathWay,
+  followPathWay,
 } from "./forbidden-root";
 import {
   buildOperatorAttachArgv,
@@ -4295,7 +4298,7 @@ function debug(...args: unknown[]) {
   if (DEBUG) console.log("[web-terminal]", ...args);
 }
 
-let allowedRealRootsCache: string[] | null = null;
+let allowedRootsCache: AllowedRoot[] | null = null;
 let foundationStatePromise: Promise<FoundationState> | null = null;
 
 function isFoundationLegacyBypassEnabled(): boolean {
@@ -5671,22 +5674,34 @@ async function requireTerminalSessionAccess({
   return { ok: true, ownerId };
 }
 
-async function getAllowedRealRoots(): Promise<string[]> {
-  if (allowedRealRootsCache) return allowedRealRootsCache;
+// The allowed roots that exist, each as it is set and with its links resolved.
+async function getAllowedRoots(): Promise<AllowedRoot[]> {
+  if (allowedRootsCache) return allowedRootsCache;
   const fs = await import("fs/promises");
-  const roots: string[] = [];
+  const roots: AllowedRoot[] = [];
   for (const root of ALLOWED_FILESYSTEM_ROOTS) {
     try {
-      roots.push(await fs.realpath(root));
+      roots.push({ configured: resolve(root), real: await fs.realpath(root) });
     } catch {
       debug("Skipping non-existent allowed root:", root);
     }
   }
   if (roots.length === 0) {
-    roots.push(DEFAULT_ALLOWED_ROOT);
+    roots.push({ configured: DEFAULT_ALLOWED_ROOT, real: DEFAULT_ALLOWED_ROOT });
   }
-  allowedRealRootsCache = roots;
+  allowedRootsCache = roots;
   return roots;
+}
+
+async function getAllowedRealRoots(): Promise<string[]> {
+  return (await getAllowedRoots()).map((root) => root.real);
+}
+
+// Where a path leads, and whether its way stays in the allowed roots
+// (forbidden-root.ts). Asked before anything else looks at the path, so that
+// no answer depends on what is outside the roots.
+async function wayOfPath(path: string): Promise<PathWay> {
+  return followPathWay(path, await getAllowedRoots());
 }
 
 function isWithinAllowedRoots(pathValue: string, roots: string[]): boolean {
@@ -5796,13 +5811,18 @@ async function resolveAllowedPath(
   if (!inputPath || isReservedTrashPath(inputPath)) return null;
   const fs = await import("fs/promises");
   const candidatePath = resolve(inputPath);
+  const way = await wayOfPath(candidatePath);
+  if (way.kind !== "place") return null;
   const roots = await getAllowedRealRoots();
   // DeckTerm's own state folder is never served, also inside an allowed root
   // (services/state-folder-guard.ts).
   const stateFolders = await getStateFolderPaths();
   try {
+    // The same place as the walk found, to the letter: realpath gives a name
+    // that is not UTF-8 back as another name.
     const realPath = await fs.realpath(candidatePath);
-    return !isReservedTrashPath(realPath) &&
+    return realPath === way.path &&
+      !isReservedTrashPath(realPath) &&
       isWithinAllowedRoots(realPath, roots) &&
       !isReservedStatePath(realPath, stateFolders, roots)
       ? realPath
