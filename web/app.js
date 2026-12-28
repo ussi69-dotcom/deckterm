@@ -5482,15 +5482,16 @@ class GitManager {
       const data = await res.json();
       if (data.error) {
         let error = formatGitError(data, "Discard failed");
-        // The row was of a list that is no longer right.
-        if (data.reason === "nothing_to_discard") {
+        // The row was of a list that is no longer right: it is read first.
+        const stale = data.reason === "nothing_to_discard";
+        if (stale) {
           await this.refresh();
           error += " The list was read again.";
         }
         this.showCommitStatus(error, "error");
         // Some files may be removed or restored already: the list is read
         // again, and the sentence does not wait for it.
-        void this.refresh();
+        if (!stale) void this.refresh();
         return { ok: false, error };
       }
       this.showCommitStatus("");
