@@ -969,6 +969,22 @@ class GitScmViewController {
     }
   }
 
+  // Runs an action of the GitManager and shows what it hands back, { ok, error? }:
+  // the sentence of a failure (the Git panel's own status line is hidden here), or
+  // an empty line once it has worked. Nothing handed back (the person answered no)
+  // leaves the line as it is, and so does a success when the line changed meanwhile.
+  async runAction(action, done = () => this.render()) {
+    const line = () => this.q(".ide-scm-commit-status");
+    const before = line()?.textContent;
+    const result = await action;
+    const statusEl = line();
+    if (statusEl && result && !result.ok) statusEl.textContent = result.error;
+    else if (statusEl && result && statusEl.textContent === before) {
+      statusEl.textContent = "";
+    }
+    done();
+  }
+
   onAction(action) {
     const gm = this.gitManager;
     if (!gm) return;
@@ -979,10 +995,10 @@ class GitScmViewController {
       case "pull":
       case "push":
       case "fetch":
-        void gm.syncAction?.(action).then(() => this.render());
+        void this.runAction(gm.syncAction?.(action));
         break;
       case "stash":
-        void gm.stashPush?.().then(() => this.render());
+        void this.runAction(gm.stashPush?.());
         break;
     }
   }
@@ -1024,12 +1040,12 @@ class GitScmViewController {
       const group = groupBtn.dataset.group;
       const files = gm.state?.files?.[group] || [];
       if (files.length === 0) return;
-      void gm
-        .stagePaths?.(
+      void this.runAction(
+        gm.stagePaths?.(
           files.map((f) => f.path),
           groupBtn.dataset.groupAction === "unstage-all",
-        )
-        .then(() => this.render());
+        ),
+      );
       return;
     }
 
@@ -1043,20 +1059,13 @@ class GitScmViewController {
       const action = fileAction.dataset.fileAction;
       if (action === "stage") {
         const staged = sectionKey === "staged";
-        void gm.toggleStage?.(path, staged).then(() => this.render());
+        void this.runAction(gm.toggleStage?.(path, staged));
       } else if (action === "discard") {
         // Discard the resolved file object (it carries the status letter so
         // discardFile picks delete-vs-revert correctly). If the file is no
         // longer in the model, no-op rather than mis-classify a bare path.
         const file = this.findFile(gm, path, sectionKey);
-        if (file) {
-          void gm.discardFile?.(file).then((result) => {
-            // The Git panel's status line is hidden here.
-            const statusEl = this.q(".ide-scm-commit-status");
-            if (statusEl && result) statusEl.textContent = result.ok ? "" : result.error;
-            this.render();
-          });
-        }
+        if (file) void this.runAction(gm.discardFile?.(file));
       } else if (action === "open") {
         this.openFile(path);
       } else if (
@@ -1073,7 +1082,9 @@ class GitScmViewController {
             : action === "accept-incoming"
               ? "theirs"
               : "both";
-        void gm.resolveConflict?.(path, mode).then(() => this.refresh());
+        void this.runAction(gm.resolveConflict?.(path, mode), () =>
+          this.refresh(),
+        );
       }
       return;
     }
@@ -1119,9 +1130,7 @@ class GitScmViewController {
     // Branch switch.
     const branchItem = e.target.closest(".ide-scm-branch-item:not(.current)");
     if (branchItem) {
-      void gm
-        .switchBranch?.(branchItem.dataset.branch)
-        .then(() => this.render());
+      void this.runAction(gm.switchBranch?.(branchItem.dataset.branch));
       return;
     }
     // Stash actions.
@@ -1129,9 +1138,9 @@ class GitScmViewController {
     if (stashBtn) {
       const item = stashBtn.closest(".ide-scm-stash-item");
       const index = parseInt(item?.dataset.index, 10);
-      void gm
-        .stashAction?.(stashBtn.dataset.stashAction, index)
-        .then(() => this.render());
+      void this.runAction(
+        gm.stashAction?.(stashBtn.dataset.stashAction, index),
+      );
     }
   }
 

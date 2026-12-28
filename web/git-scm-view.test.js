@@ -777,6 +777,71 @@ test("a refused discard shows its sentence in the view, and the next one that wo
   expect(statusEl.textContent).toBe("");
 });
 
+test("every action of the view shows the sentence of its failure, and the next one that works clears it", async () => {
+  const gm = makeFakeGm({
+    files: { staged: [], changes: [{ path: "a.txt", status: "M" }], untracked: [] },
+  });
+  const { ctl, container } = makeScmController({ gm });
+  ctl.mount(container);
+  ctl.refresh = () => {};
+  const statusEl = makeFakeEl();
+  ctl.root._subs[".ide-scm-commit-status"] = statusEl;
+  const press = (parts) => ({ target: { closest: (sel) => parts[sel] ?? null }, stopPropagation() {} });
+  const row = (section) => ({ dataset: { path: "a.txt", section } });
+  const fileButton = (fileAction, section = "changes") => () =>
+    ctl.onTreeClick(press({ ".ide-scm-file": row(section), ".ide-scm-file-action": { dataset: { fileAction } } }));
+  const presses = [
+    ["syncAction", () => ctl.onAction("pull")],
+    ["syncAction", () => ctl.onAction("push")],
+    ["syncAction", () => ctl.onAction("fetch")],
+    ["stashPush", () => ctl.onAction("stash")],
+    ["stagePaths", () => ctl.onTreeClick(press({ ".ide-scm-group-action": { dataset: { group: "changes", groupAction: "stage-all" } } }))],
+    ["toggleStage", fileButton("stage")],
+    ["discardFile", fileButton("discard")],
+    ["resolveConflict", fileButton("accept-current", "merge")],
+    ["stashAction", () => ctl.onSectionsClick(press({
+      ".ide-scm-stash-action": { dataset: { stashAction: "pop" }, closest: () => ({ dataset: { index: "0" } }) },
+    }))],
+  ];
+  const settle = () => new Promise((r) => setTimeout(r, 0));
+  for (const [name, run] of presses) {
+    gm[name] = async () => ({ ok: false, error: `${name} failed` });
+    run();
+    await settle();
+    expect(statusEl.textContent).toBe(`${name} failed`);
+    gm[name] = async () => undefined; // answered with no
+    run();
+    await settle();
+    expect(statusEl.textContent).toBe(`${name} failed`);
+    gm[name] = async () => ({ ok: true });
+    run();
+    await settle();
+    expect([name, statusEl.textContent]).toEqual([name, ""]);
+  }
+  statusEl.textContent = "Stage failed";
+  gm.switchBranch = async () => ({ ok: true });
+  ctl.onSectionsClick(press({ ".ide-scm-branch-item:not(.current)": { dataset: { branch: "next" } } }));
+  await settle();
+  expect(statusEl.textContent).toBe("");
+});
+
+test("an action that worked leaves the sentence of another one that failed meanwhile", async () => {
+  const gm = makeFakeGm();
+  const { ctl, container } = makeScmController({ gm });
+  ctl.mount(container);
+  const statusEl = makeFakeEl();
+  ctl.root._subs[".ide-scm-commit-status"] = statusEl;
+  let finishPull;
+  gm.syncAction = (op) =>
+    op === "pull" ? new Promise((r) => (finishPull = r)) : Promise.resolve({ ok: false, error: "Push failed" });
+  ctl.onAction("pull");
+  ctl.onAction("push");
+  await new Promise((r) => setTimeout(r, 0));
+  finishPull({ ok: true });
+  await new Promise((r) => setTimeout(r, 0));
+  expect(statusEl.textContent).toBe("Push failed");
+});
+
 // ── Git UX pass: rows, keyboard, not-a-repository state ──────────────────────
 
 const scmHelpers = require("./git-scm.js");

@@ -4612,6 +4612,7 @@ class GitManager {
       // Refresh everything
       await this.refresh();
       this.toggleBranches(); // Hide branch list
+      return { ok: true };
     } catch (err) {
       console.error("Switch branch error:", err);
       window.terminalManager?.showRefusalNotice?.({
@@ -5241,6 +5242,9 @@ class GitManager {
     }
   }
 
+  // This and the panel's other actions below return { ok, error? } with the
+  // sentence of the status line, for the IDE Source Control view, which has a
+  // line of its own; nothing when nothing was done (the person answered no).
   async syncAction(op) {
     const btn = this.panel.querySelector(`#git-${op}-btn`);
     if (btn?.disabled) return;
@@ -5251,7 +5255,7 @@ class GitManager {
         window.AccessDenied?.describeUnavailableSurface?.("git")?.text;
       if (unavailable) {
         this.showCommitStatus(unavailable, "error");
-        return;
+        return { ok: false, error: unavailable };
       }
     }
     const menuItem = this.panel.querySelector(
@@ -5274,20 +5278,24 @@ class GitManager {
       });
       const data = await res.json();
       if (data.error) {
-        this.showCommitStatus(
-          formatGitError(data, `${op[0].toUpperCase()}${op.slice(1)} failed`),
-          "error",
+        const error = formatGitError(
+          data,
+          `${op[0].toUpperCase()}${op.slice(1)} failed`,
         );
-        return;
+        this.showCommitStatus(error, "error");
+        return { ok: false, error };
       }
       this.showCommitStatus(
         `${op[0].toUpperCase()}${op.slice(1)} done`,
         "success",
       );
       await this.refresh();
+      return { ok: true };
     } catch (err) {
       console.error(`Git ${op} error:`, err);
-      this.showCommitStatus(`${op} failed: network error`, "error");
+      const error = `${op} failed: network error`;
+      this.showCommitStatus(error, "error");
+      return { ok: false, error };
     } finally {
       if (btn) btn.disabled = false;
       if (menuItem) menuItem.disabled = false;
@@ -5313,13 +5321,18 @@ class GitManager {
       });
       const data = await res.json();
       if (data.error) {
-        this.showCommitStatus(formatGitError(data, "Stash failed"), "error");
-        return;
+        const error = formatGitError(data, "Stash failed");
+        this.showCommitStatus(error, "error");
+        return { ok: false, error };
       }
       this.showCommitStatus("Stashed", "success");
       await this.refresh();
+      return { ok: true };
     } catch (err) {
       console.error("Stash error:", err);
+      const error = "Stash failed: network error";
+      this.showCommitStatus(error, "error");
+      return { ok: false, error };
     }
   }
 
@@ -5342,13 +5355,18 @@ class GitManager {
       });
       const data = await res.json();
       if (data.error) {
-        this.showCommitStatus(formatGitError(data, "Stash failed"), "error");
-        return;
+        const error = formatGitError(data, "Stash failed");
+        this.showCommitStatus(error, "error");
+        return { ok: false, error };
       }
       this.showCommitStatus("");
       await this.refresh();
+      return { ok: true };
     } catch (err) {
       console.error("Stash action error:", err);
+      const error = "Stash failed: network error";
+      this.showCommitStatus(error, "error");
+      return { ok: false, error };
     }
   }
 
@@ -5393,6 +5411,7 @@ class GitManager {
     const seenTop = this.state.root;
     if (window.AccessDenied?.callerAccountOff?.())
       return window.terminalManager?.explainAccountOff?.();
+    const failed = unstage ? "Unstage failed" : "Stage failed";
     try {
       const cwd = this.state.cwd || this.currentCwd;
       const res = await fetch(unstage ? "/api/git/unstage" : "/api/git/stage", {
@@ -5402,23 +5421,23 @@ class GitManager {
       });
       const data = await res.json();
       if (data.error) {
-        this.showCommitStatus(
-          formatGitError(data, unstage ? "Unstage failed" : "Stage failed"),
-          "error",
-        );
+        const error = formatGitError(data, failed);
+        this.showCommitStatus(error, "error");
         if (isGitTopChanged(data)) await this.refresh();
-        return;
+        return { ok: false, error };
       }
       this.showCommitStatus("");
       await this.refresh();
       this.showListedSelectionDiff();
+      return { ok: true };
     } catch (err) {
       console.error("Stage paths error:", err);
+      const error = `${failed}: network error`;
+      this.showCommitStatus(error, "error");
+      return { ok: false, error };
     }
   }
 
-  // Returns { ok, error? } for the IDE Source Control view, which has a status
-  // line of its own; undefined when the person answered no.
   async discardFile(file) {
     // The top folder of the status this path was listed by, read here before
     // any wait: a status that arrives meanwhile must not change it (gitTopBody).
@@ -5467,7 +5486,10 @@ class GitManager {
       return { ok: true };
     } catch (err) {
       console.error("Discard error:", err);
+      const error = "Discard failed: network error";
+      this.showCommitStatus(error, "error");
       void this.refresh();
+      return { ok: false, error };
     }
   }
 
@@ -5499,11 +5521,12 @@ class GitManager {
       );
       const getData = await getRes.json().catch(() => ({}));
       if (!getRes.ok || typeof getData.content !== "string") {
-        this.showCommitStatus(
-          formatGitError(getData, "Could not read the conflicted file"),
-          "error",
+        const error = formatGitError(
+          getData,
+          "Could not read the conflicted file",
         );
-        return { ok: false, error: getData.error };
+        this.showCommitStatus(error, "error");
+        return { ok: false, error };
       }
 
       const resolver = window.MergeConflicts?.resolveConflicts;
@@ -5531,8 +5554,9 @@ class GitManager {
           putData?.reason === "mtime_conflict"
             ? "File changed on disk since it was opened — reload and try again"
             : "Failed to save the resolved file";
-        this.showCommitStatus(formatGitError(putData, fallback), "error");
-        return { ok: false, error: putData?.error };
+        const error = formatGitError(putData, fallback);
+        this.showCommitStatus(error, "error");
+        return { ok: false, error };
       }
 
       const stageRes = await fetch("/api/git/resolve-stage", {
@@ -5547,12 +5571,13 @@ class GitManager {
       });
       const stageData = await stageRes.json().catch(() => ({}));
       if (!stageRes.ok) {
-        this.showCommitStatus(
-          formatGitError(stageData, "Resolved file saved, but staging failed"),
-          "error",
+        const error = formatGitError(
+          stageData,
+          "Resolved file saved, but staging failed",
         );
+        this.showCommitStatus(error, "error");
         if (isGitTopChanged(stageData)) await this.refresh();
-        return { ok: false, error: stageData?.error };
+        return { ok: false, error };
       }
 
       this.showCommitStatus("Resolved", "success");
@@ -5563,8 +5588,9 @@ class GitManager {
       return { ok: true };
     } catch (err) {
       console.error("Resolve conflict error:", err);
-      this.showCommitStatus("Resolve failed: network error", "error");
-      return { ok: false, error: String(err) };
+      const error = "Resolve failed: network error";
+      this.showCommitStatus(error, "error");
+      return { ok: false, error };
     }
   }
 
@@ -6038,6 +6064,7 @@ class GitManager {
     const seenTop = this.state.root;
     if (window.AccessDenied?.callerAccountOff?.())
       return window.terminalManager?.explainAccountOff?.();
+    const failed = isCurrentlyStaged ? "Unstage failed" : "Stage failed";
     try {
       const cwd = this.state.cwd || this.currentCwd;
       const endpoint = isCurrentlyStaged
@@ -6058,23 +6085,22 @@ class GitManager {
       if (data.error) {
         console.error("Stage/unstage error:", data.error);
         // The same line stagePaths() shows, so a refused call says why.
-        this.showCommitStatus(
-          formatGitError(
-            data,
-            isCurrentlyStaged ? "Unstage failed" : "Stage failed",
-          ),
-          "error",
-        );
+        const error = formatGitError(data, failed);
+        this.showCommitStatus(error, "error");
         if (isGitTopChanged(data)) await this.refresh();
-        return;
+        return { ok: false, error };
       }
 
       this.showCommitStatus("");
       // Refresh file list
       await this.refresh();
       this.showListedSelectionDiff();
+      return { ok: true };
     } catch (err) {
       console.error("Toggle stage error:", err);
+      const error = `${failed}: network error`;
+      this.showCommitStatus(error, "error");
+      return { ok: false, error };
     }
   }
 

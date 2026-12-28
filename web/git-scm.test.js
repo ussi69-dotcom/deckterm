@@ -1154,7 +1154,12 @@ function gitActionPanel() {
     '  showCommitStatus(text, kind = "info") {',
   ].map((signature) => appMethod(signature) + "\n  }");
   const line = { textContent: "", className: "" };
-  const page = { answer: () => ({ ok: true }), line, refreshes: 0 };
+  const window = {
+    confirm: () => true,
+    prompt: () => "",
+    MergeConflicts: { resolveConflicts: () => ({ ok: true, content: "y" }) },
+  };
+  const page = { answer: () => ({ ok: true }), line, refreshes: 0, window };
   const methods = new Function(
     "fetch",
     "window",
@@ -1171,11 +1176,7 @@ function gitActionPanel() {
       const data = page.answer();
       return { ok: !data.error, status: data.error ? 409 : 200, json: async () => data };
     },
-    {
-      confirm: () => true,
-      prompt: () => "",
-      MergeConflicts: { resolveConflicts: () => ({ ok: true, content: "y" }) },
-    },
+    window,
     { error() {} },
     statusLetter,
     formatGitError,
@@ -1213,6 +1214,44 @@ test("app.js: an action of the Git panel that worked takes away the sentence of 
   }
 });
 
+// The IDE Source Control view shows what these hand back, because the panel's
+// status line is hidden there.
+test("app.js: every action hands its caller the sentence the Git panel shows, also when no answer came", async () => {
+  const page = gitActionPanel();
+  const noAnswer = () => {
+    throw new TypeError("Failed to fetch");
+  };
+  const refusal = () => ({ error: "Git failed", message: "What to do." });
+  const said = "Git failed: What to do.";
+  for (const [name, args, lost] of [
+    ["syncAction", ["pull"], "pull failed: network error"],
+    ["syncAction", ["push"], "push failed: network error"],
+    ["syncAction", ["fetch"], "fetch failed: network error"],
+    ["stashPush", [], "Stash failed: network error"],
+    ["stashAction", ["pop", 0], "Stash failed: network error"],
+    ["stagePaths", [["a.txt"], false], "Stage failed: network error"],
+    ["stagePaths", [["a.txt"], true], "Unstage failed: network error"],
+    ["toggleStage", ["a.txt", false], "Stage failed: network error"],
+    ["toggleStage", ["a.txt", true], "Unstage failed: network error"],
+    ["discardFile", [{ path: "a.txt", status: "M" }], "Discard failed: network error"],
+    ["resolveConflict", ["a.txt", "ours"], "Resolve failed: network error"],
+  ]) {
+    for (const [answer, error] of [[refusal, said], [noAnswer, lost]]) {
+      page.answer = answer;
+      page.line.textContent = "";
+      const result = await page.git[name](...args);
+      expect([name, result]).toEqual([name, { ok: false, error }]);
+      expect([name, page.line.textContent, page.line.className]).toEqual([name, error, "git-commit-status error"]);
+    }
+    page.answer = () => ({ ok: true, content: "x" });
+    expect([name, await page.git[name](...args)]).toEqual([name, { ok: true }]);
+  }
+  expect(await page.git.switchBranch("next")).toEqual({ ok: true });
+  // Without the Git actions on this server the same sentence goes both ways.
+  page.window.AccessDenied = { describeUnavailableSurface: () => ({ text: "Not here." }) };
+  expect(await page.git.syncAction("pull")).toEqual({ ok: false, error: "Not here." });
+});
+
 test("app.js: a discard that failed or got no answer reads the status again and keeps its sentence", async () => {
   const page = gitActionPanel();
   page.answer = () => ({ error: "Discard failed", message: "Some files may already be restored." });
@@ -1222,5 +1261,5 @@ test("app.js: a discard that failed or got no answer reads the status again and 
     throw new TypeError("Failed to fetch");
   };
   await page.git.discardFile({ path: "a.txt", status: "M" });
-  expect(page.refreshes).toBe(2);
+  expect([page.refreshes, page.line.textContent]).toEqual([2, "Discard failed: network error"]);
 });
