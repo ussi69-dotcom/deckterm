@@ -9,7 +9,7 @@ release candidate.
 
 ### Security
 
-- Git panel, IDE Source Control and quick open: nothing that they only read from a repository makes git fetch any more. In a repository that was cloned only in part (`git clone --filter`), git used to fetch a missing file in the middle of a diff, with the program and from the address that the repository's own settings name. The panel now shows only what is on the server's disk there; missing files are fetched with git in a terminal. For API users, `GET /api/git/show` answers 409 for a file that is missing on the disk. With per-user isolation, run the root step again to install the root helper of this release (install guide, section 7); until then this stays as it was there.
+- Git panel, IDE Source Control and quick open: nothing that they only read from a repository makes git fetch any more. In a repository that was cloned only in part (`git clone --filter`), git used to fetch a missing file in the middle of a diff, with the program and from the address that the repository's own settings name. The panel now shows only what is on the server's disk there; missing files are fetched with git in a terminal. For API users, `GET /api/git/show` answers 409 for a file that is missing on the disk when git says that it did not fetch it, and otherwise 502 with git's own words. With per-user isolation, run the root step again to install the root helper of this release (install guide, section 7); until then this stays as it was there.
 - Tasks: when a judge starts, the status and the summary of changes in its prompt are read like those of the Git panel, so nothing that the repository's own settings name (`core.fsmonitor`, hooks, a diff program) is started for them.
 
 ### Fixed

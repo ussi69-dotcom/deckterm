@@ -12,6 +12,7 @@
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { gitObjectNotHere, hardenGitInvocation } from "../git-readonly";
 
 export type HostileGitRepo = {
   /** The repository's folder, and the program its settings name. */
@@ -144,6 +145,34 @@ gpgsig -----BEGIN PGP SIGNATURE-----
   return hostile;
 }
 
+/** The git of this machine, and one that says less about an object that is not
+ * on the disk. With GIT_NO_LAZY_FETCH some gits print their "lazy fetching
+ * disabled" warning before every such failure. Newer ones print it only where
+ * a diff asks for many objects at once, and fail everywhere else with the
+ * ordinary words for an object that cannot be read. The second kind stands in
+ * for those on a machine that has the first: it runs the machine's own git and
+ * leaves the warning out of the error output of the other reads. Which reads
+ * those are is taken from a run of these tests on a newer git, not from git's
+ * source; its other words can differ from a real one's too. */
+export const GIT_KINDS = ["this machine's git", "a git that says it less often"] as const;
+export type GitKind = (typeof GIT_KINDS)[number];
+
+const LESS_OFTEN = `#!/bin/sh
+sub= skip= says=
+for arg; do
+  if [ -n "$skip" ]; then skip=
+  elif [ -n "$sub" ]; then [ "$sub $arg" != "show --format=" ] || says=1
+  elif [ "$arg" = -c ]; then skip=1
+  else sub=$arg; [ "$sub" != diff ] || says=1
+  fi
+done
+[ -z "$says" ] || exec "$REAL_GIT" "$@"
+exec 3>&1
+code=$({ { "$REAL_GIT" "$@" 3>&- 4>&-; echo $? >&4; } 2>&1 >&3 |
+  LC_ALL=C sed '/^warning: lazy fetching disabled;/d' >&2; } 4>&1)
+exit "$code"
+`;
+
 /** A repository that was cloned only in part, as its own settings have it: they
  * mark a remote as the place of missing objects and name the program above for
  * its transport, so a git call that needs a missing object starts the program.
@@ -155,6 +184,11 @@ export type PartialGitRepo = HostileGitRepo & {
   lose: (revision: string) => void;
   /** Runs `during` with these settings added to the repository's own. */
   withSettings: (settings: Record<string, string>, during: () => void) => void;
+  /** The environment that makes "git" this kind of git. */
+  gitEnv: (kind: GitKind) => Record<string, string>;
+  /** Whether this kind of git says that it did not fetch when this read (the
+   * arguments as a caller names them) needs a missing object. */
+  saysNotHere: (kind: GitKind, args: string[]) => boolean;
 };
 
 export function makePartialGitRepo(parent = tmpdir()): PartialGitRepo {
@@ -194,5 +228,26 @@ export function makePartialGitRepo(parent = tmpdir()): PartialGitRepo {
       for (const name of Object.keys(settings)) git("config", "--unset", name);
     }
   };
-  return { ...hostile, lose, withSettings };
+  const path = process.env.PATH || "/usr/bin:/bin";
+  const bin = join(repo, "..", "bin");
+  mkdirSync(bin);
+  writeFileSync(
+    join(bin, "git"),
+    LESS_OFTEN.replaceAll("$REAL_GIT", () => Bun.which("git", { PATH: path })!),
+  );
+  chmodSync(join(bin, "git"), 0o755);
+  // The machine's own git can be of either sort. The stand-in is not asked:
+  // where it does not leave the warning out, the tests must fail.
+  const { argv, env } = hardenGitInvocation(["show", "main~1:a.txt", "--"]);
+  const saysAlways = gitObjectNotHere(hostile.probe(argv, env).stderr);
+  return {
+    ...hostile,
+    lose,
+    withSettings,
+    gitEnv: (kind) => ({ PATH: kind === GIT_KINDS[0] ? path : `${bin}:${path}` }),
+    saysNotHere: (kind, args) =>
+      (kind === GIT_KINDS[0] && saysAlways) ||
+      args[0] === "diff" ||
+      (args[0] === "show" && args.includes("--format=")),
+  };
 }

@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { gitObjectNotHere } from "./git-readonly";
 import {
+  GIT_KINDS,
   makeHostileGitRepo,
   makePartialGitRepo,
   type HostileGitRepo,
@@ -509,16 +510,19 @@ describe.skipIf(!Bun.which("git"))("broker git schema — a read never fetches",
 
   afterAll(() => partial?.remove());
 
-  for (const [name, , args] of FETCHING_READS) {
-    test(`${name}: nothing is fetched, and the read fails`, () => {
-      expect(partial.probe(args).started).toBe(true);
-      const { argv, env } = starts[name]!;
-      const res = partial.probe(argv.slice(1), env);
-      expect(res.started).toBe(false);
-      expect(res.code).toBe(128);
-      expect(res.output).toBe("");
-      expect(gitObjectNotHere(res.stderr)).toBe(true);
-    });
+  for (const kind of GIT_KINDS) {
+    for (const [name, , args] of FETCHING_READS) {
+      test(`${name}: nothing is fetched, and the read fails (${kind})`, () => {
+        expect(partial.probe(args).started).toBe(true);
+        const { argv, env } = starts[name]!;
+        const res = partial.probe(argv.slice(1), { ...env, ...partial.gitEnv(kind) });
+        expect(res.started).toBe(false);
+        expect(res.code).toBe(128);
+        expect(res.output).toBe("");
+        expect(res.stderr).toMatch(/^(?:fatal|error): ./m);
+        expect(gitObjectNotHere(res.stderr)).toBe(partial.saysNotHere(kind, args));
+      });
+    }
   }
 
   // The same without the variable that an older git does not know.

@@ -179,7 +179,9 @@ export const GIT_STATE_FOLDER_SUBMODULE_MESSAGE =
  * it fails, and the refusal is then the first failure. What follows the first
  * failure does not count, and only "\n" ends a line: git repeats there what it
  * was asked for, and the name of a file can hold these words and a line break.
- * The calls run with LC_ALL=C. */
+ * The calls run with LC_ALL=C. git must say so itself: newer gits print the
+ * warning only where a diff asks for many objects at once, and any other read
+ * that fails for a missing object is then answered with git's own words. */
 export function gitObjectNotHere(stderr: unknown): boolean {
   if (typeof stderr !== "string") return false;
   for (const line of stderr.split("\n")) {

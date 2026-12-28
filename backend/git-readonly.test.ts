@@ -13,6 +13,7 @@ import {
   gitPathInSubmoduleMessage,
 } from "./git-readonly";
 import {
+  GIT_KINDS,
   makeHostileGitRepo,
   makePartialGitRepo,
   type HostileGitRepo,
@@ -292,23 +293,39 @@ describe("hardened git reads in a repository that was cloned only in part", () =
     ],
     ["the history of a file", [...HISTORY.slice(0, -1), "other", "--", "sub/b.txt"]],
   ];
-  for (const [name, args] of NEEDS_A_MISSING_OBJECT) {
-    test.skipIf(!GIT_AVAILABLE)(`${name}: nothing is fetched, and the read fails`, () => {
-      // As it is, git does fetch: the repository really asks for it.
-      expect(partial.probe(args).started).toBe(true);
-      const { argv, env } = hardenGitInvocation(args);
-      const res = partial.probe(argv, env);
-      expect(res.started).toBe(false);
-      expect(res.code).toBe(128);
-      expect(res.output).toBe("");
-      expect(gitObjectNotHere(res.stderr)).toBe(true);
-      // Also where git knows only one of the two variables.
-      for (const name of ["GIT_NO_LAZY_FETCH", "GIT_ALLOW_PROTOCOL"]) {
-        const alone = partial.probe(argv, { [name]: env[name]! });
-        expect({ name, started: alone.started }).toEqual({ name, started: false });
-        expect(gitObjectNotHere(alone.stderr)).toBe(true);
-      }
-    });
+  const GIT_FAILURE = /^(?:fatal|error): ./m;
+  for (const kind of GIT_KINDS) {
+    for (const [name, args] of NEEDS_A_MISSING_OBJECT) {
+      test.skipIf(!GIT_AVAILABLE)(`${name}: nothing is fetched, and the read fails (${kind})`, () => {
+        // As it is, git does fetch: the repository really asks for it.
+        expect(partial.probe(args).started).toBe(true);
+        const { argv, env } = hardenGitInvocation(args);
+        const git = partial.gitEnv(kind);
+        const res = partial.probe(argv, { ...env, ...git });
+        expect(res.started).toBe(false);
+        expect(res.code).toBe(128);
+        expect(res.output).toBe("");
+        expect(res.stderr).toMatch(GIT_FAILURE);
+        const says = partial.saysNotHere(kind, args);
+        expect(gitObjectNotHere(res.stderr)).toBe(says);
+        // Also where git knows only one of the two variables. Its refusal of
+        // the protocol is always said.
+        for (const [name, notHere] of [
+          ["GIT_NO_LAZY_FETCH", says],
+          ["GIT_ALLOW_PROTOCOL", true],
+        ] as const) {
+          const alone = partial.probe(argv, { [name]: env[name]!, ...git });
+          expect({ name, code: alone.code, output: alone.output, started: alone.started }).toEqual({
+            name,
+            code: 128,
+            output: "",
+            started: false,
+          });
+          expect(alone.stderr).toMatch(GIT_FAILURE);
+          expect({ name, notHere: gitObjectNotHere(alone.stderr) }).toEqual({ name, notHere });
+        }
+      });
+    }
   }
 
   const NEEDS_NONE: [string, string[], string][] = [
@@ -331,14 +348,16 @@ describe("hardened git reads in a repository that was cloned only in part", () =
     ["the files of a commit", [...FILES, "main"], "M\ta.txt"],
     ["a file at a commit", ["show", "main:sub/b.txt", "--"], "b one"],
   ];
-  for (const [name, args, expected] of NEEDS_NONE) {
-    test.skipIf(!GIT_AVAILABLE)(`${name}: answers as before`, () => {
-      const plain = partial.probe(args);
-      const { argv, env } = hardenGitInvocation(args);
-      const res = partial.probe(argv, env);
-      expect(res).toEqual({ code: 0, output: plain.output, stderr: "", started: false });
-      expect(res.output).toContain(expected);
-    });
+  for (const kind of GIT_KINDS) {
+    for (const [name, args, expected] of NEEDS_NONE) {
+      test.skipIf(!GIT_AVAILABLE)(`${name}: answers as before (${kind})`, () => {
+        const plain = partial.probe(args);
+        const { argv, env } = hardenGitInvocation(args);
+        const res = partial.probe(argv, { ...env, ...partial.gitEnv(kind) });
+        expect(res).toEqual({ code: 0, output: plain.output, stderr: "", started: false });
+        expect(res.output).toContain(expected);
+      });
+    }
   }
 
   test.skipIf(!GIT_AVAILABLE)("a file that a commit does not hold is not taken for a missing object", () => {
@@ -370,6 +389,19 @@ describe("hardened git reads in a repository that was cloned only in part", () =
       expect(partial.probe(argv, { GIT_ALLOW_PROTOCOL: allowed }).started).toBe(false);
     } finally {
       partial.git("config", "--unset", "remote.origin.vcs");
+    }
+  });
+
+  // It stands in for a newer git only where git gets the variable.
+  test.skipIf(!GIT_AVAILABLE)("the git that says it less often changes nothing without GIT_NO_LAZY_FETCH", () => {
+    for (const [name, args] of NEEDS_A_MISSING_OBJECT) {
+      const { argv, env } = hardenGitInvocation(args);
+      const { GIT_NO_LAZY_FETCH, ...older } = env;
+      const [own, less] = GIT_KINDS.map((kind) =>
+        partial.probe(argv, { ...older, ...partial.gitEnv(kind) }),
+      );
+      expect({ name, ...less! }).toEqual({ name, ...own! });
+      expect(own!.stderr).toContain("' not allowed");
     }
   });
 

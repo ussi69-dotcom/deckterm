@@ -14,7 +14,7 @@ import {
   initializeFoundationState,
 } from "./services/foundation-state";
 import { CommandStartError, runCommandGroup } from "./services/bounded-command";
-import { makePartialGitRepo } from "./test-support/hostile-git-repo";
+import { GIT_KINDS, makePartialGitRepo } from "./test-support/hostile-git-repo";
 
 // Git action endpoints (push/pull/fetch/discard/stash/branch) share the
 // module-level foundation-state singleton, so this file runs as its own
@@ -2766,13 +2766,17 @@ test("a git show that failed for another reason is not answered as a missing fil
   });
 });
 
-test("in a repository that was cloned only in part, a read of a missing object says so and fetches nothing", async () => {
+for (const kind of GIT_KINDS) test(`in a repository that was cloned only in part, a read of a missing object fails and fetches nothing (${kind})`, async () => {
   // Nothing of this machine's own git setup is read.
-  const pinned = ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"].map(
+  const pinned = ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "PATH"].map(
     (name) => [name, process.env[name]] as const,
   );
-  for (const [name] of pinned) process.env[name] = "/dev/null";
   const partial = makePartialGitRepo(allowedRoot);
+  Object.assign(process.env, {
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_SYSTEM: "/dev/null",
+    ...partial.gitEnv(kind),
+  });
   const ask = async (route: string, params: Record<string, string> = {}) => {
     const query = new URLSearchParams({ cwd: partial.repo, ...params });
     const res = await app.fetch(
@@ -2780,15 +2784,24 @@ test("in a repository that was cloned only in part, a read of a missing object s
     );
     return { status: res.status, body: (await res.json()) as any };
   };
-  const says = (status: number, error: string) => ({
+  // The plain sentence where this git says that it did not fetch (`read` is
+  // the git call that fails), else git's own words.
+  const fails = (status: number, error: string, ...read: string[]) => ({
     status,
-    body: { error, message: GIT_OBJECT_NOT_HERE_MESSAGE },
+    body: {
+      error,
+      message: partial.saysNotHere(kind, read)
+        ? GIT_OBJECT_NOT_HERE_MESSAGE
+        : expect.stringMatching(/^(?:fatal|error): ./m),
+    },
   });
   try {
     partial.started();
-    expect(await ask("diff")).toEqual(says(400, "Git diff failed"));
-    expect(await ask("diff", { path: "a.txt" })).toEqual(says(400, "Git diff failed"));
-    expect(await ask("diff", { commit: "main" })).toEqual(says(400, "Git diff failed"));
+    expect(await ask("diff")).toEqual(fails(400, "Git diff failed", "diff"));
+    expect(await ask("diff", { path: "a.txt" })).toEqual(fails(400, "Git diff failed", "diff"));
+    expect(await ask("diff", { commit: "main" })).toEqual(
+      fails(400, "Git diff failed", "show", "--format="),
+    );
     // The text of the file is missing, the staged one too, and the folder list
     // of a commit. A 404 would be shown as an empty side of the diff.
     for (const [commit, path] of [
@@ -2796,10 +2809,12 @@ test("in a repository that was cloned only in part, a read of a missing object s
       ["INDEX", "a.txt"],
       ["other~1", "sub/b.txt"],
     ] as const) {
-      expect(await ask("show", { commit, path })).toEqual(says(409, "Git show failed"));
+      expect(await ask("show", { commit, path })).toEqual(
+        fails(partial.saysNotHere(kind, ["show"]) ? 409 : 502, "Git show failed", "show"),
+      );
     }
     expect(await ask("commit-files", { commit: "other" })).toEqual(
-      says(400, "Git diff-tree failed"),
+      fails(400, "Git diff-tree failed", "diff-tree"),
     );
     // A merge whose first parent is missing: not a commit without files.
     const tree = partial.git("rev-parse", "main^{tree}").trim();
@@ -2811,7 +2826,7 @@ test("in a repository that was cloned only in part, a read of a missing object s
     const merge = commit(parent, "other");
     partial.lose(parent);
     expect(await ask("commit-files", { commit: merge })).toEqual(
-      says(400, "Git diff-tree failed"),
+      fails(400, "Git diff-tree failed", "diff-tree"),
     );
 
     // What is on the disk is answered as before.
@@ -2829,8 +2844,8 @@ test("in a repository that was cloned only in part, a read of a missing object s
     expect((await ask("log", { path: "a.txt" })).body.commits).toHaveLength(2);
 
     partial.lose("main^{tree}");
-    expect(await ask("log", { path: "a.txt" })).toEqual(says(400, "Git log failed"));
-    expect(await ask("status")).toEqual(says(502, "Git status failed"));
+    expect(await ask("log", { path: "a.txt" })).toEqual(fails(400, "Git log failed", "log"));
+    expect(await ask("status")).toEqual(fails(502, "Git status failed", "status"));
     expect(partial.started()).toBe(false);
   } finally {
     partial.remove();
