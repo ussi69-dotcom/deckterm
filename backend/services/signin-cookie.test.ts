@@ -173,6 +173,12 @@ test("a wrong version, a changed key id, a truncated, empty, oversized or foreig
   expect(await sealer.open(withVersion(0x02))).toEqual({ ok: false, reason: "invalid" });
   expect(await sealer.open(withVersion(0x00))).toEqual({ ok: false, reason: "invalid" });
   expect(await sealer.open(withKeyId())).toEqual({ ok: false, reason: "unknown_key" });
+  // Random bytes of the right length begin with the version byte once in 256
+  // draws. They are then a well-formed value of a key that nobody holds, which
+  // is "unknown_key" (as with the changed key id above), not "invalid": the
+  // first byte here is never the version.
+  const foreign = crypto.getRandomValues(new Uint8Array(bytes.length));
+  if (foreign[0] === bytes[0]) foreign[0] = 0x02;
   const refusedAsInvalid: unknown[] = [
     "",
     "A".repeat(SIGNIN_COOKIE_MAX_LENGTH + 1),
@@ -189,7 +195,7 @@ test("a wrong version, a changed key id, a truncated, empty, oversized or foreig
     sealed + ";",
     "A".repeat(43),
     randomValue() + randomValue() + randomValue(),
-    textOf(crypto.getRandomValues(new Uint8Array(bytes.length))),
+    textOf(foreign),
     textOf(new Uint8Array([0x01])),
     '{"state":"x"}',
     "%00",
