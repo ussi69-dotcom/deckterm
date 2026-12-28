@@ -243,7 +243,10 @@ GIT_CEILING_DIRECTORIES=<parent-of-root> HOME=<user home>`; base argv carries `-
 -c core.fsmonitor=false -c core.hooksPath=/dev/null -c log.showSignature=false
 -c diff.submodule=short`, `diff`/`show` add `--no-ext-diff --no-textconv`, and every form that only
 reads gets no signature program (`-c gpg.program=/dev/null` and the same for `gpg.ssh` and `gpg.x509`)
-and cannot fetch (`GIT_NO_LAZY_FETCH=1 GIT_ALLOW_PROTOCOL=no_protocol`; a form that writes may).
+and cannot fetch (`GIT_NO_LAZY_FETCH=1`; a form that writes may). A git that does not know that
+variable starts its own `git fetch`; there `GIT_ALLOW_PROTOCOL=no_protocol`,
+`-c help.autocorrect=0` and `-c fetch.bundleURI=` stand in, so that it finds no protocol, no
+command with a similar name and no address of a bundle.
 `GIT_LITERAL_PATHSPECS=1` neutralizes `:(top)`/`:/`/`:(glob)` pathspec magic (Codex #3), so a relpath operand can only ever mean a literal path under cwd. **Ceiling is the
 root's PARENT** (S2 Codex #1) — a `.git` at the granted root is still discovered, but discovery
 never climbs above it. **Containment scope (S2 Codex #2/#4):** with config/pager/hooks/ext-diff/

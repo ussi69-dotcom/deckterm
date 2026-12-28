@@ -253,6 +253,10 @@ const GIT_READ_BASE = [
   "gpg.ssh.program=/dev/null",
   "-c",
   "gpg.x509.program=/dev/null",
+  "-c",
+  "help.autocorrect=0",
+  "-c",
+  "fetch.bundleURI=",
 ];
 // The accepted forms above that change something.
 const WRITES = new Set([
@@ -514,6 +518,37 @@ describe.skipIf(!Bun.which("git"))("broker git schema — a read never fetches",
       expect(res.code).toBe(128);
       expect(res.output).toBe("");
       expect(gitObjectNotHere(res.stderr)).toBe(true);
+    });
+  }
+
+  // The same without the variable that an older git does not know.
+  for (const [name, , args] of FETCHING_READS) {
+    test(`${name}: an older git starts nothing and calls no address either`, () => {
+      const { argv, env } = starts[name]!;
+      const { GIT_NO_LAZY_FETCH, ...older } = env;
+      expect(GIT_NO_LAZY_FETCH).toBe("1");
+      const allowed = env.GIT_ALLOW_PROTOCOL!;
+      const corrected = {
+        "remote.origin.vcs": allowed,
+        "help.autocorrect": "-1",
+        [`alias.remote-${allowed.replace("_", "-")}`]: `!${partial.program}`,
+      };
+      partial.withSettings(corrected, () => {
+        expect(partial.probe(args, older).started).toBe(true);
+        const res = partial.probe(argv.slice(1), older);
+        expect({ code: res.code, output: res.output, started: res.started }).toEqual({
+          code: 128,
+          output: "",
+          started: false,
+        });
+      });
+      partial.withSettings({ "fetch.bundleURI": "https://bundle.invalid/x" }, () => {
+        const traced = { ...older, GIT_TRACE: "1" };
+        expect(partial.probe(args, traced).stderr).toContain("bundle.invalid");
+        const { stderr } = partial.probe(argv.slice(1), traced);
+        expect(stderr).toContain("built-in: git fetch");
+        expect(stderr).not.toContain("bundle");
+      });
     });
   }
 

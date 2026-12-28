@@ -153,6 +153,8 @@ gpgsig -----BEGIN PGP SIGNATURE-----
 export type PartialGitRepo = HostileGitRepo & {
   /** Removes one more object from the store. */
   lose: (revision: string) => void;
+  /** Runs `during` with these settings added to the repository's own. */
+  withSettings: (settings: Record<string, string>, during: () => void) => void;
 };
 
 export function makePartialGitRepo(parent = tmpdir()): PartialGitRepo {
@@ -184,5 +186,13 @@ export function makePartialGitRepo(parent = tmpdir()): PartialGitRepo {
   git("config", "remote.origin.promisor", "true");
   git("config", "remote.origin.url", join(repo, "..", "nowhere"));
   git("config", "remote.origin.uploadpack", program);
-  return { ...hostile, lose };
+  const withSettings: PartialGitRepo["withSettings"] = (settings, during) => {
+    for (const [name, value] of Object.entries(settings)) git("config", name, value);
+    try {
+      during();
+    } finally {
+      for (const name of Object.keys(settings)) git("config", "--unset", name);
+    }
+  };
+  return { ...hostile, lose, withSettings };
 }

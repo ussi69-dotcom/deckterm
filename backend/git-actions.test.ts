@@ -1007,6 +1007,27 @@ async function discardChecks() {
   return { checkDiscard, executors, ops };
 }
 
+test("checkDiscard looks once at each untracked path, however many deletions are staged", async () => {
+  const { checkDiscard } = await import("./git-discard-check");
+  const many = Array.from({ length: 20_000 }, (_, i) => i);
+  const nothing = async () => {
+    throw new Error("no look at the disk is needed");
+  };
+  const fx = { list: nothing, statPath: nothing, identity: nothing };
+  const from = performance.now();
+  const refusal = await checkDiscard(fx, "/granted", "repo", {
+    tracked: [...many.map((i) => `old/${i}.txt`), "new/deep", "new/1"].map((path) => ({
+      rawStatus: "D ",
+      path,
+    })),
+    untracked: [...many.map((i) => `new/${i}.txt`), "new/deep/er/one.txt"],
+  });
+  const took = performance.now() - from;
+  expect(refusal).toMatchObject({ reason: "staged_deletion", paths: ["new/deep/"] });
+  // Some milliseconds; a comparison of each with each takes seconds.
+  expect(took).toBeLessThan(2_000);
+});
+
 test("checkDiscard finds what is in the way, the same with and without per-user isolation", async () => {
   const { mkdir, symlink } = await import("node:fs/promises");
   const { checkDiscard, executors, ops } = await discardChecks();
@@ -2318,6 +2339,46 @@ test("commit-files lists the files of a commit also where a folder has the commi
   }
 });
 
+test("show tells a file that is not there from a commit whose list of files cannot be read", async () => {
+  const top = await patternRepo("show-lost-tree", ["a.txt"]);
+  const add = async (path: string) => {
+    await writeFile(join(top, path), `${path}\n`);
+    await git(top, "add", ".");
+    await git(top, "commit", "-q", "-m", path);
+    return (await git(top, "rev-parse", "HEAD")).trim();
+  };
+  const lose = async (revision: string) => {
+    const id = (await git(top, "rev-parse", revision)).trim();
+    await rm(join(top, ".git", "objects", id.slice(0, 2), id.slice(2)));
+  };
+  await git(top, "checkout", "-q", "-b", "side");
+  await add("side.txt");
+  await git(top, "checkout", "-q", "main");
+  const parent = await add("main.txt");
+  const child = await add("child.txt");
+  await git(top, "merge", "-q", "--no-ff", "-m", "merge", "side");
+  const merge = (await git(top, "rev-parse", "HEAD")).trim();
+  const show = async (commit: string) => {
+    const res = await getGit("/api/git/show", { cwd: top, commit, path: "gone.txt" });
+    const { error, message } = (await res.json()) as any;
+    return { status: res.status, error, message };
+  };
+  const noFile = { status: 404, error: "File not found at commit", message: undefined };
+  expect(await show(merge)).toEqual(noFile);
+
+  // The merge's own list of files is gone: nobody knows what it holds.
+  await lose(`${merge}^{tree}`);
+  expect(await show(merge)).toEqual({
+    status: 502,
+    error: "Git show failed",
+    message: expect.stringContaining("unable to read tree"),
+  });
+  // The list of the commit before is gone: this commit's own one tells enough.
+  await lose(`${parent}^{tree}`);
+  expect(await show(child)).toEqual(noFile);
+  expect(await show("1234567890".repeat(4))).toMatchObject({ status: 404, error: "Commit not found" });
+});
+
 test("commit-files returns the real names of files whose names git prints in quotes", async () => {
   const { writeFileSync } = await import("node:fs");
   const top = join(allowedRoot, "commit-names");
@@ -2645,6 +2706,15 @@ test("show says 'File not found at commit' only when git says so of the path", a
   expect(await show("HEAD", "gone.txt")).toEqual(noFile);
   expect(await show("HEAD", "two\nlines.txt")).toEqual(noFile);
   expect(await show("HEAD", "untracked.txt")).toEqual(noFile);
+  // Words of git in the name of a file are not git's own.
+  for (const end of ["\n", "\u2028", "\u2029"]) {
+    for (const words of [
+      "warning: lazy fetching disabled; some objects may not be available",
+      "fatal: transport 'file' not allowed",
+    ]) {
+      expect(await show("HEAD", `x${end}${words}${end}y`)).toEqual(noFile);
+    }
+  }
   expect(await show("INDEX", "gone.txt")).toEqual(noFile);
   expect(await show("INDEX", "untracked.txt")).toEqual(noFile);
   expect(await show("STAGE2", "a.txt")).toEqual(noFile);

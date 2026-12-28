@@ -1253,6 +1253,10 @@ test("projectRoot is the hardened git top level of an allowed cwd", async () => 
     "gpg.ssh.program=/dev/null",
     "-c",
     "gpg.x509.program=/dev/null",
+    "-c",
+    "help.autocorrect=0",
+    "-c",
+    "fetch.bundleURI=",
     "rev-parse",
     "--show-toplevel",
   ]);

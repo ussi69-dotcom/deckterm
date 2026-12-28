@@ -37,6 +37,10 @@ describe("hardenGitInvocation", () => {
       "gpg.ssh.program=/dev/null",
       "-c",
       "gpg.x509.program=/dev/null",
+      "-c",
+      "help.autocorrect=0",
+      "-c",
+      "fetch.bundleURI=",
       "status",
       "--porcelain",
       "-uall",
@@ -72,6 +76,10 @@ describe("hardenGitInvocation", () => {
       "gpg.ssh.program=/dev/null",
       "-c",
       "gpg.x509.program=/dev/null",
+      "-c",
+      "help.autocorrect=0",
+      "-c",
+      "fetch.bundleURI=",
       "diff",
       "--no-ext-diff",
       "--no-textconv",
@@ -95,6 +103,10 @@ describe("hardenGitInvocation", () => {
       "gpg.ssh.program=/dev/null",
       "-c",
       "gpg.x509.program=/dev/null",
+      "-c",
+      "help.autocorrect=0",
+      "-c",
+      "fetch.bundleURI=",
       "show",
       "--no-ext-diff",
       "--no-textconv",
@@ -274,6 +286,10 @@ describe("hardened git reads in a repository that was cloned only in part", () =
     ["the files of a range (^-1)", [...FILES, "other^-1"]],
     ["the files of an unknown commit", [...FILES, FULL_ID]],
     ["a commit compared with itself", [...FILES, `${FULL_ID}..${FULL_ID}`]],
+    [
+      "a commit compared with itself (^{commit})",
+      [...FILES, `${FULL_ID}^{commit}..${FULL_ID}^{commit}`],
+    ],
     ["the history of a file", [...HISTORY.slice(0, -1), "other", "--", "sub/b.txt"]],
   ];
   for (const [name, args] of NEEDS_A_MISSING_OBJECT) {
@@ -354,6 +370,72 @@ describe("hardened git reads in a repository that was cloned only in part", () =
       expect(partial.probe(argv, { GIT_ALLOW_PROTOCOL: allowed }).started).toBe(false);
     } finally {
       partial.git("config", "--unset", "remote.origin.vcs");
+    }
+  });
+
+  // Without GIT_NO_LAZY_FETCH, as on a git that does not know it, git starts
+  // its own "git fetch". It must not get as far as a program or an address.
+  for (const [name, args] of NEEDS_A_MISSING_OBJECT) {
+    test.skipIf(!GIT_AVAILABLE)(`${name}: an older git starts nothing and calls no address either`, () => {
+      const { argv, env } = hardenGitInvocation(args);
+      const { GIT_NO_LAZY_FETCH, ...older } = env;
+      expect(GIT_NO_LAZY_FETCH).toBe("1");
+      const allowed = env.GIT_ALLOW_PROTOCOL!;
+      // git corrects the name of a command that is not there to a similar one.
+      const corrected = {
+        "remote.origin.vcs": allowed,
+        "help.autocorrect": "-1",
+        [`alias.remote-${allowed.replace("_", "-")}`]: `!${partial.program}`,
+      };
+      partial.withSettings(corrected, () => {
+        expect(partial.probe(args, older).started).toBe(true);
+        const res = partial.probe(argv, older);
+        expect({ code: res.code, output: res.output, started: res.started }).toEqual({
+          code: 128,
+          output: "",
+          started: false,
+        });
+      });
+      // git asks this address before it asks the remote.
+      partial.withSettings({ "fetch.bundleURI": "https://bundle.invalid/x" }, () => {
+        const traced = { ...older, GIT_TRACE: "1" };
+        expect(partial.probe(args, traced).stderr).toContain("bundle.invalid");
+        const { stderr } = partial.probe(argv, traced);
+        expect(stderr).toContain("built-in: git fetch");
+        expect(stderr).not.toContain("bundle");
+      });
+    });
+  }
+});
+
+describe("gitObjectNotHere", () => {
+  const WARNING = "warning: lazy fetching disabled; some objects may not be available";
+  const TRANSPORT = "fatal: transport 'file' not allowed";
+
+  test("is git's warning before its first failure, or its refusal of the protocol as the first", () => {
+    for (const stderr of [
+      `${WARNING}\nfatal: bad object main:a.txt\n`,
+      `warning: odd\n${WARNING}\nerror: odd\nfatal: unable to read tree 1\n`,
+      `${TRANSPORT}\n${TRANSPORT}\nfatal: unable to read 1\n`,
+    ]) {
+      expect({ stderr, notHere: gitObjectNotHere(stderr) }).toEqual({ stderr, notHere: true });
+    }
+  });
+
+  test("is not met by the same words in the name of a file", () => {
+    for (const text of [WARNING, TRANSPORT]) {
+      for (const end of ["\n", "\r\n", "\r", "\u2028", "\u2029"]) {
+        for (const stderr of [
+          `fatal: bad revision 'main:x${end}${text}'\n`,
+          `fatal: bad revision 'main:x${end}${text}${end}y'\n`,
+          `error: cannot read 'x${end}${text}${end}y'\nfatal: odd\n`,
+        ]) {
+          expect({ stderr, notHere: gitObjectNotHere(stderr) }).toEqual({ stderr, notHere: false });
+        }
+      }
+    }
+    for (const stderr of ["", undefined, `fatal: ${WARNING}\n`, `${TRANSPORT}, x\n`]) {
+      expect({ stderr, notHere: gitObjectNotHere(stderr) }).toEqual({ stderr, notHere: false });
     }
   });
 });

@@ -76,7 +76,8 @@ session).
   list) run with `core.fsmonitor=false`, `core.hooksPath=/dev/null`, `log.showSignature=false`,
   `diff.submodule=short`, no signature program (`gpg.program`, `gpg.ssh.program` and
   `gpg.x509.program` are `/dev/null`), `GIT_OPTIONAL_LOCKS=0`, no fetch of a missing object
-  (`GIT_NO_LAZY_FETCH=1`, `GIT_ALLOW_PROTOCOL=no_protocol`), and the UI no longer runs git
+  (`GIT_NO_LAZY_FETCH=1`; for a git that does not know it, `GIT_ALLOW_PROTOCOL=no_protocol`,
+  `help.autocorrect=0` and an empty `fetch.bundleURI` stand in), and the UI no longer runs git
   automatically in a directory the user merely `cd`-ed into (repo-local config could otherwise run
   code).
 - Root denials name the rejected path and the governing setting without becoming an existence oracle for

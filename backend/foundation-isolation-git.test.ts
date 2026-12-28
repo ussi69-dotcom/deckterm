@@ -391,6 +391,17 @@ const ACCEPTED: Case[] = [
     sends: () => [[...CHANGED_FILES, repo.files + "^{commit}"]],
   },
   {
+    // With "^{commit}" the name has more than the 128 characters that the
+    // helper takes.
+    name: "the files of a commit named by a branch of 120 characters",
+    route: "GET /api/git/commit-files",
+    params: { commit: "b".repeat(120) },
+    before: () => void git(repo.top, "branch", "b".repeat(120), repo.files),
+    sends: () => [[...CHANGED_FILES, "b".repeat(120)]],
+    says: ({ files }) =>
+      expect(files.map((f: any) => f.path)).toEqual(["a b.txt", "a.txt", "gone.txt"]),
+  },
+  {
     name: "the files of a merge",
     route: "GET /api/git/commit-files",
     params: { commit: "merge" },
@@ -433,7 +444,7 @@ const ACCEPTED: Case[] = [
     params: { commit: "files", path: "side.txt" },
     sends: () => [
       ["show", repo.files + ":side.txt", "--"],
-      [...CHANGED_FILES, repo.files + "^{commit}"],
+      [...CHANGED_FILES, repo.files + "^{commit}.." + repo.files + "^{commit}"],
     ],
     status: 404,
   },
@@ -627,15 +638,6 @@ const REFUSED: Array<Case & { error: string }> = [
     sends: () => [["add", "--", "."]],
     error: "Git add failed",
   },
-  {
-    // The page names a commit by its id; only a branch or tag name can be this
-    // long (the helper takes 128 characters). "Git diff-tree failed".
-    name: "the files of a commit named by a branch of 120 characters",
-    route: "GET /api/git/commit-files",
-    params: { commit: "b".repeat(120) },
-    sends: () => [[...CHANGED_FILES, "b".repeat(120) + "^{commit}"]],
-    error: "Git diff-tree failed",
-  },
 ];
 
 const isTopQuestion = ({ args }: GitCall) => args.join("\n") === GIT_TOP_FORM.join("\n");
@@ -693,6 +695,16 @@ describe("refused by the root helper today", () => {
   }
 });
 
+// The question about a merge's first parent has no shorter form.
+test("a merge named by a branch of 116 characters is listed, one of 117 is not", async () => {
+  const { top } = mergedRepo("long-names");
+  for (const [length, status] of [[116, 200], [117, 400]] as const) {
+    git(top, "branch", "m".repeat(length), "main");
+    const res = await ask("GET /api/git/commit-files", { cwd: top, commit: "m".repeat(length) });
+    expect({ length, status: res.status }).toEqual({ length, status });
+  }
+});
+
 // The longest revisions that the routes send: a SHA-256 id has 64 characters.
 test.skipIf(!canMakeSha256)(
   "in a repository with SHA-256 ids the files of a merge are listed, and a file that is not there is told from a commit that is not",
@@ -717,7 +729,15 @@ test.skipIf(!canMakeSha256)(
       const { status, answer, calls } = await ask("GET /api/git/show", { cwd: top, commit, path: "side.txt" });
       expect({ commit, status, error: answer.error }).toEqual({ commit, status: 404, error });
       expect(calls.some((call) => call.refused)).toBe(false);
+      // Twice in one revision the id does not fit; the name of the branch does.
+      expect(calls.at(-1)!.args.at(-1)).toBe(commit + "^{commit}");
     }
+    const byName = await ask("GET /api/git/show", { cwd: top, commit: "main", path: "gone" });
+    expect(byName).toMatchObject({ status: 404, answer: { error: "File not found at commit" } });
+    expect(byName.calls.at(-1)).toEqual({
+      args: [...CHANGED_FILES, "main^{commit}..main^{commit}"],
+      refused: false,
+    });
   },
 );
 

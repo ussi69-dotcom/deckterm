@@ -57,14 +57,24 @@ const READ_ONLY_GIT_CONFIG = [
   "gpg.ssh.program=/dev/null",
   "-c",
   "gpg.x509.program=/dev/null",
+  // Both for a git that does not know GIT_NO_LAZY_FETCH (see below): a command
+  // that is not there is not corrected to a similar one, and no address of a
+  // bundle is asked before a fetch.
+  "-c",
+  "help.autocorrect=0",
+  "-c",
+  "fetch.bundleURI=",
 ];
 
-// A read never fetches. GIT_NO_LAZY_FETCH ends it before anything is started.
-// An older git does not know that variable: it starts its own "git fetch", and
-// GIT_ALLOW_PROTOCOL then leaves no protocol to fetch with, whatever
-// protocol.<name>.allow says. The one name that stays allowed must mean nothing:
-// git runs "git remote-<name>" for it, and an alias of the repository could be
-// that command. No alias can hold the "_".
+// A read never fetches. GIT_NO_LAZY_FETCH ends it before anything is started;
+// the full promise needs a git that knows this variable. An older one starts
+// its own "git fetch", and these stand in: GIT_ALLOW_PROTOCOL leaves it no
+// protocol to fetch with, whatever protocol.<name>.allow says. The one name
+// that stays allowed must mean nothing: git runs "git remote-<name>" for it,
+// and an alias of the repository could be that command. On such a git no alias
+// can hold the "_", and help.autocorrect=0 keeps git from taking an alias with
+// a similar name. The empty fetch.bundleURI ends the one call that git makes
+// before it looks at the protocol.
 const READ_ONLY_GIT_ENV = {
   GIT_OPTIONAL_LOCKS: "0",
   GIT_NO_LAZY_FETCH: "1",
@@ -165,15 +175,20 @@ export const GIT_STATE_FOLDER_SUBMODULE_MESSAGE =
 /** Whether a read failed for an object that is not on the disk and that git
  * would otherwise have fetched (the repository was cloned only in part): git's
  * warning that it does not fetch, or, from a git that does not know
- * GIT_NO_LAZY_FETCH, its refusal of the protocol. The calls run with
- * LC_ALL=C. */
+ * GIT_NO_LAZY_FETCH, its refusal of the protocol. git prints the warning before
+ * it fails, and the refusal is then the first failure. What follows the first
+ * failure does not count, and only "\n" ends a line: git repeats there what it
+ * was asked for, and the name of a file can hold these words and a line break.
+ * The calls run with LC_ALL=C. */
 export function gitObjectNotHere(stderr: unknown): boolean {
-  return (
-    typeof stderr === "string" &&
-    /^(?:warning: lazy fetching disabled;|fatal: transport '[^'\n]*' not allowed$)/m.test(
-      stderr,
-    )
-  );
+  if (typeof stderr !== "string") return false;
+  for (const line of stderr.split("\n")) {
+    if (line.startsWith("warning: lazy fetching disabled;")) return true;
+    if (line.startsWith("fatal: ") || line.startsWith("error: ")) {
+      return /^fatal: transport '[^']*' not allowed$/.test(line);
+    }
+  }
+  return false;
 }
 
 /** What a person reads then, in place of git's own lines. */

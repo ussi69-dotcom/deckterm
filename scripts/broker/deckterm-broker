@@ -1083,15 +1083,19 @@ def _git_dashsep(rest):
 
 # What only the forms that read get. No signature program, however the repository
 # asks for the check (branch.sort=signature, %G? in format.pretty): a commit
-# keeps the person's own signing program.
+# keeps the person's own signing program. The last two belong to GIT_READ_ENV.
 GIT_READ_OPTIONS = ["-c", "gpg.program=/dev/null",
                     "-c", "gpg.ssh.program=/dev/null",
-                    "-c", "gpg.x509.program=/dev/null"]
+                    "-c", "gpg.x509.program=/dev/null",
+                    "-c", "help.autocorrect=0",
+                    "-c", "fetch.bundleURI="]
 # And no fetch: in a repository that was cloned only in part git fetches a
 # missing object in the middle of a read, with the program and from the address
 # that the repository's config names. The same two variables as in
-# backend/git-readonly.ts, which says why there are two and why that name. A
-# form that writes (a checkout, a restore) may fetch what it needs.
+# backend/git-readonly.ts, which says why there are two and why that name. A git
+# that does not know the first one starts its own "git fetch"; the second one and
+# the last two options above stand in there. A form that writes (a checkout, a
+# restore) may fetch what it needs.
 GIT_READ_ENV = {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "no_protocol"}
 
 

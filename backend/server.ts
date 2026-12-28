@@ -21414,14 +21414,26 @@ export function createWebApp(
 
   // The files a commit changed, in the one form of diff-tree that the root
   // helper allows; with "^-1" what it changed against its first parent. Fails
-  // when a commit is not there. That form has no "--", and git refuses a
-  // revision that is also the name of a file or folder where it starts, with
-  // "^-1" the part before it. So the commit is always spelled with "^{commit}",
-  // and a folder named after a commit's id is in nobody's way. The id is
-  // written once: the helper takes at most 128 characters, and a range of two
-  // SHA-256 ids has more.
-  function gitChangedFiles(git: GitCwd, commit: string, against: "" | "^-1" = "") {
-    const revision = `${commit}^{commit}${against}`;
+  // when a commit is not there. "itself" asks only whether the commit and its
+  // own list of files can be read: git reads that list, of a merge as well,
+  // looks at no parent and finds no difference.
+  // That form has no "--", and git refuses a revision that is also the name of
+  // a file or folder where it starts, with "^-1" the part before it. So the
+  // commit is spelled with "^{commit}", and a folder named after a commit's id
+  // is in nobody's way. The helper takes at most 128 characters: where two
+  // SHA-256 ids do not fit, "itself" is asked as the plain list, and a name
+  // that is too long even for that goes as it is.
+  function gitChangedFiles(
+    git: GitCwd,
+    commit: string,
+    against: "" | "^-1" | "itself" = "",
+  ) {
+    const fits = (text: string) => git.ctx.kind !== "brokered" || text.length <= 128;
+    const typed = `${commit}^{commit}`;
+    const twice = `${typed}..${typed}`;
+    let revision = fits(typed) ? typed : commit;
+    if (against === "^-1") revision = `${typed}^-1`;
+    else if (against === "itself" && fits(twice)) revision = twice;
     return runGit(
       git,
       ["diff-tree", "--no-commit-id", "--name-status", "-r", "--root", revision],
@@ -23350,11 +23362,11 @@ export function createWebApp(
         let failed = { code: exitCode, stderr };
         if (gitRevisionMissing(stderr)) {
           // The file or the commit is not there. It is the file when git can
-          // list what the commit changed; the index (":0") has no commit that
-          // could be missing.
+          // read the commit and its list of files; the index (":0") has no
+          // commit that could be missing.
           const at = ref.startsWith(":")
             ? null
-            : await gitChangedFiles(g.git, ref);
+            : await gitChangedFiles(g.git, ref, "itself");
           if (!at || at.ok) {
             return c.json({ error: "File not found at commit" }, 404);
           }

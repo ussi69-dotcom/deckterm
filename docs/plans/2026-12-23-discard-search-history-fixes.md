@@ -146,8 +146,17 @@ So the server never sends the bare id: a commit is spelled `<commit>^{commit}`, 
 `<commit>^{commit}^-1` (without `^{commit}`, git would still compare the part before `^-1` with the names on the disk).
 A folder named after a commit's id therefore changes nothing. Both spellings hold the id once and stay below the 128
 characters that the root helper of every release takes, also with the 64 characters of a SHA-256 id.
-`GET /api/git/show` asks the first one to tell a file that is not there from a commit that is not. With per-user
-isolation a branch or tag name of more than 116 characters can be too long for the list of files; the page sends the id.
+With per-user isolation a branch or tag name of more than 119 characters does not fit with `^{commit}` and is sent as
+it is, so a file or folder of the same name is then in its way. The question about a merge's first parent has no
+shorter form: with a name of more than 116 characters the list of a merge fails. The page sends the id.
+
+`GET /api/git/show` has to tell a file that is not there from a commit that is not, because git uses the same words for
+both. It asks for the commit compared with itself, `<commit>^{commit}..<commit>^{commit}`: that works when the commit
+and its own list of files can be read, and does not look at a parent. With per-user isolation this fits into the 128
+characters for a name of up to 54, so for every SHA-1 id; for a SHA-256 id or a longer name the route asks for the list
+of files as above. Two cases are not told apart there, both in a repository that lacks objects: a merge whose own list
+of files is missing is answered as "File not found at commit", and a commit whose parent's list is missing as a failure
+with git's words although the file is not there.
 
 ## 5. Git history: a failure is shown as a failure
 

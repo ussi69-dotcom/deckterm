@@ -158,11 +158,15 @@ export async function checkDiscard(
   // request from there names untracked files only and brings no tracked entry.
   // A new folder there is one entry, or with -uall the files in it.
   const fresh = new Set(asked.untracked);
+  const holdsFresh = new Set<string>();
+  for (const path of fresh) {
+    for (const folder of foldersAbove(path)) holdsFresh.add(`${folder}/`);
+  }
   const replaced = asked.tracked
     .filter(({ rawStatus }) => rawStatus === "D ")
     .flatMap(({ path }) => [
       ...(fresh.has(path) ? [path] : []),
-      ...(asked.untracked?.some((place) => place.startsWith(`${path}/`)) ? [`${path}/`] : []),
+      ...(holdsFresh.has(`${path}/`) ? [`${path}/`] : []),
     ]);
   if (replaced.length > 0) {
     return {
