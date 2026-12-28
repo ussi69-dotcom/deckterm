@@ -1,7 +1,7 @@
 import { ApiRequest as Request } from "./test-support/api-request";
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import {
+import fsPromises, {
   chmod,
   lstat,
   mkdir,
@@ -503,6 +503,57 @@ test("C2-1j: what is made through a link inside a root is named by its real plac
   const renamed = await send("POST", "/api/files/rename", { from: at("a.txt"), to: at("b.txt") });
   expect(JSON.parse(renamed.body)).toEqual({ ok: true });
   expect((await readdir(join(folder, "real"))).sort()).toEqual(["b.txt", "sub"]);
+});
+
+test("C2-1l: how many links are read for a request, a listing, and a search with many matches", async () => {
+  const folder = join(allowedRoot, "count", "many");
+  await mkdir(join(folder, "deep"), { recursive: true });
+  for (let i = 0; i < 300; i += 1) await writeFile(join(folder, `f${i}.txt`), "needle\n");
+  await writeFile(join(folder, "deep", "lines.txt"), "haystack\n".repeat(40));
+  const reads = spyOn(fsPromises, "readlink");
+  const readsOf = async (request: () => Promise<{ status: number; body: string }>) => {
+    reads.mockClear();
+    const { status, body } = await request();
+    expect(status).toBe(200);
+    return { reads: reads.mock.calls.length, answer: JSON.parse(body) };
+  };
+  try {
+    const asked = encodeURIComponent(folder);
+    // One for each name below the root, however much the folder holds.
+    const read = await readsOf(() =>
+      send("GET", `/api/files/content?path=${encodeURIComponent(join(folder, "deep", "lines.txt"))}`),
+    );
+    expect(read.reads).toBe(4);
+    const browse = await readsOf(() => send("GET", `/api/browse?files=true&path=${asked}`));
+    expect([browse.answer.files.length, browse.reads]).toEqual([300, 2]);
+    const tree = await readsOf(() => send("GET", `/api/files/tree?cwd=${asked}`));
+    expect([tree.answer.files.length, tree.reads]).toEqual([301, 2]);
+    // A search follows the folder once, and each file with a match once.
+    const files = await readsOf(() => send("POST", "/api/files/search", { cwd: folder, query: "needle" }));
+    expect([files.answer.matches.length, files.reads]).toEqual([300, 2 + 300 * 3]);
+    const lines = await readsOf(() => send("POST", "/api/files/search", { cwd: folder, query: "haystack" }));
+    expect([lines.answer.matches.length, lines.reads]).toEqual([40, 2 + 4]);
+  } finally {
+    reads.mockRestore();
+    await rm(join(allowedRoot, "count"), { recursive: true });
+  }
+});
+
+test("C2-1m: a path with a NUL character or of an extreme length is refused, never a server error", async () => {
+  for (const [path, words] of [
+    [join(allowedRoot, "a\0b"), true],
+    [join(allowedRoot, "hello.txt\0"), true],
+    [`${allowedRoot}/${"n".repeat(300)}`, true],
+    [`${allowedRoot}${"/a".repeat(20_000)}`, true],
+    [`${outsideRoot}${"/a".repeat(20_000)}`, false],
+  ] as const) {
+    const answer = await refusedRead(path);
+    expect(answer.status).toBe(403);
+    expect(JSON.parse(answer.body).message.includes("does not exist")).toBe(words);
+    for (const { status } of Object.values(await answersFor(path))) {
+      expect([400, 403]).toContain(status);
+    }
+  }
 });
 
 test("C2-2: task create with a forbidden root is denied and writes a foundation audit deny row", async () => {
