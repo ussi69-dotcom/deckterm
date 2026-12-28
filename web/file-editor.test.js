@@ -384,6 +384,35 @@ test("save mine as a new file never overwrites: a taken name is asked again", as
   expect(questions[2].message).toBe('"taken.md" already exists in this folder. Choose another name.');
 });
 
+test("a save question says that the file is gone only when the server says that it is not there", async () => {
+  const { forbiddenRootDetail } = require("../backend/forbidden-root.ts");
+  const refused = {
+    error: "Forbidden path",
+    reason: "no_matching_root",
+    ...forbiddenRootDetail({ path: "/w/a.md", subject: "path", mayBeMissing: true }),
+  };
+  const ask = async (status, body) => {
+    const alerts = [];
+    const { editor, questions } = editorWith(async () => ({ ok: false, status, json: async () => body }), []);
+    editor.alertImpl = (text) => alerts.push(text);
+    expect(await editor.resolveSaveConflict("/w/a.md", "mine")).toEqual({ outcome: "cancelled" });
+    return { alerts, asked: questions.map((q) => q.message) };
+  };
+  const gone = { alerts: [], asked: ['"a.md" was removed from disk after you opened it. Your version is still here.'] };
+  expect(await ask(404, { error: "Cannot read file", reason: "not_found" })).toEqual(gone);
+  expect(await ask(403, { ...refused, missing: true })).toEqual(gone);
+  // A refusal is told as every other one, and nothing is asked.
+  const stays = "Your version stays in the editor, unsaved.";
+  expect(await ask(403, refused)).toEqual({ alerts: [`${refused.message} ${stays}`], asked: [] });
+  expect(await ask(403, { ...refused, missing: "yes" })).toEqual({ alerts: [`${refused.message} ${stays}`], asked: [] });
+  const off = await ask(403, { error: "DeckTerm account disabled", reason: "user_disabled" });
+  expect(off).toEqual({ alerts: [expect.stringContaining("turned off")], asked: [] });
+  expect(await ask(500, {})).toEqual({
+    alerts: [`The version on disk could not be read. ${stays}`],
+    asked: [],
+  });
+});
+
 test("an outcome is applied to the open editor; Cancel leaves it unsaved", () => {
   const editor = new FileEditor({ fetchImpl: async () => ({}), alertImpl: () => {}, confirmImpl: () => true });
   let doc = "mine";

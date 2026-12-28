@@ -929,8 +929,9 @@ class FileEditor {
   }
 
   // The version on disk now: { exists: true, content, mtimeMs }, or
-  // { exists: false } when the file is gone, or { error } when it cannot be
-  // read.
+  // { exists: false } when the file is gone, or { error } with the sentence to
+  // show when it cannot be read. A 403 says with `missing` that the file is not
+  // there; without it, it is a refusal like any other.
   async readDiskVersion(path) {
     try {
       const res = await this.fetchImpl(
@@ -947,9 +948,15 @@ class FileEditor {
           ...(sha256 ? { sha256 } : {}),
         };
       }
-      if (res.status === 404 || body.reason === "no_matching_root")
+      if (res.status === 404 || (res.status === 403 && body.missing === true))
         return { exists: false };
-      return { error: body.error || "The version on disk could not be read." };
+      return {
+        error: editorFailureText(
+          body,
+          res.status,
+          "The version on disk could not be read.",
+        ),
+      };
     } catch {
       return { error: "The version on disk could not be read." };
     }
