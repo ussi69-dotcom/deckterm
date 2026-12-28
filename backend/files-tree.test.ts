@@ -245,9 +245,11 @@ test("the listing of a repository that was cloned only in part fetches nothing",
     expect(partial.probe(["ls-files"]).started).toBe(true);
     const res = await tree(partial.repo);
     expect(res.status).toBe(200);
-    expect(((await res.json()) as any).files.map((f: any) => f.relativePath)).toEqual([
-      "a.txt",
-    ]);
+    // Nothing is listed that could not be read without the lost folder: a git
+    // that goes on without it lists the file beside it, a newer git fails for
+    // the whole listing, and the route then lists nothing.
+    const listed = ((await res.json()) as any).files.map((f: any) => f.relativePath);
+    expect(["a.txt"]).toEqual(expect.arrayContaining(listed));
     expect(partial.started()).toBe(false);
   } finally {
     partial.remove();
