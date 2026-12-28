@@ -18,7 +18,7 @@ release candidate.
 - Git history: a folder that is named after a commit's id no longer breaks that commit's list of files. Before, the list showed a failure from Git.
 - Git history: with per-user isolation, the files of a merge are listed also in a repository with SHA-256 ids, and a file that is not there at a commit is told as that. Before, both failed.
 - Git history: with per-user isolation, the diff of one file of a commit is shown, also where the panel cannot show the file's two sides next to each other. Before, it said "Git diff failed" there. Unlike the three repairs above, this one needs the root helper of this release: run the root step again to install it (install guide, section 7); until then this one view fails as before.
-- Git panel history and the diff tabs of IDE mode: when one side of a file's diff could not be read, the view says why. Before, it showed that side as empty, as if the commit had added or removed the whole file.
+- Git panel history and the diff tabs of IDE mode: when one side of a file's diff could not be read, the view says why. Before, it showed that side as empty, as if the commit had added or removed the whole file. For API users: without per-user isolation, the refusal of `GET /api/files/content` has the field `missing` with the value `true` when the file is not there and its folder lies inside an allowed root.
 
 ## [1.0.0-rc.23] - 2026-12-28
 

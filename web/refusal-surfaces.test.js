@@ -1591,11 +1591,15 @@ test("IDE diff tab: a file that was deleted on the disk is an empty side", async
   const detail = forbiddenRootDetail({ path: "/x/a.txt", subject: "path", mayBeMissing: true });
   for (const disk of [
     jsonAnswer(404, { error: "Cannot read file", reason: "not_found" }),
-    jsonAnswer(403, { error: "Forbidden path", reason: "no_matching_root", ...detail }),
+    jsonAnswer(403, { error: "Forbidden path", reason: "no_matching_root", ...detail, missing: true }),
   ]) {
     const tab = await openDiffTabWith({ mode: "working" }, { HEAD: textAnswer("old") }, { disk });
     expect([tab.asked, tab.drawn, tab.shown]).toEqual([["/x/a.txt"], [["old", "", "a.txt"]], []]);
   }
+  // The same refusal without the field: a link that leads nowhere, for example.
+  const disk = jsonAnswer(403, { error: "Forbidden path", reason: "no_matching_root", ...detail });
+  const tab = await openDiffTabWith({ mode: "working" }, { HEAD: textAnswer("old") }, { disk });
+  expect([tab.drawn, tab.shown]).toEqual([[], [["p", "muted", expect.stringContaining('"/x/a.txt" is outside')]]]);
 });
 
 test("IDE diff tab: without a known top folder no file is read, and the tab says so once", async () => {

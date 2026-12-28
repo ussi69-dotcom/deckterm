@@ -183,12 +183,13 @@ test("gitShowSide: no answer, or one that cannot be read, is a failure", () => {
 
 // The file on the disk, from the answer of GET /api/files/content: only a file
 // that is not there is an empty side.
-const refusedPath = (path, options) => ({
+const refusedPath = (path, options, more) => ({
   status: 403,
   body: {
     error: "Forbidden path",
     reason: "no_matching_root",
     ...forbiddenRootDetail({ path, subject: "path", ...options }),
+    ...more,
   },
 });
 
@@ -200,9 +201,9 @@ test("gitDiskSide: the text of the file, also an empty one", () => {
 test("gitDiskSide: a file that is not there is an empty side, in both answers the server has for it", () => {
   // With per-user isolation.
   expect(gitDiskSide({ status: 404, body: { error: "Cannot read file", reason: "not_found" } })).toEqual({ text: "" });
-  // Without it: a path inside the allowed roots that could not be found.
-  for (const path of ["/srv/repo/gone.txt", '/srv/repo/a "b".txt', `/srv/${"long/".repeat(200)}gone.txt`]) {
-    expect(gitDiskSide(refusedPath(path, { mayBeMissing: true }))).toEqual({ text: "" });
+  // Without it: the refusal of a path, with the server's word that it is not there.
+  for (const mayBeMissing of [true, false]) {
+    expect(gitDiskSide(refusedPath("/srv/repo/gone.txt", { mayBeMissing }, { missing: true }))).toEqual({ text: "" });
   }
 });
 
@@ -211,6 +212,9 @@ test("gitDiskSide: a refused path is a failure, whatever its name says", () => {
     refusedPath("/srv/elsewhere"),
     refusedPath("/srv/elsewhere", { scope: "granted" }),
     refusedPath("/srv/this or does not exist. txt"),
+    // A link that leads outside or nowhere, a folder that may not be entered.
+    refusedPath("/srv/repo/link", { mayBeMissing: true }),
+    refusedPath("/srv/repo/link", { mayBeMissing: true }, { missing: "yes" }),
     { status: 403, body: { error: "Forbidden path", reason: "no_matching_root" } },
     { status: 403, body: { error: "Cannot read file", reason: "permission" } },
     { status: 403, body: { error: "DeckTerm account disabled", reason: "user_disabled" } },

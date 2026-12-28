@@ -1,8 +1,9 @@
 import { ApiRequest as Request } from "./test-support/api-request";
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { forbiddenRootDetail } from "./forbidden-root";
 import {
   bootstrapFirstAdmin,
   initializeFoundationState,
@@ -147,6 +148,87 @@ test("C2-1b: denied file access returns a structured, explainable payload", asyn
   expect(insideBody.reason).toBe("no_matching_root");
   expect(insideBody.message).toContain("does not exist");
 });
+
+// The refused read of a file, with its whole body as it was sent.
+async function refusedRead(path: string, route = "/api/files/content") {
+  const res = await app.fetch(
+    new Request(`http://deckterm.test${route}?path=${encodeURIComponent(path)}`),
+  );
+  return { path, status: res.status, body: await res.text() };
+}
+const refusal = (path: string, mayBeMissing: boolean, more = {}) => ({
+  path,
+  status: 403,
+  body: JSON.stringify({
+    error: "Forbidden path",
+    reason: "no_matching_root",
+    ...forbiddenRootDetail({ path, subject: "path", mayBeMissing }),
+    ...more,
+  }),
+});
+
+test("C2-1c: a read says 'missing' only for a name that is not there in a folder inside an allowed root", async () => {
+  const at = (...parts: string[]) => join(allowedRoot, "missing", ...parts);
+  const outside = join(outsideRoot, "missing");
+  await mkdir(at("folder"), { recursive: true });
+  await mkdir(outside);
+  await writeFile(join(outside, "there.txt"), "there");
+  await writeFile(at("file.txt"), "file");
+  await symlink(at("folder"), at("link-inside"));
+  await symlink(at("folder"), join(outside, "link-back"));
+  await symlink(outside, at("link-outside"));
+  await symlink(join(outside, "there.txt"), at("link-to-file"));
+  await symlink(at("nowhere"), at("link-to-nothing"));
+  await symlink(join(outside, "nowhere"), at("link-to-nothing-outside"));
+
+  for (const [path, words] of [
+    [at("gone.txt"), true],
+    [at("folder", "gone.txt"), true],
+    [at("link-inside", "gone.txt"), true],
+    [join(outside, "link-back", "gone.txt"), false],
+  ] as const) {
+    expect(await refusedRead(path)).toEqual(refusal(path, words, { missing: true }));
+  }
+
+  // Everything else is answered as before, to the byte. `words`: whether the
+  // message ends with "or does not exist".
+  for (const [path, words] of [
+    [join(outside, "there.txt"), false],
+    [join(outside, "gone.txt"), false],
+    [at("link-to-file"), false],
+    [at("link-outside", "there.txt"), false],
+    [at("link-outside", "gone.txt"), true],
+    [at("link-to-nothing"), true],
+    [at("link-to-nothing-outside"), true],
+    [at("no-folder", "gone.txt"), true],
+    [at("file.txt", "gone.txt"), true],
+  ] as const) {
+    expect(await refusedRead(path)).toEqual(refusal(path, words));
+  }
+
+  // Only the read of a file's text says it.
+  const gone = at("gone.txt");
+  expect(await refusedRead(gone, "/api/files/download")).toEqual(refusal(gone, true));
+});
+
+// The superuser enters every folder.
+test.skipIf(process.getuid?.() === 0)(
+  "C2-1d: a read says nothing of a name in a folder that the service may not enter",
+  async () => {
+    const locked = join(allowedRoot, "locked");
+    await mkdir(locked);
+    await writeFile(join(locked, "there.txt"), "there");
+    await chmod(locked, 0o000);
+    try {
+      for (const name of ["there.txt", "gone.txt"]) {
+        const path = join(locked, name);
+        expect(await refusedRead(path)).toEqual(refusal(path, true));
+      }
+    } finally {
+      await chmod(locked, 0o700);
+    }
+  },
+);
 
 test("C2-2: task create with a forbidden root is denied and writes a foundation audit deny row", async () => {
   const res = await app.fetch(

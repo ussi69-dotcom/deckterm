@@ -5707,6 +5707,25 @@ async function rejectedPathMayBeMissingForRoots(
   return rejectedPathMayBeMissing(inputPath, roots);
 }
 
+// Whether a path refused by resolveAllowedPath is one whose name is not there,
+// in a folder that resolveAllowedPath allows. Everything else is false, so the
+// answer tells nothing of a place outside the allowed roots: another folder, a
+// link (also one that leads nowhere), a folder that may not be entered.
+async function isMissingInAllowedFolder(inputPath: string): Promise<boolean> {
+  const path = resolve(inputPath);
+  const folder = await resolveAllowedPath(dirname(path));
+  if (!folder) return false;
+  const place = join(folder, basename(path));
+  if (await isReservedStateRealPath(place)) return false;
+  const fs = await import("fs/promises");
+  try {
+    await fs.lstat(place);
+    return false;
+  } catch (err: unknown) {
+    return (err as { code?: string }).code === "ENOENT";
+  }
+}
+
 // The state folder as it is set and with its links resolved (the two can
 // differ), for isReservedStatePath. Both the folder frozen at import and the
 // one of the current environment are read, as the doctor's redaction does
@@ -8938,12 +8957,14 @@ async function resolveExecFsContext(
  * behavior is byte-identical; brokered uses the lexical segment-boundary policy
  * (`matchGrantedRoot`, Codex #9) — no realpath, no fs touch — then the same
  * capability check. The returned `root`+`relPath` feed `getFsExecutor(ctx)`.
+ * `sayMissing`: the legacy refusal of a name that is not there also has the
+ * field `missing` (isMissingInAllowedFolder).
  */
 async function resolveScopedFsPath(
   c: any,
   ctx: FsExecutorContext,
   clientPath: string,
-  opts: { allowMissing?: boolean } = {},
+  opts: { allowMissing?: boolean; sayMissing?: boolean } = {},
 ): Promise<
   | { ok: true; root: string; relPath: string; rootId: string }
   | { ok: false; status: number; body: Record<string, unknown> }
@@ -8972,6 +8993,9 @@ async function resolveScopedFsPath(
             subject: "path",
             mayBeMissing: await rejectedPathMayBeMissingForRoots(clientPath),
           }),
+          ...(opts.sayMissing && (await isMissingInAllowedFolder(clientPath))
+            ? { missing: true }
+            : {}),
         },
       };
     }
@@ -19886,7 +19910,9 @@ export function createWebApp(
     if (!execCtx.ok) {
       return c.json(execCtx.body, { status: execCtx.status as any });
     }
-    const scoped = await resolveScopedFsPath(c, execCtx.ctx, requestedPath);
+    const scoped = await resolveScopedFsPath(c, execCtx.ctx, requestedPath, {
+      sayMissing: true,
+    });
     if (!scoped.ok)
       return c.json(scoped.body, { status: scoped.status as any });
     // Under per-user isolation the stat and the read are two root helper

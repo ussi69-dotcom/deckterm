@@ -72,18 +72,13 @@ function gitShowSide(answer, { noCommitIsEmpty = false } = {}) {
 
 // The same for the file on the disk, from the answer of GET /api/files/content.
 // A file that is not there is 404 with per-user isolation. Without it, it is a
-// 403 like any refused path, and only the words "or does not exist" of the
-// server's detail (backend/forbidden-root.ts) tell it from a real refusal; the
-// path comes first in them, so a file's own name cannot be taken for them.
+// 403 like any refused path, and the field `missing` tells it from the others;
+// the words "or does not exist" of the message do not (a link, for example).
 function gitDiskSide(answer) {
   const { status, body } = answer || {};
   const notThere =
     (status === 404 && body?.reason === "not_found") ||
-    (status === 403 &&
-      body?.reason === "no_matching_root" &&
-      String(body.message).startsWith(
-        `"${body.path}" is outside the allowed roots (${body.setting}) or does not exist.`,
-      ));
+    (status === 403 && body?.missing === true);
   return notThere ? { text: "" } : gitShowSide(answer);
 }
 

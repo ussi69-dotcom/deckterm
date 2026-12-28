@@ -146,6 +146,10 @@ test("the database, the setup token file and any other file of the state folder 
       expect(JSON.stringify(body)).not.toContain("needle in state");
     }
   }
+  // Nor whether a name is there.
+  const gone = await get("/api/files/content", "path", join(stateDir, "gone.txt"));
+  expect(gone.status).toBe(403);
+  expect(await gone.json()).not.toHaveProperty("missing");
 });
 
 test("a link in the root that leads into the state folder opens nothing", async () => {
