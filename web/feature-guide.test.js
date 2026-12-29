@@ -217,7 +217,7 @@ test("the Monitor has its lines, and What's what leaves out what is not offered"
   expect(titles({ hidden: ["monitor"] })).toEqual(titles().filter((title) => title !== "Monitor"));
 });
 
-test("what the Monitor reads has its own line, which its button shows", () => {
+test("what the Monitor reads has its own line, which its entry in the menu shows", () => {
   const text = describeAction("monitor-reads");
   expect(text).toMatch(/reads/);
   expect(text).toMatch(/how often/);
@@ -225,7 +225,7 @@ test("what the Monitor reads has its own line, which its button shows", () => {
   expect(text.length).toBeLessThanOrEqual(MAX_DESCRIPTION_LENGTH);
   expect(text).not.toMatch(/\n/);
   const view = readFileSync(new URL("./host-monitor-view.js", import.meta.url), "utf8");
-  expect(view).toContain('describeAction?.("monitor-reads")');
+  expect(view).toContain('title: kit.tooltipOf("monitor-reads")');
 });
 
 test("the services of the host have their four lines: the part and its three buttons", () => {

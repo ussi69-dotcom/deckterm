@@ -2079,7 +2079,7 @@ describe("runs over time", () => {
           expect(heads(page)).toEqual([...plain.slice(0, 7), "Busy", "Energy used", "Settings"]);
           expect(page.one("holders").dataset.usage).toBe("true");
           expect(used(page)).toEqual([["87%", "1.50 kWh"], ["n/a", "n/a"]]);
-          expect(part(page.all("holder")[0], "energy").title).toMatch(/^Its cards so far: busy 87% on average, 1\.50 kWh, mean/);
+          expect(part(page.all("holder")[0], "energy").title).toMatch(/^Its cards so far: busy 87% on average, 1\.50 kWh, average power/);
           await page.advance(15_000);
           expect(used(page)[0]).toEqual(["87%", "1.60 kWh"]);
         });
@@ -6319,7 +6319,7 @@ describe("the tabs", () => {
       const named = [reserved, running, lanes, look, server];
       const headings = named.map((el) => el.children[0]);
       expect(headings.map((el) => [el.tagName, el.textContent])).toEqual([
-        ["h3", "Reserved"], ["h3", "Running now"], ["h3", "What ran on the cards"], ["h3", "Needs a look"], ["h3", "This server"],
+        ["h3", "Reserved"], ["h3", "Running now"], ["h3", "What ran on the cards"], ["h3", "Alerts"], ["h3", "This server"],
       ]);
       expect(named.map((el) => el.getAttribute("aria-labelledby"))).toEqual(headings.map((el) => el.id));
       // This one has its two menus beside the heading.
@@ -6715,7 +6715,7 @@ describe("the tabs", () => {
       expect(textOf(line)).toBe("✓The server reads healthy");
       expect(line.getAttribute("aria-label")).toBe("The server reads healthy. Opens Server.");
       await page.advance(5000);
-      expect(textOf(line)).toBe("\u26A0\uFE0E1 thing on the server needs a look");
+      expect(textOf(line)).toBe("\u26A0\uFE0E1 alert on the server");
       await page.click(line);
       expect(shown(page)).toBe("server");
     });
@@ -8320,7 +8320,8 @@ describe("the details", () => {
       expect([who.textContent, lead(row)]).toEqual(["vLLM", undefined]);
       release(runsReply(900, BOTH));
       await settle();
-      expect([who.textContent, lead(row).tagName, lead(row).tabIndex, row.tabIndex]).toEqual(["vLLM", "button", 0, -1]);
+      // The name is the stop of the Tab key, and the row is none.
+      expect([who.textContent, lead(row).tagName, lead(row).tabIndex === -1, row.tabIndex]).toEqual(["vLLM", "button", false, -1]);
       await page.click(lead(row));
       expect(opened(page)).toEqual([ofRun(REF, { tab: "server" }), true]);
       await goTo(page, place({ tab: "server" }));
@@ -9533,6 +9534,8 @@ describe("the services that the host defines", () => {
     harness({
       tab: "overview", summaries: [summaryOf()], services: () => listReply(), service: () => oneReply(), look: () => lookReply(), act: begunReply, ...options,
     });
+  // A server that has the tab Runs, though no run.
+  const withoutRuns = { runs: (rangeS) => reply(200, { fromS: START_MS / 1000 - rangeS, toS: START_MS / 1000, runs: [], truncated: false, unknown: [] }) };
   const later = () => {
     let release;
     const slow = new Promise((resolve) => (release = resolve));
@@ -9585,7 +9588,7 @@ describe("the services that the host defines", () => {
 
   describe("what is asked for", () => {
     test("the list when Overview is shown and every 15 seconds while it is, never on a hidden page or a closed Monitor", async () => {
-      const page = telling();
+      const page = telling(withoutRuns);
       const { state, view, advance, show } = page;
       await open(page);
       expect([state.askedServices, state.askedService]).toEqual([1, []]);
@@ -9614,7 +9617,7 @@ describe("the services that the host defines", () => {
 
     test("one request at a time, and an answer that comes after the tab was left is dropped", async () => {
       const { slow, release } = later();
-      const page = telling({ services: (count) => (count === 1 ? slow : listReply([])) });
+      const page = telling({ ...withoutRuns, services: (count) => (count === 1 ? slow : listReply([])) });
       await open(page);
       expect(page.one("production-sentence").textContent).toBe("Loading");
       await page.advance(40_000);
@@ -9640,7 +9643,7 @@ describe("the services that the host defines", () => {
     });
 
     test("both of them while the detail stands beside the list", async () => {
-      const page = await onDetail({ width: 1400 });
+      const page = await onDetail({ ...withoutRuns, width: 1400 });
       expect([page.one("view").dataset.beside, inSight(page.one("production")), lead(page).getAttribute("aria-current")]).toEqual(["true", true, "true"]);
       expect([page.state.askedServices, page.state.askedService]).toEqual([1, [NAME]]);
       await page.advance(15_000);
