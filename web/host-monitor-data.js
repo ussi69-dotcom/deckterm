@@ -245,8 +245,54 @@
     return `${first} / ${wattsText(limit)}`;
   }
 
+  // --------------------------------------------------------------- filters
+
+  // What the Monitor is narrowed to (design: docs/plans/2026-12-29-host-monitor-one-screen-design.md,
+  // "The filters"), here and below as filter: at most one model by its full name (modelNameOf),
+  // one card by its position and one stretch of time { fromS, toS }; null where nothing is chosen.
+  const NO_FILTER = { model: null, card: null, time: null };
+  const isFiltered = ({ model, card, time }) => model !== null || card !== null || time !== null;
+
+  // The full name of the model of a holder or a run; null without one: a program is no model, and
+  // the name of an unnamed container has its id in it, which belongs into no address.
+  const modelNameOf = (who) => (who?.engine && who.model ? holderText(who) : null);
+
+  // Is a holder or a run of the chosen model and on the chosen card? One that nobody knows (null)
+  // is not. The time is asked for by itself (ranIn).
+  function fits(who, { model, card }) {
+    if (model !== null && modelNameOf(who) !== model) return false;
+    // A run names its cards by their positions, a holder has what it holds on each.
+    return card === null || (who?.cards ?? []).some((held) => (held?.index ?? held) === card);
+  }
+
+  // Did a run that was seen have a part in the chosen time? range: that of its answer, up to now.
+  const ranIn = (run, answer, range, time) =>
+    time === null || placeInRange(run.firstSeenS, endOfRun(run, answer, range).toS, time) !== null;
+  const passes = (run, answer, range, filter) => fits(run, filter) && ranIn(run, answer, range, filter.time);
+
+  // The same of a run known from its record alone: neither its model nor its cards are known, and
+  // with one time that one counts.
+  function passesRecorded(run, { model, card, time }) {
+    if (model !== null || card !== null) return false;
+    if (time === null) return true;
+    const [startS, endS] = [known(run.startedAtS), known(run.endedAtS)];
+    return (startS ?? endS) !== null && placeInRange(startS ?? endS, endS ?? startS, time) !== null;
+  }
+
+  // The range as the texts take it: with a chosen time a run "began before" that. Its end stays
+  // that of the answer, or a run that goes on would seem to be as long as the chosen time.
+  const toldRange = (range, { time }) => (time === null ? range : { ...range, fromS: time.fromS });
+
+  // The answers are for a range that ends now, and a chosen time can begin before that. "" when it
+  // does not. what: what the answer has, as the beginning of the sentence.
+  function knownFromText(answer, { rangeS, time = null }, what) {
+    if (!answer || time === null || answer.fromS - time.fromS <= MINUTE_S) return "";
+    return `${what} are known here only from ${whenText(answer.fromS, { toS: answer.toS, rangeS })} on: what was before is not told.`;
+  }
+
   // ---------------------------------------------------------------- ranges
 
+  const MINUTE_S = 60;
   const RAW_KEEP_S = 3600;
   const MINUTES_KEEP_S = 48 * 3600;
   const MAX_STEPS = 720;
@@ -271,6 +317,10 @@
       refreshMs: bucketS === 60 ? 60_000 : 300_000,
     };
   }
+
+  // The same for a time that is over, which the server answers from its minutes for as long as it
+  // keeps them (span() in the same file). nowS: the server's time of now.
+  const spanStepS = ({ fromS }, nowS) => (nowS - fromS <= MINUTES_KEEP_S ? MINUTE_S : 900);
 
   function duration(seconds) {
     if (seconds < 60) return `${Math.round(seconds)} s`;
@@ -552,9 +602,11 @@
     nothing: "No engine reported in this range",
     axisWidth: TIMELINE_AXIS_PX,
     // The sum; an engine that is not known may have written more. Holders that
-    // share a page are each told its rate: it counts once for their port.
-    now: ({ engines }) => {
-      const byPort = new Map(enginesOf(engines).map(({ port, tokensOutPerS }) => [port, known(tokensOutPerS)]));
+    // share a page are each told its rate: it counts once for their port. With a chosen model
+    // or card only of those engines.
+    now: ({ engines, holders }, filter = NO_FILTER) => {
+      const isMeant = ({ holderId }) => fits(holdersOf(holders).find(({ id }) => id === holderId), filter);
+      const byPort = new Map(enginesOf(engines).filter(isMeant).map(({ port, tokensOutPerS }) => [port, known(tokensOutPerS)]));
       const rates = [...byPort.values()];
       const reported = rates.filter((rate) => rate !== null);
       if (reported.length === 0) return NOT_REPORTED;
@@ -771,11 +823,11 @@
   const heldValue = (panel, summary) =>
     isServerPanel(panel) || cardsRest(summary) ? heldFigure(summary, panel.title) : null;
 
-  function valueNow(panel, summary, mode) {
+  function valueNow(panel, summary, mode, filter = NO_FILTER) {
     if (!summary) return NOT_REPORTED;
     const held = heldValue(panel, summary);
     if (held !== null) return held.text;
-    if (panel.now) return panel.now(summary);
+    if (panel.now) return panel.now(summary, filter);
     if (typeof mode === "number") return `GPU ${mode} · ${panel.one(cardOf(summary, mode))}`;
     const several = cardsOf(summary).length > 1;
     const text = panel.all(summary, several);
@@ -856,8 +908,9 @@
   // title: the name in full, sample: the pattern for the legend, where the mark
   // does not say it; both only of the engines' lines, of EXTRA_PANELS, of
   // HEALTH_PANELS and of GROUP_PANELS.
-  function linesOf(panel, { keys, history, summary, runs, volumes, looks }) {
-    if (panel === ENGINE_PANEL) return engineLines({ keys, history, summary, runs, looks });
+  // filter: only the engines' lines are narrowed by it.
+  function linesOf(panel, { keys, history, summary, runs, volumes, looks, filter }) {
+    if (panel === ENGINE_PANEL) return engineLines({ keys, history, summary, runs, looks, filter });
     if (HEALTH_PANELS.includes(panel)) return extraLines(panel, { keys: keys.filter((key) => !isEmptyLine(history, key)), volumes });
     if (EXTRA_PANELS.includes(panel)) return extraLines(panel, { keys, volumes });
     if (Object.values(GROUP_PANELS).includes(panel)) return groupLines({ keys, history, summary });
@@ -944,11 +997,12 @@
   // same holds for the cards and the engines in a pause by the switch alone.
   // readUntil: what readUntil() gives, for a legend that tells of now: after a pause a step that
   // begins before its end is not the newest value either. null: of a time that may be long over.
-  function legendFor(panel, { keys, history, index = null, summary = null, runs = null, volumes = [], looks, readUntil: until = null }) {
+  // filter: as linesOf takes it, here and in chartInput.
+  function legendFor(panel, { keys, history, index = null, summary = null, runs = null, volumes = [], looks, readUntil: until = null, filter = NO_FILTER }) {
     const format = panel.pastFormat ?? panel.format;
     const held = index === null && hostPauses(summary);
     const cardsHeld = held || (index === null && hasPauseFile(summary) && cardsRest(summary));
-    return linesOf(panel, { keys, history, summary, runs, volumes, looks }).map((each) => {
+    return linesOf(panel, { keys, history, summary, runs, volumes, looks, filter }).map((each) => {
       const { key, card, label, style, title = "", sample = "" } = each;
       const line = drawnLine(history, each);
       const unread = isOfCards(key) ? cardsHeld : held && !isCount(key);
@@ -974,10 +1028,10 @@
   }
 
   // A tenth of room above the highest reading and the highest limit of the
-  // cards shown.
-  function automaticTop(panel, { keys, history, summary, mode, top }) {
-    const readings = keys.flatMap((key) => {
-      const line = lineOf(history, key);
+  // cards shown. lines: those that are drawn (linesOf).
+  function automaticTop(panel, { lines, history, summary, mode, top }) {
+    const readings = lines.flatMap((each) => {
+      const line = drawnLine(history, each);
       return line?.max ?? line?.avg ?? [];
     });
     const limits = cardsOf(summary).flatMap((gpu) => limitsFor(panel, { summary, mode, highlighted: gpu.index }));
@@ -993,9 +1047,10 @@
   // What createChart().setData() of web/host-chart.js takes for one panel.
   // top: the top its automatic axis had so far, which only grows; the result
   // holds the next one.
-  function chartInput(panel, { keys, history, summary, runs = null, volumes = [], looks, mode, highlighted = null, top = null }) {
+  function chartInput(panel, { keys, history, summary, runs = null, volumes = [], looks, mode, highlighted = null, top = null, filter = NO_FILTER }) {
     const { min: yMin, max } = axisFor(panel, { summary, mode });
-    const nextTop = max === null ? automaticTop(panel, { keys, history, summary, mode, top }) : null;
+    const lines = linesOf(panel, { keys, history, summary, runs, volumes, looks, filter });
+    const nextTop = max === null ? automaticTop(panel, { lines, history, summary, mode, top }) : null;
     const yMax = max ?? nextTop ?? panel.emptyTop ?? EMPTY_TOPS[panel.series];
     // Memory is drawn in GiB, so that the axis is labelled at round GiB; bytes
     // per second and what the groups hold in the unit of the top, which all labels
@@ -1009,7 +1064,7 @@
     const nothing = history.t.map(() => null);
     return {
       t: history.t,
-      series: linesOf(panel, { keys, history, summary, runs, volumes, looks }).map((each) => {
+      series: lines.map((each) => {
         const { key, label, style: { token, dash, width } } = each;
         const line = drawnLine(history, each);
         const drawn = { key, label, color: token, dash, width, values: scaled(line?.avg ?? nothing) };
@@ -1536,12 +1591,17 @@
   // engines followed each other on a port, each has a line of its own with its own steps
   // (of: the key in the history, only: those steps). A line of which nobody knows whose it
   // is looks like the server's own.
-  function engineLines({ keys, history, summary, runs, looks = modelLooks(runs, summary) }) {
+  // With a filter it goes by the steps on every port: of each line only what an engine of the
+  // chosen model and card wrote is left, in the look and with the name that the line has without
+  // it. A chosen time can be before anything that is known of a port: a line has the name of who
+  // is there now only where that one was there then.
+  function engineLines({ keys, history, summary, runs, looks = modelLooks(runs, summary), filter = NO_FILTER }) {
+    const narrowed = isFiltered(filter);
     const lines = portLines({ keys, history, summary, runs, looks }).flatMap((line) => {
       const port = Number(ENGINE_KEY.exec(line.key)[1]);
       const holder = holderOnPort(summary, port);
-      if (enginesOnPort(runs, port, holder).full.length < 2) return [line];
-      const parts = enginesInTime(lineOf(history, line.key), history, runs, port, holder);
+      if (!narrowed && enginesOnPort(runs, port, holder).full.length < 2) return [line];
+      const parts = enginesInTime(lineOf(history, line.key), history, runs, port, holder, filter);
       if (parts.length === 0) return [line];
       return parts.map(({ full, name, only }) => ({
         key: `${line.key} ${full ?? ""}`,
@@ -1555,10 +1615,11 @@
         style: styleOfModel(looks, full),
       }));
     });
-    return withPatterns(lines).map((line) => {
+    const named = withPatterns(lines).map((line) => {
       const alone = line.full === null || lines.every((other) => other.key === line.key || other.label !== line.label);
       return { ...line, label: alone ? line.label : `${line.label}, ${line.port ?? `port ${ENGINE_KEY.exec(line.key)[1]}`}` };
     });
+    return narrowed ? named.filter(({ only }) => only.some(Boolean)) : named;
   }
 
   const styleOfModel = (looks, full) => looks.get(full)?.style ?? { ...SERVER_STYLE, mark: "" };
@@ -1606,9 +1667,10 @@
   // Which engine wrote what on a port that several had in the range: one entry per engine
   // and model with something in the history, in the order of their first step, and one
   // without a name for the steps in which nobody is known on the port. only: which steps
-  // are its own. Empty when none of them has a step here.
+  // are its own, and with a filter also of the chosen model and card. Empty when none of them has
+  // a step here; with a filter there is an entry for every step.
   const NEAR_RUN_S = 60;
-  function enginesInTime(line, { t, stepS }, answer, port, holder) {
+  function enginesInTime(line, { t, stepS }, answer, port, holder, filter) {
     const spans = runsOf(answer)
       .filter((run) => portOf(run) === port)
       .map((run) => {
@@ -1617,7 +1679,9 @@
         return { who: run, fromS: run.firstSeenS, toS: left ? run.lastSeenS : (known(run.endedAtS) ?? Infinity) };
       });
     if (holder !== null && !spans.some(({ who, toS }) => who.id === holder.id && toS === Infinity)) {
-      spans.push({ who: holder, fromS: Math.max(-Infinity, ...spans.map(({ toS }) => toS)), toS: Infinity });
+      // In a time that is chosen it was there only from its own start on.
+      const leastS = filter.time === null ? -Infinity : (known(holder.startedAtS) ?? Infinity);
+      spans.push({ who: holder, fromS: Math.max(leastS, ...spans.map(({ toS }) => toS)), toS: Infinity });
     }
     // The one with most of the step, else the nearest: a page is read a little after the list.
     const near = Math.max(stepS, NEAR_RUN_S);
@@ -1628,16 +1692,17 @@
         .sort((a, b) => b.share - a.share || b.fromS - a.fromS);
       return shares[0]?.who ?? null;
     };
+    const narrows = filter.model !== null || filter.card !== null;
     const parts = new Map();
     line.avg.forEach((value, step) => {
       if (known(value) === null) return;
       const who = ownerAt(t[step]);
       const full = who === null ? null : holderText(who);
       if (!parts.has(full)) parts.set(full, { full, short: who && holderText(who, { short: true }), only: t.map(() => false) });
-      parts.get(full).only[step] = true;
+      parts.get(full).only[step] = !narrows || fits(who, filter);
     });
     const found = [...parts.values()];
-    if (found.every(({ full }) => full === null)) return [];
+    if (!isFiltered(filter) && found.every(({ full }) => full === null)) return [];
     // The same short name from two places is still two models.
     return found.map((part) => ({ ...part, name: found.some((other) => other !== part && other.short === part.short) ? part.full : part.short }));
   }
@@ -1655,16 +1720,19 @@
   // which cards, from when to when, and how fast it wrote. place: where it lies in the
   // range, in percent. look: that of its line in the panel above, or without one that of its
   // engine and model. mean is over the whole run, highest that of the steps in the range.
-  // more: how many there are besides.
+  // more: how many there are besides. With a filter only those that pass it, placed in the chosen
+  // time; nothing: whether it is the filter that leaves none. knownFrom: knownFromText().
   const MAX_ENGINE_RUNS = 12;
-  function engineRuns(answer, { keys, history, summary, looks = modelLooks(answer, summary), ...range }) {
-    const lines = history ? engineLines({ keys, history, summary, runs: answer, looks }) : [];
-    const found = runsOf(answer).flatMap((run) => {
+  function engineRuns(answer, { keys, history, summary, looks = modelLooks(answer, summary), filter = NO_FILTER, ...whole }) {
+    const range = toldRange(whole, filter);
+    const lines = history ? engineLines({ keys, history, summary, runs: answer, looks, filter }) : [];
+    const read = runsOf(answer).filter((run) => portOf(run) !== null);
+    const found = read.flatMap((run) => {
+      if (!fits(run, filter)) return [];
       const port = portOf(run);
-      if (port === null) return [];
       const times = runTimes(run, answer, range);
       const open = known(run.endedAtS) === null;
-      const place = open && run.firstSeenS > range.toS ? { left: 100, width: 0 } : placeInRange(run.firstSeenS, times.toS, range);
+      const place = placeOfRun(run, times.toS, range, filter);
       return place ? [{ run, port, times, open, place }] : [];
     });
     found.sort((a, b) => b.open - a.open || b.times.toS - a.times.toS || b.run.firstSeenS - a.run.firstSeenS || (a.run.id < b.run.id ? -1 : 1));
@@ -1693,7 +1761,8 @@
         text: runText(run, answer, range, { full: true }),
       };
     });
-    return { rows, more: found.length - rows.length, cut: Boolean(answer?.truncated) };
+    const knownFrom = read.length > 0 ? knownFromText(answer, { ...range, time: filter.time }, "Runs") : "";
+    return { rows, more: found.length - rows.length, cut: Boolean(answer?.truncated), nothing: isFiltered(filter) && rows.length === 0 && read.length > 0 && knownFrom === "", knownFrom };
   }
 
   // "GPU 0 to 3", "GPU 0, 2": the cards of a run where there is little room.
@@ -1770,6 +1839,14 @@
     if (toS < range.fromS || fromS > range.toS || (toS === range.fromS && fromS < toS)) return null;
     const left = shareOfRange(fromS, range);
     return { left, width: Math.round((shareOfRange(toS, range) - left) * 1000) / 1000 };
+  }
+
+  // Where a run lies in the range, or in the chosen time; null: outside. An open run is there now,
+  // whatever the clock says of its beginning.
+  function placeOfRun(run, toS, range, { time }) {
+    if (time !== null) return placeInRange(run.firstSeenS, toS, time);
+    if (known(run.endedAtS) === null && run.firstSeenS > range.toS) return { left: 100, width: 0 };
+    return placeInRange(run.firstSeenS, toS, range);
   }
 
   // A clock time; with the day in longer ranges, as under the charts' cursor,
@@ -2048,14 +2125,15 @@
   }
 
   // The lane of the runs whose record gives both times, below the cards' lanes; none when
-  // there is no such run in the range. What was not read says nothing of them.
-  function recordedLane(answer, range) {
+  // there is no such run in the range. What was not read says nothing of them. drawn: the time
+  // that the lanes are of.
+  function recordedLane(answer, range, drawn, filter) {
     const rowEnds = [];
     const segments = recordedOf(answer)
-      .filter((run) => recordedTimes(run, range).both)
+      .filter((run) => recordedTimes(run, range).both && passesRecorded(run, filter))
       .sort((a, b) => a.startedAtS - b.startedAtS || (a.id < b.id ? -1 : 1))
       .flatMap((run) => {
-        const place = placeInRange(run.startedAtS, run.endedAtS, range);
+        const place = placeInRange(run.startedAtS, run.endedAtS, drawn);
         if (!place) return [];
         return [
           {
@@ -2113,24 +2191,31 @@
   // known from their record alone. fromS, toS: the range drawn, which is the charts' own;
   // it may end a little after the answer. row: runs that share a card at the same time lie
   // below each other. looks: with them (modelLooks) every segment has the colour of its model.
-  function runBand(answer, { cards, rangeS, fromS = answer.fromS, toS = answer.toS, old = false, looks = null }) {
-    const range = { fromS, toS, rangeS, old };
+  // filter: a run of another model than the chosen one stays as an outline (faint), so that
+  // nobody takes a card for free; with a chosen time the lanes are of that time. nothing: whether
+  // it is the filter that leaves no run; bare: whether the lanes have nothing at all then.
+  function runBand(answer, { cards, rangeS, fromS = answer.fromS, toS = answer.toS, old = false, looks = null, filter = NO_FILTER }) {
+    const range = toldRange({ fromS, toS, rangeS, old }, filter);
+    const drawn = filter.time ?? range;
     const runs = byBeginning(runsOf(answer));
+    const knownFrom = knownFromText(answer, { rangeS, time: filter.time }, "Runs");
     const unread = unreadStretches(answer, range).flatMap((stretch) => {
-      const place = placeInRange(stretch.fromS, stretch.toS, range);
+      const place = placeInRange(stretch.fromS, stretch.toS, drawn);
       if (!place || place.width === 0) return [];
       const [from, to] = [stretch.fromS, stretch.toS].map((atS) => whenText(atS, range));
       return [{ ...place, text: `Nothing was read from ${from} to ${to}.` }];
     });
+    // Nor is a card free where nothing is known of its runs.
+    if (knownFrom) unread.unshift({ ...placeInRange(drawn.fromS, answer.fromS, drawn), text: knownFrom });
     const lanes = cards.map((index) => {
       const rowEnds = [];
       const segments = runs.flatMap((run) => {
         if (!run.cards.includes(index)) return [];
         const end = endOfRun(run, answer, range);
         const open = known(run.endedAtS) === null;
-        // An open run is there now, whatever the clock says of its beginning.
-        const place = open && run.firstSeenS > toS ? { left: 100, width: 0 } : placeInRange(run.firstSeenS, end.toS, range);
+        const place = placeOfRun(run, end.toS, range, filter);
         if (!place) return [];
+        const faint = !fits(run, filter);
         return [
           {
             key: runKey(run),
@@ -2138,19 +2223,24 @@
             // Nothing follows a run that has not ended.
             row: freeRow(rowEnds, run.firstSeenS, open ? Infinity : end.toS),
             state: end.state,
-            before: run.firstSeenS < fromS,
+            before: run.firstSeenS < drawn.fromS,
             label: holderText(run, { short: true }),
-            text: runText(run, answer, range),
+            text: `${runText(run, answer, range)}${faint ? " Not of the chosen model." : ""}`,
             ...(looks && { token: looks.get(holderText(run)).style.token }),
+            ...(faint && { faint }),
           },
         ];
       });
       return { ...namedCard(index), rows: Math.max(1, rowEnds.length), segments, unread };
     });
-    const recorded = recordedLane(answer, range);
-    const note = answer.truncated ? CUT_TEXT : "";
+    const recorded = recordedLane(answer, range, drawn, filter);
+    const note = [answer.truncated ? CUT_TEXT : "", knownFrom].filter(Boolean).join(" ");
     let empty = "";
-    if (unread.length === 0 && recorded.length === 0 && lanes.every(({ segments }) => segments.length === 0)) {
+    const bare = unread.length === 0 && recorded.length === 0 && lanes.every(({ segments }) => segments.length === 0);
+    const all = runs.length + recordedOf(answer).length;
+    const shown = [...lanes, ...recorded].some(({ segments }) => segments.some(({ faint = false }) => !faint));
+    const nothing = isFiltered(filter) && !shown && all > 0 && knownFrom === "";
+    if (bare && !nothing) {
       const elsewhere = runs.length > 0 && lanes.length === 1;
       // One with less than two times is in the list of runs only.
       const none = recordedOf(answer).length > 0 ? "The Monitor saw no run in this range" : "No run in this range";
@@ -2158,14 +2248,16 @@
     }
     return {
       lanes: [...lanes, ...recorded],
-      fromText: whenText(fromS, range),
-      toText: whenText(toS, range),
+      fromText: whenText(drawn.fromS, range),
+      toText: whenText(drawn.toS, range),
       unread: unread.length > 0,
       // Said beside the runs there are; empty is said in place of the lanes.
       note,
       // The same of the runs on the lane "Recorded only".
       recordedNote: recordedNote(answer),
       empty,
+      nothing,
+      bare,
     };
   }
 
@@ -2530,7 +2622,8 @@
   //   figure: the name of the choice that was made, or null; one that these runs do not
   //   have gives way to the first they have;
   //   references: a group's key -> that of the configuration that was chosen for it;
-  //   range: { rangeS, fromS, toS, old } as the band is drawn with.
+  //   range: { rangeS, fromS, toS, old } as the band is drawn with;
+  //   filter: only the runs that pass it are compared.
   // For the detail of one run it also has
   //   of each group its reference: { key, label, statistics (statisticsOf, or null when none
   //     of its runs counts), middle, range }, the last two as its row writes them;
@@ -2538,11 +2631,18 @@
   //     its value of the figure (null: not known) and the same written, why it does not
   //     count (null: it does), and runAgainst;
   //   leftOut: { key, why } of each run of the answer that is in no group.
-  function compareRuns(answer, { figure: wanted = null, references = new Map(), range }) {
-    const entries = runsOf(answer)
+  function compareRuns(answer, { figure: wanted = null, references = new Map(), range: whole, filter = NO_FILTER }) {
+    const range = toldRange(whole, filter);
+    // What a run is beside others, a part of one engine or the second one of a container, is
+    // said by all of them, whatever the filter leaves.
+    const everyEntry = runsOf(answer)
       .map((run) => ({ run, key: runKey(run), same: configurationKey(run), ...endOfRun(run, answer, range) }))
       .sort((a, b) => a.run.firstSeenS - b.run.firstSeenS || (a.run.id < b.run.id ? -1 : 1));
-    const onlyRecorded = recordedOf(answer).map((run) => ({ run, key: run.id, only: true }));
+    const everyPart = new Set(everyEntry.filter((entry) => partOfOneEngine(entry, everyEntry)));
+    const entries = everyEntry.filter(({ run }) => passes(run, answer, range, filter));
+    const onlyRecorded = recordedOf(answer)
+      .filter((run) => passesRecorded(run, filter))
+      .map((run) => ({ run, key: run.id, only: true }));
     // By the axis and the value alone it is known what such a run stands beside.
     const recorded = onlyRecorded.filter(({ run }) => axisOf(run) !== null);
     const tellsSteady = entries.some(({ run }) => run.steady !== undefined);
@@ -2553,7 +2653,7 @@
       return null;
     }
 
-    const parts = new Set(entries.filter((entry) => partOfOneEngine(entry, entries)));
+    const parts = new Set(entries.filter((entry) => everyPart.has(entry)));
     const together = new Map();
     for (const entry of entries) {
       if (entry.same === null || parts.has(entry)) continue;
@@ -2562,7 +2662,7 @@
     const groups = [...together].filter(([, own]) => own.some(hasEnded));
     const compared = groups.flatMap(([, own]) => own);
     const inOrder = entries.filter((entry) => compared.includes(entry));
-    const countedWith = oneRunPerRecord(inOrder);
+    const countedWith = oneRunPerRecord(everyEntry.filter((entry) => entry.same !== null && !everyPart.has(entry)));
     // Whether a figure of the records can count this very run.
     const isMeasurement = (entry) => (entry.only ? countsByRecord(entry) : countedWith.get(containerOf(entry.run)) === entry);
     const reasonOf = (entry, figure) => {
@@ -2745,7 +2845,7 @@
       models,
       leftOut: [...entries, ...onlyRecorded].filter(({ key }) => !shownKeys.has(key)).map((entry) => ({ key: entry.key, why: whyLeftOut(entry) })),
       sentences: [
-        alone && range.rangeS < RANGES.at(-1).seconds ? LONGER_TEXT : "",
+        alone && range.rangeS < RANGES.at(-1).seconds && !isFiltered(filter) ? LONGER_TEXT : "",
         figure.ofRecord ? OF_RECORD_TEXT : STEADY_TEXT,
         ...recordedSentences({
           recorded: onlyRecorded.filter(hasEnded),
@@ -2951,12 +3051,12 @@
 
   // The runs that ended, and those known from their record alone, the newest first. Of
   // such a one the end counts, or the beginning where no end is given.
-  function runRows(answer, { rangeS, fromS = answer?.fromS, toS = answer?.toS }) {
-    const range = { fromS, toS, rangeS };
+  function runRows(answer, { rangeS, fromS = answer?.fromS, toS = answer?.toS, filter = NO_FILTER }) {
+    const range = toldRange({ fromS, toS, rangeS }, filter);
     const seen = runsOf(answer)
-      .filter(({ endedAtS }) => known(endedAtS) !== null)
+      .filter((run) => known(run.endedAtS) !== null && passes(run, answer, range, filter))
       .map((run) => ({ run, endS: run.endedAtS, startS: run.firstSeenS }));
-    const recorded = recordedOf(answer).map((run) => {
+    const recorded = recordedOf(answer).filter((run) => passesRecorded(run, filter)).map((run) => {
       const [startS, endS] = [known(run.startedAtS), known(run.endedAtS)];
       return { run, only: true, endS: endS ?? startS ?? 0, startS: startS ?? endS ?? 0 };
     });
@@ -3282,6 +3382,25 @@
     return `A run ended unseen${seconds > 0 ? `, after at least ${heldText(seconds)}` : ""}: ${who}`;
   }
 
+  // The events of a chosen time by what the page has of the range: what held or happened in it,
+  // and of the stretches in which nothing was watched or read the part in it. The end of the
+  // answer stays: by it the times are written.
+  function eventsInTime(answer, time) {
+    if (!answer || time === null) return answer;
+    const { fromS, toS } = time;
+    const cut = (stretches) =>
+      stretches
+        ?.filter((stretch) => stretch.toS > fromS && stretch.fromS < toS)
+        .map((stretch) => ({ fromS: Math.max(stretch.fromS, fromS), toS: Math.min(stretch.toS, toS) }));
+    return {
+      ...answer,
+      concerns: answer.concerns.filter(({ beganAtS, endedAtS }) => beganAtS <= toS && (known(endedAtS) ?? Infinity) >= fromS),
+      happenings: answer.happenings.filter(({ atS }) => atS >= fromS && atS <= toS),
+      unknown: cut(answer.unknown),
+      holdersUnread: cut(answer.holdersUnread),
+    };
+  }
+
   // The range's concerns and happenings, the newest first; of one second in the
   // order of the answer. held: how long it held, or that it still does, or that nobody reads
   // now whether it does, or has read it again yet. detail: what a run used.
@@ -3383,6 +3502,7 @@
     INCOMPLETE_TEXT,
     NAMELESS,
     NEVER_PAUSED,
+    NO_FILTER,
     NOT_REPORTED,
     PANELS,
     RANGES,
@@ -3415,6 +3535,7 @@
     figureOf,
     figureShows,
     eventsBehind,
+    eventsInTime,
     extraPanels,
     groupRows,
     groupsSentence,
@@ -3432,13 +3553,16 @@
     hostPauses,
     inCapital,
     isCardPanel,
+    isFiltered,
     isServerPanel,
     keysFor,
     known,
+    knownFromText,
     legendFor,
     limitsFor,
     mergeHistories,
     modelLooks,
+    modelNameOf,
     momentText,
     namedCard,
     nearestInTime,
@@ -3460,6 +3584,8 @@
     sensorRows,
     shareOfRange,
     shortCards,
+    shortModel,
+    spanStepS,
     stateLine,
     steadyFigures,
     styleOf,

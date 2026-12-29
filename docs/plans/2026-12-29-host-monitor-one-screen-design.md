@@ -44,7 +44,7 @@ On a page that is not narrow, the cards, the lanes and the tokens are in view wi
 
 ## The lanes and the charts
 
-- Every card has a lane, whatever is chosen for the charts. A press on a segment opens its run at once. The segments
+- Every card has a lane, or the one that is chosen (see "The filters"). A press on a segment opens its run at once. The segments
   keep the arrow keys of the band under Runs, whose code they share, and what was not read is hatched as there.
 - The plots begin behind an axis of the same width in all charts, so that a moment is at one place in all of them and in the lanes.
 - "Run history" on Runs is open as the Monitor opens; who closes it by its line keeps it closed until the Monitor is closed.
@@ -69,6 +69,9 @@ One is open at a time, and none reaches over the Monitor's edge.
 
 **The range** has a button each for 15 min, 1 h, 6 h and 24 h, and a menu beside them for 5 min, 7 days and 30 days; while one of these is
 chosen the menu's button says so and none of the others does. In a Monitor under 720 px one menu has all seven.
+
+The menu "Filter" beside them always has that word on it, as several filters can hold; its button is marked while one does. A model and a
+card in it are choices that a second press takes back (`menuitemcheckbox`).
 
 **"More"** on the line on top has what is needed seldom: "Data sources", which is what the Monitor reads, and "Pause GPU sampling" for who
 may. While it is paused, "Resume" stands on the line itself. The question before either, what it says about running jobs and who may answer it stayed as they were.
@@ -97,6 +100,11 @@ browser's history.
 `cards` is `each` or the number of a card, and left out for all together; `cards=summary` of before means that too. An old address without
 `cards` meant a line for each card, which is kept only for the tab Cards, as only there it was seen. `figure` is `busy`, `memory`,
 `temperature` or `all`, and left out for the power.
+
+`model` is the full name of a model with its engine, at most 200 characters, and `time` two moments in whole seconds,
+`time=1800000000-1800002100`, from a minute to 30 days apart. Each is there only while that filter holds, on every tab and under every
+detail. A value that cannot be is left out. A model that the shown range does not have stays, with its chip, so that a link explains its
+empty page. As with the range, a change replaces the entry in the browser's history, so its Back does not step through filters.
 
 ## Where every part went
 
@@ -157,6 +165,49 @@ It never filters by itself. The page narrows only by "Only this model / card / t
 a chart; each filter is a chip that can be taken away. What runs now and the alerts are never filtered, so that a
 forgotten filter cannot hide a running model. Below 1100 px the panel takes the content's place.
 
+## The filters
+
+Three, each with at most one value, and all that hold count together: a card, a model by its full name with the engine, and a time.
+
+- **The card** is the choice of cards that the menus have: "All together", "Each card" and "All cards" are no filter, one card is. It is one
+  state, wherever it is chosen.
+- **A model** can be chosen where the engine and the model of a holder or a run are known. A program is none, and neither is a container of
+  which only the id is known. A run that is known from its record alone has neither a model nor a card, so it goes with either of the two
+  filters; its time counts.
+- **Where they come from**: "Only this model" and "Only this time" under the head of a run's detail and "Only this card" under that of a
+  card, which read as pressed while they hold and take the filter away again; the menu "Filter" with the models of the shown range and of
+  now, the cards, and "Clear all" while something holds; and a drag with the mouse over a chart or over the lanes for the time.
+- **The drag** draws a band. Less than 8 px is a press as before, and Escape gives it up. The chosen time is the whole minutes around the
+  band, at least one, and it ends with the last minute that is over: such a time does not change any more. The same holds for "Only this
+  time", which is the way by the keyboard. An address can have any whole seconds.
+- **The chips**: one for each filter that holds, in a row under the range, which is there only with a filter. Each has a button that takes
+  it away and says so to who hears it, and there is "Clear all" from two on. The keyboard goes to the next chip, or to the menu Filter.
+
+| Part | Model | Card | Time |
+|---|---|---|---|
+| The lanes | other runs stay as faint outlines | one lane | the axis is the time |
+| Tokens per second, its legend, "Which model ran when" | what an engine of it wrote | what an engine on it wrote | yes |
+| Runs: comparison and history | yes | yes | what ran in it, in part or whole |
+| Charts of the cards | no, and a line says so | yes | yes |
+| Server: its charts | no, and a line says so | no | yes |
+| Energy | no, and a line says so | its share, beside the total | no: it is of the range, and says so |
+| Event history | no | no | yes |
+| "Running now", the alerts, the line on top, what a detail says of its own run or card | no | no | no |
+
+- A run of another model stays in the lanes because its card was not free then. For the same reason a time from before the runs' answer is
+  hatched and named: the runs and the events are asked for by the range, and what was before it is not known here.
+- What a run is beside others, a part of one engine or the second run of a container, is judged by all runs of the range and not by
+  those that are left.
+- **Nothing left**: a part that a filter leaves nothing of says "Nothing matches the filter" with "Clear all" beside it, and never that
+  there was no run. The lines "Run history (0)" and "Compare configurations (0)" stay for that.
+- **The time in the charts**: their history is asked for between the two moments, as the details do it, and once, as nothing of it changes;
+  only a time from an address that is not over yet is asked for every minute. The step is a minute, or a quarter of an hour once the server
+  has dropped the minutes. Without a pointer the legends have the last step of it, with its moment, and the header of a chart has "now"
+  before the value of now. The runs, the events and the energy keep the pace of the range.
+- While a time is chosen no button of the range reads as the shown one. A range takes the time away, and without the time the range of
+  before is back. A server that answers no history between two moments cannot be asked for a time, so none can be chosen there.
+- The colours stay those of the whole range.
+
 ## A detail at the side
 
 - While the Monitor is at least 1100 px wide, its scrollbar included, an open detail is a panel of 440 px on the right, at every tab. The
@@ -169,7 +220,7 @@ forgotten filter cannot hide a running model. Below 1100 px the panel takes the 
   leads on inside the panel, from a run to its card, adds one. The row, segment or head whose detail is open has a frame, a name is in
   strong text, and both have `aria-current`. The open one pressed again leads to the beginning of its detail.
 - **The way out** is "Close" (an x), which leaves every detail at once, or "Back" while another detail is behind this one, one step. Both,
-  and Escape, keep the tab, the range and the choice of cards of now, and the entry that is reached gets them. The browser's own Back goes
+  and Escape, keep the tab, the range and the filters of now, and the entry that is reached gets them. The browser's own Back goes
   to what the entry before says. The keyboard goes back to the row that was pressed last; when it is in the tab by then, it stays there.
 - **A press in the tab while another detail is behind** the open one replaces only the open one: "Back" still leads to the one behind.
 - **Another tab** keeps a run, a card and the events beside it, on every tab. A service stays on Overview, where its list is, and closes on
@@ -198,7 +249,7 @@ in the lanes, the chart and the table; cards are told apart by number and place.
    nothing.
 3. Three tabs, the menus, plainer labels, old addresses, and the choice of busy, memory and temperature beside the power, which was a part
    of step 5: the tab Cards could not go without it.
-4. Filters, and a stretch of time chosen in a chart.
+4. Filters, and a stretch of time chosen in a chart. Only the page changed: the server's routes are those of before.
 5. The choice of figure at the engines' chart (queue, time to first token, cache), and the panel of a moment.
 
 ## Decided against

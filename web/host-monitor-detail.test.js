@@ -92,6 +92,9 @@ describe("addresses", () => {
       ["?monitor=events&from=runs&range=3600", place({ tab: "runs", detail: { kind: "events" }, rangeS: 3600 })],
       ["?monitor=runs&range=900", place({ tab: "runs", rangeS: 900 })],
       ["?monitor=overview&cards=0", place({ mode: 0 })],
+      ["?monitor=runs&model=vLLM%20%C2%B7%20example-org%2Fexample-model", place({ tab: "runs", model: "vLLM · example-org/example-model" })],
+      ["?monitor=overview&cards=1&time=1800000000-1800002100", place({ mode: 1, time: { fromS: 1_800_000_000, toS: 1_800_002_100 } })],
+      ["?monitor=card&card=0&from=runs&model=%3Cb%3E%26x%3D1&time=0-60", place({ tab: "runs", detail: { kind: "card", index: 0 }, model: "<b>&x=1", time: { fromS: 0, toS: 60 } })],
       ["?monitor=overview&cards=each&figure=all", place(EACH)],
       ["?monitor=overview&figure=busy", place({ figure: "busy" })],
       ["?monitor=server&range=3600&cards=each", place({ tab: "server", rangeS: 3600, mode: "cards" })],
@@ -134,7 +137,7 @@ describe("addresses", () => {
   });
 
   test("a value that is not in the table counts as left out", () => {
-    for (const search of ["?monitor", "?monitor=", "?monitor=nothing", "?monitor=constructor", "?monitor=overview&range=901", "?monitor=overview&range=1e3", "?monitor=overview&cards=all", "?monitor=overview&cards=cards", "?monitor=overview&figure=", "?monitor=overview&figure=noise", "?monitor=overview&cards=-1", "?monitor=overview&cards=01"]) {
+    for (const search of ["?monitor", "?monitor=", "?monitor=nothing", "?monitor=constructor", "?monitor=overview&range=901", "?monitor=overview&range=1e3", "?monitor=overview&cards=all", "?monitor=overview&cards=cards", "?monitor=overview&figure=", "?monitor=overview&figure=noise", "?monitor=overview&cards=-1", "?monitor=overview&cards=01", "?monitor=overview&model=", "?monitor=overview&model=a%0Ab", `?monitor=overview&model=${"a".repeat(201)}`, "?monitor=overview&time=100-130", "?monitor=overview&time=200-100", "?monitor=overview&time=now"]) {
       expect([search, parseAddress(search)]).toEqual([search, place()]);
     }
     // A detail of nothing is the tab under it.
@@ -209,6 +212,9 @@ describe("addresses", () => {
     expect(writeAddress(search, null)).toBe("?session=a%20b&flag&q=x+y&%3Fz=1&q=2");
     expect(writeAddress(`?monitor=run&run=${REF}&from=events&range=3600&card=1&cards=2&figure=all`, null)).toBe("");
     expect([writeAddress("", null), writeAddress("?", null), writeAddress(null, null)]).toEqual(["", "", ""]);
+    expect(writeAddress("?session=abc&monitor=runs&model=a&time=0-60", null)).toBe("?session=abc");
+    // Nor is a value written that would not be read.
+    expect(writeAddress("", place({ model: "a\nb", time: { fromS: 0, toS: 1 } }))).toBe("?monitor=overview");
     // Also one that is written in another way.
     expect(writeAddress("?a=1&%6Donitor=cards", null)).toBe("?a=1");
   });

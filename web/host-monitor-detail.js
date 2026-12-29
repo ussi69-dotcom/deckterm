@@ -10,7 +10,7 @@
 // ADDRESSES
 //
 // A place is what an address says of the Monitor:
-//   { tab, detail, rangeS, mode, figure }
+//   { tab, detail, rangeS, mode, figure, model, time }
 //   tab: the id of the shown tab; with a detail that of the tab under it.
 //   detail: null, { kind: "run", ref }, { kind: "card", index }, { kind: "service", name }, which
 //     is a service that the host defines (web/host-services.js), { kind: "events" }, which is
@@ -21,13 +21,17 @@
 //     "cards" (a line for each) or the position of one. Whether there is such a card is not
 //     known here.
 //   figure: what the charts of the cards show, the id of one of data.CARD_FIGURES.
+//   model: only where the Monitor is narrowed to one model: its full name, as data.modelNameOf()
+//     gives it. Whether the shown range has such a model is not known here.
+//   time: only where a stretch of time is chosen: { fromS, toS } in whole seconds, from a minute
+//     to 30 days. The card that the Monitor is narrowed to is mode.
 //   part: only in the place of an address of before that names a part of a tab: the place
 //     (data.SERVICES_PLACE) to go to there. It is written into no address.
 //
 // parseAddress(search) -> a place, or null when the Monitor is closed.
 //   search: location.search, with or without its "?". A value that is not in the design's
 //   table counts as left out: the usual range, all cards together, their power, the tab
-//   Overview, no detail. An address with one of the tabs of before (OLD_TABS) leads to where
+//   Overview, no detail, no model and no time. An address with one of the tabs of before (OLD_TABS) leads to where
 //   that is now, and is never written again.
 //   A reference in capital digits is the same one, as for the server; the place has it in
 //   small digits, and so has every address that is written.
@@ -137,7 +141,7 @@
 //     than the one asked for when that was a record's and the Monitor has seen the record's
 //     container since: the view then writes this one with replaceState, so that no entry is
 //     added to the browser's history.
-//   note: that another run has the same address, or "". key: the run's key.
+//   note: that another run has the same address, or "". key: the run's key. run: the run, only when shown.
 //   case: runCase(). head: { title, facts, cards }, title being the heading, facts as in a
 //     section, cards the cards that lead to their details, none when they are not known.
 //   sections, always in this order: "result", "valid", "varied", "against", "cards", "time",
@@ -191,13 +195,19 @@
     return typeof require !== "undefined" ? require("./host-monitor-tabs") : null;
   }
 
+  function resolveFilters() {
+    if (typeof window !== "undefined" && window.HostMonitorFilters) return window.HostMonitorFilters;
+    return typeof require !== "undefined" ? require("./host-monitor-filters") : null;
+  }
+
   const data = resolveData();
   const tabs = resolveTabs();
+  const filters = resolveFilters();
   const { known } = data;
 
   // ------------------------------------------------------------- addresses
 
-  const PARAMETERS = ["monitor", "run", "card", "service", "from", "range", "cards", "figure"];
+  const PARAMETERS = ["monitor", "run", "card", "service", "from", "range", "cards", "figure", "model", "time"];
   const DETAIL_KINDS = ["run", "card", "service", "events", "reads"];
   const FIRST_TAB = "overview";
   // The names of the tabs that are gone, with the place that each leads to. Cards had every
@@ -246,12 +256,15 @@
     const detail = detailIn(named, { ref: params.get("run"), index: params.get("card"), name: params.get("service") });
     const tab = DETAIL_KINDS.includes(named) ? params.get("from") : named;
     const { part = null, ...old } = OLD_TABS.get(tab) ?? { tab: tabIn(tab) };
+    const [model, time] = [filters.modelIn(params.get("model")), filters.timeNamed(params.get("time"))];
     return {
       tab: old.tab,
       detail,
       rangeS: rangeIn(params.get("range")),
       mode: modeOfAddress(params.get("cards"), old.mode ?? data.USUAL_MODE),
       figure: params.has("figure") ? figureIn(params.get("figure")) : (old.figure ?? data.USUAL_FIGURE),
+      ...(model !== null && { model }),
+      ...(time !== null && { time }),
       // Under a detail the tab is shown as it is.
       ...(part !== null && detail === null && { part }),
     };
@@ -274,6 +287,9 @@
       if (rangeS !== USUAL_RANGE_S) written.push(`range=${rangeS}`);
       if (mode !== data.USUAL_MODE) written.push(`cards=${mode === "cards" ? EACH_CARD : mode}`);
       if (figure !== data.USUAL_FIGURE) written.push(`figure=${figure}`);
+      const [model, time] = [filters.modelIn(place.model), filters.timeIn(place.time)];
+      if (model !== null) written.push(`model=${encodeURIComponent(model)}`);
+      if (time !== null) written.push(`time=${filters.timeName(time)}`);
     }
     return written.length > 0 ? `?${written.join("&")}` : "";
   }
@@ -801,6 +817,7 @@
       ref: refOf(run) ?? ref,
       note: twice ? SAME_ADDRESS : "",
       key: keyOf(run),
+      run,
       case: which,
       head: runHead(run, times, only),
       sections: [

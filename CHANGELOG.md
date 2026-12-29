@@ -15,12 +15,13 @@ release candidate.
 
 - Monitor, Overview: one screen for what runs now and what ran before. A column per card with its busy share, memory, power and temperature, and above the cards of a model its name, engine, tokens per second, queue and start. A model that runs on several cards stands over all of them. Below it, on one time axis and with one cursor: which model ran on which card, the tokens per second with a line per model, and the power of all cards. A model has the same colour in all of them.
 - Monitor: "Which model ran when", below the tokens per second: a row per run with its cards, start, end, duration, mean and highest speed.
-- Monitor, Services: the server's cards side by side under each holder, those it holds with what they do now.
+- Monitor: filters. A model, a card and a stretch of time narrow the charts and the lists: from the menu "Filter" beside the range, from the buttons "Only this model", "Only this time" and "Only this card" in a detail, or for the time by dragging over a chart with the mouse. Each filter that holds stands under the range and can be taken away there, and a link keeps it. What runs now and the alerts are never filtered.
 - Monitor: in a window at least 1100 px wide, the detail of a run, a card or a service opens at the side, and the tab beside it goes on. A press on another row shows that one in the same place. In a narrower window and on a phone it takes the content's place, as before.
 
 ### Changed
 
-- Monitor: it opens with the last 6 hours instead of 15 minutes. "Tokens per second" moved from the tab Services to Overview. For API users nothing changes. Design: `docs/plans/2026-12-29-host-monitor-one-screen-design.md`.
+- Monitor: three tabs instead of six. Overview has the charts of the cards, the tokens per second and the defined services, Runs was called Measuring, and Server has the processes on the cards. The events open at the side. Menus choose the figure, the cards and the rarer time ranges, and "More" on top has the data sources and the pause. Old links lead to the new places. The Monitor's window opens larger, with 1240 by 780 pixels.
+- Monitor: it opens with the last 6 hours instead of 15 minutes. For API users nothing changes. Design: `docs/plans/2026-12-29-host-monitor-one-screen-design.md`.
 
 ### Fixed
 
