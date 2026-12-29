@@ -1071,7 +1071,7 @@ test("a press in an open Git panel sends nothing while the account is turned off
           historyCwd: "/x",
           branches: {},
           selectedPath: "a.txt",
-          timelineEntries: [{ hash: "abc", shortHash: "abc", isRoot: true }],
+          timelineEntries: [{ hash: "abc", shortHash: "abc" }],
         };
         git._timelineRequest = 0;
         asked.length = 0;
@@ -1471,10 +1471,7 @@ function historyDiff(answers, asked) {
     state: {
       cwd: "/x",
       timelinePath: "a.txt",
-      timelineEntries: [
-        { hash: "new", shortHash: "new" },
-        { hash: "old", shortHash: "old", isRoot: true },
-      ],
+      timelineEntries: require("./git-timeline.js").buildTimelineEntries([{ hash: "new" }, { hash: "old" }]),
     },
     escapeHtml: (text) => String(text).replaceAll("<", "&lt;").replaceAll(">", "&gt;"),
     renderMergeDiff: async (...args) => void drawn.push(args),
@@ -1493,19 +1490,15 @@ test("Git panel history: a side that could not be read is told in place of the d
   }
 });
 
-test("Git panel history: a file that is not there at a commit, and the side before its first commit, stay empty", async () => {
+test("Git panel history: a file that is not there at a commit is an empty side", async () => {
   const absent = historyDiff({ old: NO_FILE, new: textAnswer("2") });
   await absent.git.showTimelineDiff(0);
   expect(absent.drawn).toEqual([["", "2", "a.txt"]]);
-  // Nothing comes before the first commit, so the server is not asked for it.
-  const asked = [];
-  const first = historyDiff({ old: textAnswer("1") }, asked);
-  await first.git.showTimelineDiff(1);
-  expect(first.drawn).toEqual([["", "1", "a.txt"]]);
-  expect(asked).toEqual(["old"]);
 });
 
-test("Git panel history: the last row of a list that may go on compares with the commit's parent", async () => {
+// The commit that added the file, a first commit, or the end of a cut list: the
+// server says which.
+test("Git panel history: the last row compares with the commit's parent, and says so when that is not on the disk", async () => {
   for (const [parent, before] of [
     [textAnswer("0"), "0"],
     [NO_FILE, ""],
@@ -1513,11 +1506,16 @@ test("Git panel history: the last row of a list that may go on compares with the
   ]) {
     const asked = [];
     const { git, drawn } = historyDiff({ "old~1": parent, old: textAnswer("1") }, asked);
-    git.state.timelineEntries[1].isRoot = false;
     await git.showTimelineDiff(1);
     expect(asked).toEqual(["old~1", "old"]);
     expect(drawn).toEqual([[before, "1", "a.txt"]]);
   }
+  const message = "The history of this copy ends here, so the older side is not on the server's disk.";
+  const edge = { status: 409, json: async () => ({ error: "Git show failed", message }) };
+  const { git, element, drawn } = historyDiff({ "old~1": edge, old: textAnswer("1") });
+  await git.showTimelineDiff(1);
+  expect(drawn).toEqual([]);
+  expect(element.innerHTML).toBe(`<p class="error">Git show failed: ${message}</p>`);
 });
 
 // The panel's ordinary diff of a.txt. `disk`: the answer of the files route,

@@ -1,6 +1,5 @@
 const { test, expect, describe } = require("bun:test");
 const {
-  EMPTY_TREE_SHA,
   TIMELINE_LIMIT,
   relativeDate,
   buildTimelineEntries,
@@ -46,19 +45,6 @@ describe("buildTimelineEntries", () => {
     expect(typeof rows[0].relativeDate).toBe("string");
   });
 
-  test("only the last (oldest) entry is the root commit", () => {
-    const rows = buildTimelineEntries(LOG);
-    expect(rows[0].isRoot).toBe(false);
-    expect(rows[1].isRoot).toBe(false);
-    expect(rows[2].isRoot).toBe(true);
-  });
-
-  test("the last entry of a list as long as was asked for is not taken as the root commit", () => {
-    const list = Array.from({ length: TIMELINE_LIMIT }, (_, i) => ({ hash: `c${i}` }));
-    expect(buildTimelineEntries(list).some((row) => row.isRoot)).toBe(false);
-    expect(buildTimelineEntries(list.slice(1)).at(-1).isRoot).toBe(true);
-  });
-
   test("derives short hash from full hash when hash field missing", () => {
     const rows = buildTimelineEntries([
       { fullHash: "deadbeef0000000000000000000000000000beef", message: "x" },
@@ -75,36 +61,19 @@ describe("buildTimelineEntries", () => {
 });
 
 describe("revPairForCommit", () => {
-  test("non-root commit diffs against the previous (older) revision", () => {
+  test("a commit diffs against the previous (older) revision", () => {
     const rows = buildTimelineEntries(LOG);
-    const pair = revPairForCommit(rows[0], rows[0].isRoot, rows[1]);
+    const pair = revPairForCommit(rows[0], rows[1]);
     expect(pair.ref).toBe(LOG[0].fullHash);
     expect(pair.prevRef).toBe(LOG[1].fullHash);
   });
 
-  test("root commit diffs against the empty tree", () => {
-    const rows = buildTimelineEntries(LOG);
-    const root = rows[2];
-    expect(root.isRoot).toBe(true);
-    const pair = revPairForCommit(root, root.isRoot, undefined);
-    expect(pair.ref).toBe(LOG[2].fullHash);
-    expect(pair.prevRef).toBe(EMPTY_TREE_SHA);
-    expect(pair.prevRef).toBe("4b825dc642cb6eb9a060e54bf8d69288fbee4904");
-  });
-
-  test("a complete list never needs a parent expression", () => {
-    const rows = buildTimelineEntries(LOG);
-    for (let i = 0; i < rows.length; i++) {
-      const pair = revPairForCommit(rows[i], rows[i].isRoot, rows[i + 1]);
-      expect(pair.prevRef).not.toContain("~");
-      expect(pair.prevRef).not.toContain("^");
+  test("the last row diffs against the commit's parent, however long the list is", () => {
+    for (const count of [1, 3, TIMELINE_LIMIT]) {
+      const rows = buildTimelineEntries(Array.from({ length: count }, (_, i) => ({ hash: `c${i}` })));
+      const last = `c${count - 1}`;
+      expect(revPairForCommit(rows.at(-1), undefined)).toEqual({ ref: last, prevRef: `${last}~1` });
     }
-  });
-
-  test("the last row of a cut list diffs against the commit's parent", () => {
-    const pair = revPairForCommit({ hash: "abc1234" }, false, undefined);
-    expect(pair.ref).toBe("abc1234");
-    expect(pair.prevRef).toBe("abc1234~1");
   });
 });
 

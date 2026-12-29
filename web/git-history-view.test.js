@@ -736,14 +736,11 @@ test("app.js: a file timeline answer that holds no list is shown as a failure, n
   expect(timeline()).toContain("No commit history for this file");
 });
 
-test("app.js: the file timeline takes the oldest commit as the first one only when the list is complete", async () => {
-  const list = (count) => Array.from({ length: count }, (_, i) => ({ hash: `c${i}` }));
-  for (const [count, isRoot] of [[49, true], [50, false]]) {
-    const { host, next } = gitManagerHost();
-    void host.showTimeline("a.txt");
-    await next("limit=50", (r) => r.answer({ commits: list(count) }));
-    expect(host.state.timelineEntries.at(-1).isRoot).toBe(isRoot);
-  }
+test("app.js: the file timeline asks for as many commits as it says", async () => {
+  const { host, next } = gitManagerHost();
+  void host.showTimeline("a.txt");
+  await next("limit=50", (r) => r.answer({ commits: [{ hash: "c0" }] }));
+  expect(host.state.timelineEntries).toHaveLength(1);
 });
 
 test("app.js: the Git panel's history never shows the commits of the folder before", async () => {

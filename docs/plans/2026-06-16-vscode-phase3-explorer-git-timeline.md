@@ -87,7 +87,7 @@ Tasks touch overlapping files, so they are **not** all parallelizable:
 - Modify: `web/styles.css` (timeline list rows)
 - Test: `web/git-timeline.test.js` (unit), `tests/git-timeline.spec.ts` (e2e)
 
-**Step 1 — failing unit test** for `buildTimelineEntries(logCommits)` and `revPairForCommit(commit, isRoot)` (root commit → diff against empty tree `4b825dc642cb6eb9a060e54bf8d69288fbee4904`).
+**Step 1 — failing unit test** for `buildTimelineEntries(logCommits)` and `revPairForCommit(commit, prevCommit)` (the last row → diff against the commit's parent `<sha>~1`, which the server answers as not there for a first commit).
 
 **Step 2 — run, expect FAIL.**
 

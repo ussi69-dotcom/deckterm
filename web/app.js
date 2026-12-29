@@ -6057,13 +6057,9 @@ class GitManager {
       `${path} @ ${entry.shortHash}`;
 
     // prevCommit = next-older revision of THIS file (undefined for the last
-    // row: the file's first commit, or the end of a list that was cut).
+    // row, which is compared with the commit's parent).
     const prevEntry = entries[index + 1];
-    const { ref, prevRef } = window.GitTimeline.revPairForCommit(
-      entry,
-      entry.isRoot,
-      prevEntry,
-    );
+    const { ref, prevRef } = window.GitTimeline.revPairForCommit(entry, prevEntry);
 
     try {
       const [original, modified] = await Promise.all([
@@ -6083,11 +6079,8 @@ class GitManager {
   }
 
   // One side of a diff via /api/git/show: { text }, or { error } with the
-  // sentence to show (gitShowSide in git-error.js, which takes `options`). The
-  // side before a file's first commit is empty without asking: the empty tree
-  // is no commit.
+  // sentence to show (gitShowSide in git-error.js, which takes `options`).
   async fetchRevisionContent(ref, relPath, options) {
-    if (ref === window.GitTimeline.EMPTY_TREE_SHA) return { text: "" };
     let answer = null;
     try {
       const cwd = this.state.cwd || this.currentCwd;
