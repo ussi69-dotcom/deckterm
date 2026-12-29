@@ -865,6 +865,23 @@ class GitScmViewController {
     this.renderHistory();
   }
 
+  // The Git panel has moved to another folder: what this view shows of the old
+  // one's branches goes at once, not with the new folder's status.
+  clearBranches() {
+    if (!this.root || !this.gitManager) return;
+    this._renderSig = null; // the next render() draws them in any case
+    const branchEl = this.q(".ide-scm-branch");
+    if (branchEl) branchEl.textContent = "";
+    this.renderBranches(this.gitManager);
+  }
+
+  // Reads the branches when their section is open. False when it is not.
+  readShownBranches() {
+    if (!this.root || this.collapsed.branches) return false;
+    void this.runAction(this.gitManager?.loadBranches?.());
+    return true;
+  }
+
   renderBranches(gm) {
     const body = this.q(".ide-scm-branches-body");
     const section = this.q(".ide-scm-branches");
@@ -892,7 +909,7 @@ class GitScmViewController {
     body.innerHTML = list
       .map((branch) => {
         const isCurrent = branch === current;
-        return `<div class="ide-scm-branch-item ${isCurrent ? "current" : ""}" data-branch="${this.esc(branch)}"><span class="ide-scm-branch-dot">${isCurrent ? "●" : "○"}</span><span class="ide-scm-branch-name">${this.esc(branch)}</span></div>`;
+        return `<div class="ide-scm-branch-item ${isCurrent ? "current" : ""}" data-branch="${this.esc(branch)}" data-cwd="${this.esc(gm.state.branchesCwd || "")}"><span class="ide-scm-branch-dot">${isCurrent ? "●" : "○"}</span><span class="ide-scm-branch-name">${this.esc(branch)}</span></div>`;
       })
       .join("");
   }
@@ -1135,7 +1152,8 @@ class GitScmViewController {
     // Branch switch.
     const branchItem = e.target.closest(".ide-scm-branch-item:not(.current)");
     if (branchItem) {
-      void this.runAction(gm.switchBranch?.(branchItem.dataset.branch));
+      const { branch, cwd } = branchItem.dataset;
+      void this.runAction(gm.switchBranch?.(branch, cwd));
       return;
     }
     // Stash actions.

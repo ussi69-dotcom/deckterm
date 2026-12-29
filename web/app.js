@@ -4004,6 +4004,7 @@ class GitManager {
       cwd: null,
       files: { staged: [], changes: [] },
       branches: { current: "", list: null }, // list null: not read yet
+      branchesCwd: null, // the folder the branches were asked in
       commits: [],
       stashes: [],
       stashesError: null, // why the stash list could not be read
@@ -4543,6 +4544,7 @@ class GitManager {
     if (window.AccessDenied?.callerAccountOff?.())
       return window.terminalManager?.explainAccountOff?.();
     const cwd = this.state.cwd || this.currentCwd;
+    this.state.branchesCwd = cwd;
     // The panel has moved to another folder: neither the list nor an error of
     // this one belongs there. Nothing is handed back then.
     const stale = () => (this.state.cwd || this.currentCwd) !== cwd;
@@ -4579,7 +4581,12 @@ class GitManager {
 
   renderBranches() {
     const container = this.panel.querySelector("#git-branches");
+    if (!this.state.branches.list) {
+      container.innerHTML = "";
+      return;
+    }
 
+    const cwd = this.state.branchesCwd;
     const html = this.state.branches.list
       .map((branch) => {
         const isCurrent = branch === this.state.branches.current;
@@ -4599,19 +4606,21 @@ class GitManager {
       .querySelectorAll(".git-branch-item:not(.current)")
       .forEach((el) => {
         el.addEventListener("click", () => {
-          this.switchBranch(el.dataset.branch);
+          this.switchBranch(el.dataset.branch, cwd);
         });
       });
   }
 
-  async switchBranch(branch) {
+  // `cwd`: the folder whose list the pressed row came from. Nothing is sent
+  // once the panel has left it.
+  async switchBranch(branch, cwd = this.state.cwd || this.currentCwd) {
+    if (cwd !== (this.state.cwd || this.currentCwd)) return;
     if (branch === this.state.branches.current) return;
     if (window.AccessDenied?.callerAccountOff?.())
       return window.terminalManager?.explainAccountOff?.();
 
     let status = 0;
     try {
-      const cwd = this.state.cwd || this.currentCwd;
       const res = await fetch("/api/git/checkout", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -4646,7 +4655,7 @@ class GitManager {
         title: "Couldn't switch branch",
         status,
         message: "The server's answer could not be read.",
-        retry: () => this.switchBranch(branch),
+        retry: () => this.switchBranch(branch, cwd),
       });
     }
   }
@@ -4749,8 +4758,8 @@ class GitManager {
     const generation = ++this._refreshGeneration;
     const stale = () => generation !== this._refreshGeneration;
 
-    // The commit list, the stashes and the file timeline belong to one folder:
-    // another folder starts with empty ones, not with the rows of the one before.
+    // The commit list, the stashes, the file timeline and the branches belong to
+    // one folder: another folder starts with empty ones, not with the rows of the one before.
     if (this.state.historyCwd !== cwd) {
       this.state.historyCwd = cwd;
       this.state.commits = [];
@@ -4758,9 +4767,14 @@ class GitManager {
       this.state.historyLoading = true;
       this.state.stashes = [];
       this.state.stashesError = null;
+      this.state.branches = { current: "", list: null };
+      this.state.branchesCwd = null;
+      this.panel.querySelector("#git-branch").textContent = "";
       this.renderHistory();
       this.renderStashes();
       this.clearTimeline();
+      this.renderBranches();
+      tm?.scmView?.clearBranches?.();
     }
 
     try {
@@ -4812,6 +4826,15 @@ class GitManager {
       // so the IDE Source Control view may have rendered the previous cwd's
       // result; re-render it from the settled state (deduped by signature).
       tm?.scmView?.render?.();
+      // An open list of branches is read once for a folder the panel came to:
+      // the IDE's section, else the panel's own.
+      if (
+        this.state.branchesCwd !== cwd &&
+        !tm?.scmView?.readShownBranches?.() &&
+        !this.panel.classList.contains("hidden") &&
+        !this.panel.querySelector("#git-branches").classList.contains("hidden")
+      )
+        void this.loadBranches();
 
       if (prevSelectedPath) {
         const allFiles = this.getAllFiles();

@@ -1152,7 +1152,7 @@ function gitActionPanel() {
   const { formatGitError } = require("./git-error.js");
   const text = [
     "  async loadBranches() {",
-    "  async switchBranch(branch) {",
+    "  async switchBranch(branch, cwd = this.state.cwd || this.currentCwd) {",
     "  async syncAction(op) {",
     "  async stashPush() {",
     "  async stashAction(action, index) {",

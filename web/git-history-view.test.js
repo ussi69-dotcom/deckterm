@@ -536,6 +536,10 @@ function gitManagerHost() {
     "  clearTimeline() {",
     "  async showTimeline(path) {",
     "  renderTimeline(path) {",
+    "  toggleBranches() {",
+    "  async loadBranches() {",
+    "  renderBranches() {",
+    "  async switchBranch(branch, cwd = this.state.cwd || this.currentCwd) {",
   ]
     .map((signature) => {
       const start = src.indexOf("\n" + signature + "\n");
@@ -561,17 +565,34 @@ function gitManagerHost() {
     window: { GitTimeline: require("./git-timeline.js") },
     console: { error() {} },
   };
+  const elements = new Map();
+  // The Branches list starts closed; its rows are read out of its HTML.
+  const branchList = makeFakeEl();
+  branchList.classList.add("hidden");
+  let rows = [];
+  branchList.querySelectorAll = () => {
+    rows = [...branchList.innerHTML.matchAll(/git-branch-item " data-branch="([^"]*)"/g)].map(
+      ([, branch]) => ({
+        dataset: { branch },
+        addEventListener(_type, handler) {
+          this.press = handler;
+        },
+      }),
+    );
+    return rows;
+  };
+  elements.set("#git-branches", branchList);
   const host = new Function(
     ...Object.keys(globals),
     "return ({\n" + bodies.join(",\n") + "\n});",
   )(...Object.values(globals));
-  const elements = new Map();
   const quiet = [
     "renderSyncState",
     "renderFiles",
     "highlightSelectedFile",
     "updateDiffModeUI",
     "closeOverflowMenu",
+    "showCommitStatus",
   ];
   Object.assign(host, Object.fromEntries(quiet.map((name) => [name, () => {}])), {
     state: {
@@ -585,7 +606,7 @@ function gitManagerHost() {
     _refreshGeneration: 0,
     _timelineRequest: 0,
     panel: {
-      classList: { add() {}, remove() {}, toggle() {} },
+      classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
       querySelector(sel) {
         if (!elements.has(sel)) elements.set(sel, makeFakeEl());
         return elements.get(sel);
@@ -607,6 +628,9 @@ function gitManagerHost() {
     host,
     waiting,
     next,
+    window: globals.window,
+    branches: () => branchList.innerHTML,
+    branchRows: () => rows,
     history: () => host.panel.querySelector("#git-history").innerHTML,
     timeline: () => host.panel.querySelector("#git-timeline").innerHTML,
     stashes: () => host.panel.querySelector("#git-stashes").innerHTML,
@@ -1104,4 +1128,96 @@ test("a turned-off account: the history asks nothing and shows the refusal's sen
     setCallerAccountOff(false);
     ctl.unmount();
   }
+});
+
+// ── The Branches list of the Git panel after a change of folder ──────────────
+
+// The panel in /old, with the branches of /old on screen.
+async function panelWithBranches() {
+  const panel = gitManagerHost();
+  const { host, next } = panel;
+  void host.refresh();
+  await next("/api/git/status", (r) => r.answer(statusOf("/old")));
+  await next("/api/git/log", (r) => r.answer({ commits: [] }));
+  await next("/api/git/stash", (r) => r.answer({ stashes: [] }));
+  host.toggleBranches();
+  await next("/api/git/branches?cwd=%2Fold", (r) => r.answer({ branches: ["main", "old"], current: "main" }));
+  expect(panel.branchRows().map((row) => row.dataset.branch)).toEqual(["old"]);
+  return panel;
+}
+
+test("app.js: in another folder the old branches go at once and the open Branches list is read for it", async () => {
+  const { host, waiting, next, branches, branchRows } = await panelWithBranches();
+  const [oldRow] = branchRows();
+  host.state.cwd = "/new";
+  void host.refresh();
+  expect([branches(), host.state.branches, host.panel.querySelector("#git-branch").textContent]).toEqual([
+    "",
+    { current: "", list: null },
+    "",
+  ]);
+  await next("/api/git/status?cwd=%2Fnew", (r) => r.answer(statusOf("/new")));
+  await next("/api/git/branches?cwd=%2Fnew", (r) => r.answer({ branches: ["main", "old", "new"], current: "main" }));
+  await next("/api/git/log", (r) => r.answer({ commits: [] }));
+  await next("/api/git/stash", (r) => r.answer({ stashes: [] }));
+  // A row of the old list sends nothing, also when the new folder has that branch.
+  oldRow.press();
+  await settle();
+  expect(waiting).toEqual([]);
+  // A refresh in the same folder keeps the list and does not read it again.
+  void host.refresh();
+  expect(branchRows().map((row) => row.dataset.branch)).toEqual(["old", "new"]);
+  await next("/api/git/status", (r) => r.answer(statusOf("/new")));
+  await next("/api/git/log", (r) => r.answer({ commits: [] }));
+  await next("/api/git/stash", (r) => r.answer({ stashes: [] }));
+  expect(waiting).toEqual([]);
+  branchRows()[1].press();
+  await next("/api/git/checkout", (r) => r.fail());
+});
+
+test("app.js: a closed Branches list, or a folder that is no repository, reads no branches after a change of folder", async () => {
+  const closed = await panelWithBranches();
+  closed.host.toggleBranches();
+  closed.host.state.cwd = "/new";
+  void closed.host.refresh();
+  await closed.next("/api/git/status", (r) => r.answer(statusOf("/new")));
+  expect(closed.waiting.map((r) => r.url)).toEqual(["/api/git/log?cwd=%2Fnew&limit=30"]);
+
+  const none = await panelWithBranches();
+  none.host.state.cwd = "/plain";
+  void none.host.refresh();
+  await none.next("/api/git/status", (r) => r.answer({ error: "Not a git repository", reason: "not_a_repository" }));
+  expect([none.waiting, none.branches()]).toEqual([[], ""]);
+});
+
+test("app.js: 'Try again' of a lost checkout sends nothing once the panel has left the folder", async () => {
+  const { host, waiting, next, branchRows, window } = await panelWithBranches();
+  let notice = null;
+  window.terminalManager = { showRefusalNotice: (options) => (notice = options) };
+  branchRows()[0].press();
+  await next("/api/git/checkout", (r) => r.fail());
+  void notice.retry();
+  await next("/api/git/checkout", (r) => r.fail());
+  host.state.cwd = "/new";
+  await notice.retry();
+  expect(waiting).toEqual([]);
+});
+
+test("app.js: the IDE's Branches section is cleared at once, and read in place of the panel's own list when it is open", async () => {
+  const { host, waiting, next, window } = await panelWithBranches();
+  const calls = [];
+  window.terminalManager = {
+    scmView: {
+      render() {},
+      clearBranches: () => calls.push("cleared"),
+      readShownBranches: () => Boolean(calls.push("read")),
+    },
+    async refreshExplorerDecorations() {},
+  };
+  host.state.cwd = "/new";
+  void host.refresh();
+  expect(calls).toEqual(["cleared"]);
+  await next("/api/git/status", (r) => r.answer(statusOf("/new")));
+  expect(calls).toEqual(["cleared", "read"]);
+  expect(waiting.map((r) => r.url)).toEqual(["/api/git/log?cwd=%2Fnew&limit=30"]);
 });
