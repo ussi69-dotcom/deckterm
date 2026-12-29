@@ -6038,7 +6038,19 @@ body.touch-input-mode .xterm .composition-view.active {
   border-radius: var(--radius-sm);
 }
 
-@container host-monitor (max-width: 899px) {
+/* Beside an open detail: still a table, without the bar, which the lanes above show too, and
+   without the highest figure. */
+@container host-monitor (min-width: 720px) and (max-width: 899px) {
+  :is(.host-monitor-engine-runs-names, .host-monitor-engine-run) {
+    grid-template-columns: 23px minmax(0, 1fr) 84px 92px 92px 84px 92px;
+  }
+
+  .host-monitor-engine-runs-table :is([data-part="when"], [data-part="highest"]) {
+    display: none;
+  }
+}
+
+@container host-monitor (max-width: 719px) {
   /* Read out, never seen: every figure carries its own label. */
   .host-monitor-engine-runs-head {
     position: absolute;
@@ -7920,6 +7932,11 @@ body.touch-input-mode .xterm .composition-view.active {
     grid-template-columns: repeat(auto-fill, minmax(116px, 1fr));
   }
 
+  /* The cards of a run are buttons in one line, not one below the other. */
+  .host-monitor-detail-fact[data-fact="cards"] {
+    grid-column: 1 / -1;
+  }
+
   /* Read out, never seen: every figure of a card carries its own label. */
   .host-monitor-detail-rows-head {
     position: absolute;
@@ -8012,6 +8029,14 @@ body.touch-input-mode .xterm .composition-view.active {
 /* The way out keeps its corner beside a long title. */
 .host-monitor-view[data-beside="true"] .host-monitor-detail-head {
   flex-wrap: nowrap;
+}
+
+/* A mouse needs no buttons as high as a finger does, however narrow the detail is. */
+@media (hover: hover) and (pointer: fine) {
+  .host-monitor-view[data-beside="true"] .host-monitor-detail :is(.host-monitor-detail-back, .host-monitor-detail-close, .host-monitor-detail-link, .host-monitor-detail-card) {
+    height: 26px;
+    min-width: 26px;
+  }
 }
 
 /* What leads to the detail that is open beside it: a frame, and a name in strong text with a
