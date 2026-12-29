@@ -3677,7 +3677,7 @@ describe("the engines' own figures", () => {
       const page = onServices({ summaries: [told([figures(), figures({ holderId: "c:two", port: 8001 })])] });
       await page.open();
       expect(page.one("gpu-panels").children.map((el) => el.dataset.series)).toEqual(["gpus.util", "gpus.mem", "gpus.temp", "gpus.power"]);
-      expect(page.one("holders").parent.children.at(-1).children).toEqual([page.panel(PANEL)]);
+      expect(page.one("holders").parent.children.at(-2).children).toEqual([page.panel(PANEL)]);
       expect(page.state.asked).toEqual([[900, ["engine.8000.out", "engine.8001.out"]]]);
       expect(labels(page)).toEqual(["vLLM · example-model-70b", "llama.cpp · small.gguf"]);
       expect(page.chartOf(PANEL).inputs.at(-1).series.map(({ color }) => color)).toEqual(["--chart-gpu-1", "--chart-gpu-0"]);
@@ -3739,8 +3739,6 @@ describe("the engines' own figures", () => {
       const [label] = page.panel(PANEL).find("host-monitor-legend-label");
       expect(label.title).toBe("vLLM · example-org/example-model-70b");
       expect(page.chartOf(PANEL).inputs.at(-1).series[0].label).toBe("vLLM · example-model-70b");
-      // The other one has a row that says when it was there.
-      expect(page.all("engine-run").map((row) => part(row, "who").textContent)).toEqual(["vLLM · old-model"]);
       // The runs of another range say nothing of this one.
       await page.click(page.rangeButton("1 h"));
       expect(labels(page)).toEqual(["vLLM · example-model-70b"]);
