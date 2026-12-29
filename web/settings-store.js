@@ -82,6 +82,10 @@
 // usual. A 400 without such a body (an answer of something in front of
 // DeckTerm) is a failure like any other: the batch stays for the next flush.
 //
+// Every request ends after 20 s at the latest, the end of its answer included,
+// and counts then as one that failed on the network. So a request that hangs
+// holds the saves behind it no longer than that.
+//
 // The person's account is turned off (web/access-denied.js,
 // callerAccountOff): the server refuses every request, so the store asks and
 // sends nothing more. A change is shown by the page and otherwise dropped, also
@@ -98,6 +102,7 @@ const PERSON_PRIVATE_SETTINGS_KEYS = Object.freeze([
 ]);
 const SETTINGS_FLUSH_DEBOUNCE_MS = 250;
 const SETTINGS_CONFLICT_ATTEMPTS = 3;
+const SETTINGS_REQUEST_LIMIT_MS = 20000;
 const SETTINGS_OWNER_CHANGED = "settings_owner_changed";
 const SETTINGS_FULL = "settings_full";
 const SETTINGS_REFUSED = "settings_refused";
@@ -356,12 +361,20 @@ function createSettingsStore({
     return false;
   }
 
+  // Every request of the store goes through here (see the header: the limit).
+  function requestSettings(options = {}) {
+    return fetchImpl("/api/settings", {
+      ...options,
+      signal: AbortSignal.timeout?.(SETTINGS_REQUEST_LIMIT_MS),
+    });
+  }
+
   // GET /api/settings: { status, body } with a body only for a usable answer
   // (one with a settings object). Throws when there is no answer. For a
   // turned-off account it is the refusal the server would give, unasked.
   async function readSettingsAnswer() {
     if (settingsAccountOff()) return { status: 403, body: null };
-    const res = await fetchImpl("/api/settings");
+    const res = await requestSettings();
     const status = Number(res?.status) || 0;
     if (!res || !res.ok) return { status, body: null };
     try {
@@ -629,7 +642,7 @@ function createSettingsStore({
         if (!Object.keys(entries).length) return;
         const body = { settings: entries, owner };
         if (expectVersions && Object.keys(expectVersions).length) body.expect = expectVersions;
-        const response = await fetchImpl("/api/settings", {
+        const response = await requestSettings({
           method: "PUT",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify(body),
