@@ -23,8 +23,11 @@
       head.append(heading, figure.el, cards.el);
       const panels = element("div", "gpu-panels");
       panels.append(...data.PANELS.filter((panel) => data.isCardPanel(panel)).map(view.buildPanel));
-      el.append(head, panels);
-      view.ui.overtime = { el, figure, cards, panels };
+      // That a chosen model does not narrow them (drawFilters).
+      const note = element("p", "overtime-note");
+      note.hidden = true;
+      el.append(head, note, panels);
+      view.ui.overtime = { el, figure, cards, note, panels };
       return el;
     }
 

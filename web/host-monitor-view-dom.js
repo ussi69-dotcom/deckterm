@@ -128,35 +128,50 @@
     }
 
     // entries: { id, label, choose } of each, of a choice whether it is chosen, and with title
-    // more to say of it. resting: what stands on the button while none of them is chosen; else
-    // it is the chosen one's label.
-    function drawMenu(menu, entries, { resting = "" } = {}) {
+    // more to say of it. toggles: a choice that a second press takes back, of which several can
+    // hold; apart: it begins another group; look: { token, sample } of the line drawn before it.
+    // resting: what stands on the button while none of them is chosen; else it is the chosen
+    // one's label. name: what stands on it always.
+    function drawMenu(menu, entries, { resting = "", name = null } = {}) {
       const held = menu.list.contains(doc.activeElement);
       const rows = arrange(menu.list, menu.rows, entries.map(({ id }) => String(id)), () => {
-        const row = { choose: null };
+        const row = { choose: null, sample: null, words: element("span", "menu-item-words") };
         row.el = button("menu-item", "", () => {
           // First, as what is chosen may take the keyboard further.
           closeMenu({ focus: true });
           row.choose();
         });
         row.el.tabIndex = -1;
+        row.el.append(row.words);
         return row;
       });
-      entries.forEach(({ label, chosen, choose, title = "" }, place) => {
+      entries.forEach(({ label, chosen, choose, title = "", toggles = false, apart = false, look = null }, place) => {
         const row = rows[place];
         row.choose = choose;
         row.el.title = title;
-        write(row.el, label);
-        row.el.setAttribute("role", chosen === undefined ? "menuitem" : "menuitemradio");
+        write(row.words, label);
+        if (look !== null) drawSample(row, look);
+        row.el.dataset.apart = String(apart);
+        row.el.setAttribute("role", chosen === undefined ? "menuitem" : toggles ? "menuitemcheckbox" : "menuitemradio");
         if (chosen !== undefined) row.el.setAttribute("aria-checked", String(chosen));
       });
       const chosen = entries.find((entry) => entry.chosen);
-      write(menu.words, chosen?.label ?? resting);
+      write(menu.words, name ?? chosen?.label ?? resting);
       menu.opener.dataset.chosen = String(chosen !== undefined);
-      menu.opener.setAttribute("aria-label", chosen ? `${menu.title}: ${chosen.label}` : menu.title);
+      menu.opener.setAttribute("aria-label", chosen && name === null ? `${menu.title}: ${chosen.label}` : menu.title);
       // The entry that had the keyboard is gone, or every one of them.
       if (held && !menu.list.contains(doc.activeElement)) closeMenu({ focus: true });
       if (entries.length === 0 && view.openedMenu === menu) closeMenu();
+    }
+
+    // The line of a model, as the legends have it.
+    function drawSample(row, { token, sample }) {
+      if (row.sample === null) {
+        row.sample = element("span", "legend-sample");
+        row.el.insertBefore(row.sample, row.words);
+      }
+      row.sample.style.color = `var(${token})`;
+      row.sample.style.background = sample;
     }
 
     // last: the keyboard goes to the last entry; else to the chosen one, or the first.

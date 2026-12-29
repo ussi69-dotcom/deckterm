@@ -78,6 +78,7 @@
       enlarge.title = "Enlarge";
       header.append(element("h3", "panel-title", panel.title), value, enlarge);
       const { frame, chartBox, limit, note } = buildFrame();
+      view.letDrag(frame, () => entry.chart?.timeAxis?.() ?? null);
       const legend = element("div", "legend");
       const sentence = element("p", "sentence", panel.sentence);
       el.append(header, frame, legend, sentence);
@@ -117,9 +118,11 @@
         // Only the cards' panels have a line per card.
         highlighted: data.isCardPanel(entry.panel) ? view.highlighted : null,
         top: entry.top,
+        filter: view.filterNow(),
       });
       entry.top = input.top;
-      entry.chart.setData(input);
+      const time = view.historyTime;
+      entry.chart.setData(time === null ? input : { ...input, span: [time.fromS, time.toS] });
       drawLimit(entry);
     }
 
@@ -141,14 +144,19 @@
       const items = data.legendFor(entry.panel, {
         keys,
         history: view.history,
-        index: view.cursor,
+        index: shownStep(),
         summary: view.summary,
         runs: view.shownRuns(),
         volumes: view.volumes,
         readUntil: view.readUntil,
+        filter: view.filterNow(),
       });
       writeLegend(entry, items);
     }
+
+    // The step whose values the legends have: the one under the cursor; without a cursor that of
+    // now (null), or the last one of a chosen time, which has no now.
+    const shownStep = () => view.cursor ?? (view.historyTime !== null && view.history.t.length > 0 ? view.history.t.length - 1 : null);
 
     // items: what data.legendFor() gives.
     function writeLegend(entry, items) {
@@ -192,33 +200,39 @@
       }
     }
 
-    // What a chart says in place of lines.
-    function drawNote({ panel, note }) {
+    // What a chart says in place of lines. The engines' lines can be there and none of them left
+    // by the filter: its legend knows. A chosen time leaves nothing where nothing was read in it.
+    function drawNote({ panel, note, lines }) {
       const keys = view.keysNow()[panel.series];
-      const drawn = (view.history?.series || []).some(
+      const read = (view.history?.series || []).some(
         ({ key, avg }) => keys.includes(key) && avg.some((value) => value !== null),
       );
+      const drawn = read && (panel !== data.ENGINE_PANEL || lines.size > 0);
       // Which engines ran in the range is known by its runs.
       const named = panel !== data.ENGINE_PANEL || view.noRuns || view.runsRangeS === view.rangeS;
-      const text = drawn ? "" : missingText(named && isAnswered(keys), panel.nothing);
-      write(note, text);
-      note.hidden = text === "";
+      const answered = named && isAnswered(keys);
+      const nothing = !drawn && answered && !historyFails() && (read || view.time !== null);
+      const text = drawn || nothing ? "" : missingText(answered, panel.nothing);
+      view.writeInstead(note, { nothing, text });
+      note.hidden = drawn;
     }
 
-    // Is the history that is here the one of these keys and the chosen range?
-    const isAnswered = (keys) => view.historyRangeS === view.rangeS && keys.every((key) => view.historyKeys.includes(key));
+    // Is the history that is here the one of these keys and the chosen range or time?
+    const isAnswered = (keys) => view.historyIsOf() && keys.every((key) => view.historyKeys.includes(key));
+
+    const historyFails = () => view.historyFailed && !historyRequest.busy();
 
     // Why there is no figure of the history.
     function missingText(answered, nothing = "No data in this range") {
       // The newest try counts: an older answer with nothing in it is no longer what is known.
-      if (view.historyFailed && !historyRequest.busy()) return "The history could not be read. Trying again.";
+      if (historyFails()) return "The history could not be read. Trying again.";
       return answered ? nothing : "Loading";
     }
 
     function drawWaiting() {
       view.drawControls();
       // Lines of another range stay, stepped back, until the new ones are here.
-      if (view.asks().history) view.ui.view.dataset.waiting = String(view.historyRangeS !== null && view.historyRangeS !== view.rangeS);
+      if (view.asks().history) view.ui.view.dataset.waiting = String(view.historyRangeS !== null && !view.historyIsOf());
       for (const entry of view.panelsHere()) drawNote(entry);
       view.drawEnergy();
       view.drawRuns();
@@ -226,9 +240,12 @@
 
     function drawLegends() {
       for (const entry of view.panelsHere()) drawLegend(entry);
-      const at = view.cursor === null ? null : (view.history?.t[view.cursor] ?? null);
-      view.ui.view.dataset.cursor = String(at !== null);
-      write(view.ui.time, at === null ? "Values now" : data.momentText(at, { stepS: view.history.stepS, rangeS: view.historyRangeS }));
+      const step = shownStep();
+      const at = step === null ? null : (view.history?.t[step] ?? null);
+      view.ui.view.dataset.cursor = String(at !== null && view.cursor !== null);
+      // A chosen time can be of another day, however short it is.
+      const rangeS = view.historyTime === null ? view.historyRangeS : view.nowOfServer() - view.historyTime.fromS;
+      write(view.ui.time, at === null ? "Values now" : data.momentText(at, { stepS: view.history.stepS, rangeS }));
       view.drawRunCursor();
     }
 

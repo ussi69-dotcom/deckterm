@@ -145,8 +145,10 @@
       const failed = view.eventsFailedRangeS === view.rangeS;
       // An old answer says nothing of the present, so it is not shown as if it did.
       const old = view.events !== null && view.eventsHoldForMs() < 0;
-      const told = old ? null : view.events;
-      const all = data.eventRows(told, { rangeS: view.eventsRangeS, summary: view.summary, missedPolls: view.missed });
+      const whole = old ? null : view.events;
+      const told = data.eventsInTime(whole, view.time);
+      const rowsOf = (answer) => data.eventRows(answer, { rangeS: view.eventsRangeS, summary: view.summary, missedPolls: view.missed });
+      const all = rowsOf(told);
       const unwatched = data.unwatchedText(told, { rangeS: view.eventsRangeS });
       const mark = old ? "not known" : data.unwatchedMark(told, { rangeS: view.eventsRangeS });
       const count = told ? ` (${all.length}${told.truncated ? "+" : ""})` : "";
@@ -154,11 +156,15 @@
       view.ui.eventsToggle.setAttribute("aria-expanded", String(view.eventsOpen));
       view.ui.eventsBox.hidden = !view.eventsOpen;
       view.ui.events.dataset.waiting = String(view.events !== null && view.eventsRangeS !== view.rangeS);
-      const nothing = told !== null && all.length === 0 ? `${NO_EVENT_TEXT}.` : "";
+      // Of a time before the answer it is not known whether something happened.
+      const knownFrom = data.knownFromText(told, { rangeS: view.eventsRangeS, time: view.time }, "Events");
+      const isEmpty = told !== null && all.length === 0 && knownFrom === "";
+      const nothing = isEmpty && view.time !== null && rowsOf(whole).length > 0;
+      const none = isEmpty && !nothing ? `${NO_EVENT_TEXT}.` : "";
       const cut = told?.truncated ? "Only the newest are shown: choose a shorter range." : "";
-      const message = [failed ? EVENTS_FAILED_TEXT : "", old ? EVENTS_OLD_TEXT : "", nothing, cut, unwatched].filter(Boolean).join(" ");
-      write(view.ui.eventsMessage, message);
-      view.ui.eventsMessage.hidden = message === "";
+      const message = [failed ? EVENTS_FAILED_TEXT : "", old ? EVENTS_OLD_TEXT : "", none, cut, knownFrom, unwatched].filter(Boolean).join(" ");
+      view.writeInstead(view.ui.eventsMessage, { nothing, text: message });
+      view.ui.eventsMessage.hidden = message === "" && !nothing;
       const next = all.slice(0, view.eventRowsShown);
       const rows = arrange(view.ui.eventsList, view.ui.eventRows, next.map(({ key }) => key), buildEventRow);
       next.forEach(({ when, what, held, detail }, place) => {

@@ -11680,7 +11680,7 @@ class TerminalManager {
   // page made the entry, and as many as there are details with closes; popstate
   // then shows the place. Else, as with an address opened from outside, the tab
   // under the detail takes over the entry. keeps: the entry that is shown then
-  // gets the tab, the range and the choice of cards of now.
+  // gets the tab, the range and what the Monitor is narrowed to of now.
   leaveMonitorDetail({ closes = false, keeps = false } = {}) {
     // A second press before the browser has gone back would leave the page.
     if (this.monitorGoesBack) return;

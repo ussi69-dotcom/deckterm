@@ -4661,10 +4661,37 @@ body.touch-input-mode .xterm .composition-view.active {
   cursor: pointer;
 }
 
+/* The name of a model can be longer than the list is wide. */
+.host-monitor-menu-item-words {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* The line of a model, before its name. */
+.host-monitor-menu-item > .host-monitor-legend-sample {
+  margin-right: var(--space-2);
+}
+
+/* The first of another group, with a line above it. */
+.host-monitor-menu-item[data-apart="true"] {
+  position: relative;
+  margin-top: 9px;
+}
+
+.host-monitor-menu-item[data-apart="true"]::after {
+  position: absolute;
+  top: -5px;
+  right: 4px;
+  left: 4px;
+  border-top: 1px solid var(--border);
+  content: "";
+}
+
 /* The chosen one has a mark, so that no colour is needed to find it. It is no part of the name
    that is read out, which says by itself that it is chosen: the second content has an empty
    text for it, and a browser that does not know that way of writing keeps the first. */
-.host-monitor-menu-item[role="menuitemradio"]::before {
+.host-monitor-menu-item:is([role="menuitemradio"], [role="menuitemcheckbox"])::before {
   flex: 0 0 18px;
   content: "";
 }
@@ -4793,8 +4820,9 @@ body.touch-input-mode .xterm .composition-view.active {
   color: var(--text);
 }
 
-/* The menu beside the group says that it has the chosen range as the group's buttons do. */
-.host-monitor-other-ranges .host-monitor-menu-button[data-chosen="true"] {
+/* The menu beside the group says that it has the chosen range as the group's buttons do, and the
+   one of the filters that one holds. */
+:is(.host-monitor-other-ranges, .host-monitor-filter-menu) .host-monitor-menu-button[data-chosen="true"] {
   background: var(--surface-3);
   box-shadow: inset 0 0 0 1px var(--text);
 }
@@ -4802,6 +4830,132 @@ body.touch-input-mode .xterm .composition-view.active {
 /* A narrow window has one menu for all of them. */
 .host-monitor-all-ranges {
   display: none;
+}
+
+/* What the Monitor is narrowed to, in a row of its own that is there only with a filter. */
+.host-monitor-chips {
+  display: flex;
+  flex: 1 0 100%;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-2);
+  align-items: center;
+  min-width: 0;
+}
+
+.host-monitor-chip {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  min-width: 0;
+  background: var(--surface-3);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+}
+
+.host-monitor-chip-text {
+  min-width: 0;
+  padding-left: 10px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.host-monitor-chip-remove {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 24px;
+  margin: 0;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-sm);
+  color: var(--secondary);
+  cursor: pointer;
+}
+
+.host-monitor-chip-remove:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+/* All filters at once: beside the chips, and in place of a part that they leave nothing of. */
+.host-monitor-chips-clear,
+.host-monitor-nothing-clear {
+  min-height: 26px;
+  margin: 0;
+  padding: 0 var(--space-1);
+  background: transparent;
+  border: 0;
+  color: var(--text);
+  font: inherit;
+  text-decoration: underline;
+  text-decoration-color: var(--muted);
+  text-underline-offset: 3px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+:is(.host-monitor-chips-clear, .host-monitor-nothing-clear):hover {
+  text-decoration-color: currentColor;
+}
+
+.host-monitor-nothing {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0 var(--space-2);
+  align-items: center;
+}
+
+.host-monitor-nothing-more:not(:empty) {
+  margin-left: var(--space-2);
+}
+
+/* The words over an empty chart let the pointer through, their button does not. */
+.host-monitor-chart-note .host-monitor-nothing-clear {
+  pointer-events: auto;
+}
+
+/* The time that is being chosen by dragging over a chart or over the lanes. */
+.host-monitor-chosen-time {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  box-sizing: border-box;
+  background: color-mix(in srgb, var(--focus) 18%, transparent);
+  border: solid var(--focus);
+  border-width: 0 1px;
+  pointer-events: none;
+}
+
+/* A drag chooses a time there and no text. */
+.host-monitor-panel .host-monitor-chart-frame,
+.host-monitor-run-plot {
+  user-select: none;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .host-monitor-view[data-takes-time="true"] :is(.host-monitor-panel .host-monitor-chart, .host-monitor-run-track) {
+    cursor: crosshair;
+  }
+}
+
+/* That a filter does not narrow what stands here. */
+.host-monitor-overtime-note,
+.host-monitor-server-note,
+.host-monitor-energy-narrowed {
+  margin: 0;
+  color: var(--muted);
+}
+
+.host-monitor-overtime-note {
+  padding: 0 var(--space-3) var(--space-1);
+}
+
+.host-monitor-server-note {
+  padding: 0 var(--space-3);
 }
 
 .host-monitor-resolution {
@@ -5421,6 +5575,12 @@ body.touch-input-mode .xterm .composition-view.active {
     display: none;
   }
 
+  .host-monitor-resolution {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
   .host-monitor-time {
     font-size: var(--type-caption-size);
   }
@@ -5469,6 +5629,16 @@ body.touch-input-mode .xterm .composition-view.active {
   }
 
   .host-monitor-confirm-reads {
+    min-width: 44px;
+    min-height: 44px;
+  }
+
+  .host-monitor-chip-remove {
+    width: 44px;
+    height: 44px;
+  }
+
+  :is(.host-monitor-chips-clear, .host-monitor-nothing-clear) {
     min-width: 44px;
     min-height: 44px;
   }
@@ -6280,6 +6450,12 @@ body.touch-input-mode .xterm .composition-view.active {
   white-space: normal;
 }
 
+:is(.host-monitor-earlier-none, .host-monitor-compare-none, .host-monitor-engine-runs-none) {
+  margin: 0;
+  padding: var(--space-1) var(--space-3) var(--space-2);
+  color: var(--muted);
+}
+
 .host-monitor-earlier-note {
   margin: 0;
   padding: var(--space-2) var(--space-3);
@@ -6473,6 +6649,21 @@ body.touch-input-mode .xterm .composition-view.active {
 /* It began before the range: open on that side. */
 .host-monitor-run-segment[data-state="recorded"][data-before="true"] {
   border-left-width: 0;
+}
+
+/* Of another model than the chosen one: a faint outline, so that its card is not taken for a
+   free one. */
+.host-monitor-run-segment[data-faint="true"] {
+  background: transparent;
+  border: 1px solid color-mix(in srgb, currentColor 45%, transparent);
+}
+
+.host-monitor-run-segment[data-faint="true"]:is(:hover, [data-lit="true"]) {
+  background: color-mix(in srgb, currentColor 14%, transparent);
+}
+
+.host-monitor-run-segment[data-faint="true"] .host-monitor-run-label {
+  color: var(--muted);
 }
 
 .host-monitor-view .host-monitor-run-segment:focus-visible {
@@ -7507,6 +7698,37 @@ body.touch-input-mode .xterm .composition-view.active {
   margin-left: auto;
 }
 
+/* What the Monitor can be narrowed to from here; the pressed one holds. */
+.host-monitor-detail-only {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-2);
+}
+
+.host-monitor-only {
+  height: 26px;
+  margin: 0;
+  padding: 0 10px;
+  background: transparent;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--secondary);
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.host-monitor-only:hover {
+  background: var(--surface-3);
+  color: var(--text);
+}
+
+.host-monitor-only[aria-pressed="true"] {
+  background: var(--surface-3);
+  box-shadow: inset 0 0 0 1px var(--text);
+  color: var(--text);
+}
+
 /* A label may be one long word. */
 .host-monitor-detail-title {
   min-width: 0;
@@ -7832,6 +8054,7 @@ body.touch-input-mode .xterm .composition-view.active {
   .host-monitor-detail-close,
   .host-monitor-detail-link,
   .host-monitor-detail-card,
+  .host-monitor-only,
   .host-monitor-run-details {
     height: 44px;
     min-width: 44px;
@@ -7888,7 +8111,7 @@ body.touch-input-mode .xterm .composition-view.active {
 
 /* A mouse needs no buttons as high as a finger does, however narrow the detail is. */
 @media (hover: hover) and (pointer: fine) {
-  .host-monitor-view[data-beside="true"] .host-monitor-detail :is(.host-monitor-detail-back, .host-monitor-detail-close, .host-monitor-detail-link, .host-monitor-detail-card) {
+  .host-monitor-view[data-beside="true"] .host-monitor-detail :is(.host-monitor-detail-back, .host-monitor-detail-close, .host-monitor-detail-link, .host-monitor-detail-card, .host-monitor-only) {
     height: 26px;
     min-width: 26px;
   }

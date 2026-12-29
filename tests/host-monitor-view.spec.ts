@@ -2216,7 +2216,8 @@ test.describe("the Monitor", () => {
       await expect(surface(page).locator(".host-monitor-runs-toggle")).toHaveText("Run history (1+)");
       // A card that has none of them.
       await pick(page, "Cards", "GPU 0");
-      await expect(band.locator(".host-monitor-runs-message")).toHaveText(cut);
+      await expect(band.locator(".host-monitor-runs-message")).toContainText("Nothing matches the filter");
+      await expect(band.locator(".host-monitor-runs-message")).toContainText(cut);
       await expect(band.locator(".host-monitor-run-lanes")).toBeHidden();
     });
 
@@ -4858,6 +4859,86 @@ test.describe("the Monitor", () => {
         await expect(earlierRuns(page).first()).toHaveAttribute("data-lit", "true");
       });
     });
+
+    test.describe("the filters", () => {
+      const chips = (page: Page) => surface(page).getByRole("group", { name: "Filters", exact: true });
+      const choose = async (page: Page, name: string) => {
+        await menuButton(page, "Filter").click();
+        await surface(page).getByRole("menuitemcheckbox", { name, exact: true }).click();
+      };
+
+      test("a model from the menu: a chip, the runs of others as outlines, the address, and the way out by the keyboard", async ({ page }) => {
+        lasting();
+        await open(page);
+        await openMonitor(page);
+        await expect(chips(page)).toBeHidden();
+        const lanes = surface(page).locator(".host-monitor-overview-lanes");
+        await expect(lanes.locator(".host-monitor-run-segment").first()).toHaveAttribute("data-faint", "false");
+        // One that is on a card now and has no run in the record.
+        await choose(page, "example-model-q4.gguf");
+        await expect(chips(page)).toContainText("Model: example-model-q4.gguf");
+        await expect(lanes).toContainText("Nothing matches the filter");
+        await expect(lanes.locator('.host-monitor-run-segment[data-faint="false"]')).toHaveCount(0);
+        await expect(lanes.locator('.host-monitor-run-segment[data-faint="true"]').first()).toBeVisible();
+        await expect.poll(() => addressOf(page)).toEqual({ monitor: "overview", model: "llama.cpp · example-model-q4.gguf" });
+        // The cards of now stay, and so do the charts of the cards, which say why.
+        await expect(cardsNow(page)).toHaveCount(4);
+        await expect(surface(page).locator(".host-monitor-overtime-note")).toContainText("cannot be told apart by model");
+        await choose(page, "GPU 1");
+        await expect.poll(() => addressOf(page)).toEqual({ monitor: "overview", cards: "1", model: "llama.cpp · example-model-q4.gguf" });
+        await expect(lanes.locator(".host-monitor-run-track")).toHaveCount(1);
+        await chips(page).getByRole("button", { name: /^Remove the filter Model: / }).press("Enter");
+        const card = chips(page).getByRole("button", { name: "Remove the filter GPU 1", exact: true });
+        await expect(card).toBeFocused();
+        await card.press("Enter");
+        await expect(chips(page)).toBeHidden();
+        await expect(menuButton(page, "Filter")).toBeFocused();
+        await expect.poll(() => addressOf(page)).toEqual({ monitor: "overview" });
+      });
+
+      test("a drag over a chart chooses its time, Escape gives it up, and a press chooses nothing", async ({ page }) => {
+        lasting();
+        tellsSpans = true;
+        await open(page);
+        await openMonitor(page);
+        const plot = panel(page, "gpus.power").locator(".u-over");
+        await plot.scrollIntoViewIfNeeded();
+        const band = surface(page).locator(".host-monitor-chosen-time");
+        const drag = async (from: number, to: number) => {
+          const { x, y, width, height } = (await plot.boundingBox())!;
+          await page.mouse.move(x + width * from, y + height / 2);
+          await page.mouse.down();
+          await page.mouse.move(x + width * to, y + height / 2, { steps: 6 });
+        };
+        await drag(0.3, 0.6);
+        await expect(band).toBeVisible();
+        await page.keyboard.press("Escape");
+        await expect(band).toHaveCount(0);
+        await page.mouse.up();
+        await expect(surface(page)).toBeVisible();
+        await plot.click();
+        await expect(chips(page)).toBeHidden();
+        expect(addressOf(page)).toEqual({ monitor: "overview" });
+
+        await drag(0.3, 0.6);
+        await page.mouse.up();
+        await expect(band).toHaveCount(0);
+        await expect(chips(page)).toContainText(/\d\d:\d\d–(.* )?\d\d:\d\d/);
+        await expect.poll(() => askedSpans.length).toBeGreaterThan(0);
+        const { keys, fromS, toS } = askedSpans.at(-1)!;
+        expect(keys).toContain("gpus.power");
+        // A third of a quarter of an hour in whole minutes.
+        expect([fromS % 60, toS % 60]).toEqual([0, 0]);
+        expect(toS - fromS).toBeGreaterThanOrEqual(240);
+        expect(toS - fromS).toBeLessThanOrEqual(420);
+        await expect.poll(() => addressOf(page)).toEqual({ monitor: "overview", time: `${fromS}-${toS}` });
+        const ranges = surface(page).getByRole("radiogroup", { name: "Time range", exact: true });
+        await expect(ranges.getByRole("radio", { checked: true })).toHaveCount(0);
+        await ranges.getByRole("radio", { name: "15 min", exact: true }).click();
+        await expect(chips(page)).toBeHidden();
+        await expect.poll(() => addressOf(page)).toEqual({ monitor: "overview" });
+      });
+    });
   });
 
   test.describe("on a phone", () => {
@@ -4929,14 +5010,14 @@ test.describe("the Monitor", () => {
 
       // A phone has the ranges as a menu. The menus of the charts stay inside the screen.
       await showTab(page, "Overview");
-      for (const title of ["More", "Time range", "Figure", "Cards"]) {
+      for (const title of ["More", "Time range", "Filter", "Figure", "Cards"]) {
         await menuButton(page, title).tap();
         const list = surface(page).getByRole("menu", { name: title, exact: true });
         await expect(list).toBeVisible();
         const { x, width } = (await list.boundingBox())!;
         expect(x).toBeGreaterThanOrEqual(0);
         expect(x + width).toBeLessThanOrEqual(390);
-        const heights = await list.getByRole("menuitemradio").or(list.getByRole("menuitem")).evaluateAll((els) => els.map((el) => el.getBoundingClientRect().height));
+        const heights = await list.getByRole("menuitemradio").or(list.getByRole("menuitem")).or(list.getByRole("menuitemcheckbox")).evaluateAll((els) => els.map((el) => el.getBoundingClientRect().height));
         expect(Math.min(...heights)).toBeGreaterThanOrEqual(44);
         await page.keyboard.press("Escape");
         await expect(list).toBeHidden();
@@ -5476,6 +5557,30 @@ test.describe("the Monitor", () => {
       await detailBack(page).tap();
       await expectTab(page, "Overview");
       await expect(way).toBeFocused();
+    });
+
+    test("the chips of the filters wrap inside the sheet, with buttons that a finger can press", async ({ page }) => {
+      everything();
+      await open(page);
+      await openMonitor(page);
+      await showTab(page, "Runs");
+      for (const name of ["example-model-70b", "GPU 2"]) {
+        await menuButton(page, "Filter").tap();
+        await surface(page).getByRole("menuitemcheckbox", { name, exact: true }).tap();
+      }
+      const chips = surface(page).getByRole("group", { name: "Filters", exact: true });
+      await expect(chips.locator(".host-monitor-chip")).toHaveText([/^Model: example-model-70b/, /^GPU 2/]);
+      await expect(tabPanel(page, "Runs").locator(".host-monitor-run-track")).toHaveCount(1);
+      const boxes = await chips.locator(".host-monitor-chip, button").evaluateAll((els) =>
+        els.map((el) => ({ right: el.getBoundingClientRect().right, height: el.getBoundingClientRect().height })),
+      );
+      expect(boxes).toHaveLength(5);
+      expect(Math.max(...boxes.map(({ right }) => right))).toBeLessThanOrEqual(390);
+      expect(Math.min(...boxes.map(({ height }) => height))).toBeGreaterThanOrEqual(44);
+      await chips.getByRole("button", { name: "Clear all", exact: true }).tap();
+      await expect(chips).toBeHidden();
+      await expect(menuButton(page, "Filter")).toBeFocused();
+      expect(await surface(page).locator(".host-monitor-view").evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThan(2);
     });
 
     test("Server while the host pauses keeps its words inside a sheet of 320 pixels", async ({ page }) => {

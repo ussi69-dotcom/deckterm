@@ -262,12 +262,23 @@ function harness({ summaries = [reply(200, answer())], history = null, quietRepl
     signals: [],
   };
   const pressed = new Set();
+  // What is listened for on the page itself: a press anywhere, and the rest only while a time is
+  // being chosen by dragging.
+  const listening = new Map([["pointerdown", pressed]]);
   const doc = {
     activeElement: null,
     createElement: (tag) => new FakeElement(tag, doc),
-    // Only a press anywhere is listened for on the page itself.
-    addEventListener: (type, fn) => type === "pointerdown" && pressed.add(fn),
-    removeEventListener: (type, fn) => type === "pointerdown" && pressed.delete(fn),
+    addEventListener: (type, fn) => {
+      if (!listening.has(type)) listening.set(type, new Set());
+      listening.get(type).add(fn);
+    },
+    removeEventListener: (type, fn) => listening.get(type)?.delete(fn),
+  };
+  // What the page hears before the element that it happens on; says whether it goes on to that.
+  const hear = (type, event = {}) => {
+    let stopped = false;
+    for (const fn of [...(listening.get(type) ?? [])]) fn({ type, preventDefault() {}, stopPropagation: () => (stopped = true), ...event });
+    return !stopped;
   };
   const root = doc.createElement("div");
   root.clientWidth = width;
@@ -379,6 +390,9 @@ function harness({ summaries = [reply(200, answer())], history = null, quietRepl
         highlights: [],
         resized: 0,
         destroyed: false,
+        // Set by a test that drags over it.
+        axis: null,
+        timeAxis: () => chart.axis,
         setData: (input) => chart.inputs.push(input),
         highlight: (key) => chart.highlights.push(key),
         resize: () => {
@@ -463,7 +477,7 @@ function harness({ summaries = [reply(200, answer())], history = null, quietRepl
   const rangeButton = (label) =>
     [...all("range"), ...one("other-ranges").find("host-monitor-menu-item")].find((el) => el.textContent === label);
   const chartOf = (series) => state.charts.find((chart) => panel(series).contains(chart.el));
-  return { state, doc, root, view, advance, one, all, lanes, panel, click, open, show, pick, chosenIn, pressed, pressOn, rangeButton, chartOf };
+  return { state, doc, root, view, advance, one, all, lanes, panel, click, open, show, pick, chosenIn, pressed, pressOn, listening, hear, rangeButton, chartOf };
 }
 
 // A page that opens on the tab the parts of a case live on.
@@ -1270,6 +1284,8 @@ describe("runs over time", () => {
   };
   const closeList = (page) => page.click(page.one("runs-toggle"));
   const message = ({ one }) => (one("runs-message").hidden ? "" : one("runs-message").textContent);
+  // The words of a part that a filter leaves nothing of, with the button behind them.
+  const NOTHING_LEFT = "Nothing matches the filterClear all";
 
   describe("asking for them", () => {
     test("together with the history, for the same range, and not more often than every 15 seconds", async () => {
@@ -1516,7 +1532,7 @@ describe("runs over time", () => {
         ["runs", "reserved", "empty", "runs"],
         ["server", "server", "holders", "panel"],
         // The panel of a detail stands after the tabs' panels and is no tab.
-        [undefined, "detail-head", "detail-lines", "detail-facts", "detail-message", "detail-events", "detail-sections"],
+        [undefined, "detail-head", "detail-only", "detail-lines", "detail-facts", "detail-message", "detail-events", "detail-sections"],
       ]);
     });
 
@@ -1532,12 +1548,13 @@ describe("runs over time", () => {
       expect([page.one("lane-cards").hidden, page.chosenIn("lane-cards")]).toEqual([false, "GPU 1"]);
       expect(names()).toEqual(["■GPU 1"]);
       await page.pick("lane-cards", "GPU 0");
-      expect(message(page)).toBe("No run on GPU 0 in this range");
+      expect([message(page), page.one("run-lanes").hidden]).toEqual([NOTHING_LEFT, true]);
+      // The list has the runs of the card, and stays to say that there is none.
+      expect([toggle(page), page.one("earlier-none").textContent, page.one("earlier-table").hidden]).toEqual(["Run history (0)", NOTHING_LEFT, true]);
       await page.pick("lane-cards", "All cards");
       expect(names()).toEqual(["●GPU 0", "■GPU 1"]);
       expect(message(page)).toBe("");
-      // The list is about the range, whatever the lanes show.
-      expect(toggle(page)).toBe("Run history (1)");
+      expect([toggle(page), page.one("earlier-none").hidden, page.one("earlier-table").hidden]).toEqual(["Run history (1)", true, false]);
     });
 
     test("no run: one line in place of the lanes, and no list", async () => {
@@ -1582,7 +1599,7 @@ describe("runs over time", () => {
       const page = withRuns((rangeS) => runsReply(rangeS, [ended()], { truncated: true }));
       await page.open();
       await page.pick("lane-cards", "GPU 0");
-      expect(message(page)).toBe("Not every run of this range is shown: choose a shorter range.");
+      expect(message(page)).toBe(`${NOTHING_LEFT}Not every run of this range is shown: choose a shorter range.`);
       expect(page.one("run-lanes").hidden).toBe(true);
     });
 
@@ -2949,17 +2966,20 @@ describe("runs over time", () => {
         expect(litKeys(page)).toEqual([false, true, false, false, false]);
       });
 
-      test("one card chosen above changes the band and not the comparison", async () => {
+      test("one card chosen above: the runs of that card are compared, and where there is none that is said", async () => {
         const page = await opened([...MIXED, trial(5, 1000, { cards: [0] })]);
-        const before = [line(page), row(page, 0), row(page, 2)];
+        expect(line(page)).toBe("Compare configurations (3)");
         await page.pick("lane-cards", "GPU 1");
-        expect([line(page), row(page, 0), row(page, 2)]).toEqual(before);
-        await page.click(names(page)[2]);
-        // Also a run that is in none of the lanes can be pointed at.
-        const [button] = runButtons(page);
-        button.focus();
-        await page.advance(15_000);
-        expect(page.one("run-text").textContent).toStartWith("vLLM · example-org/example-model-70b on GPU 0.");
+        expect([line(page), names(page).map((el) => el.textContent)]).toEqual(["Compare configurations (2)", [REFERENCE, VARIANT]]);
+
+        const alone = await opened(MIXED.map((run) => ({ ...run, cards: [0] })));
+        const shown = () => [line(alone), alone.one("compare").hidden, alone.one("compare-none").hidden, alone.one("compare-models").hidden];
+        expect(shown()).toEqual(["Compare configurations (2)", false, true, false]);
+        await alone.pick("lane-cards", "GPU 1");
+        expect([...shown(), alone.one("compare-none").textContent]).toEqual(["Compare configurations (0)", false, false, true, NOTHING_LEFT]);
+        await alone.click(alone.one("compare-none").find("host-monitor-nothing-clear")[0]);
+        expect([...shown(), alone.chosenIn("lane-cards")]).toEqual(["Compare configurations (2)", false, true, false, "All cards"]);
+        expect(alone.doc.activeElement).toBe(menuButton(alone, "filter-menu"));
       });
     });
   });
@@ -3915,15 +3935,17 @@ describe("the engines' own figures", () => {
       expect(noteOf(waiting).textContent).toBe("Loading");
     });
 
-    test("stays as it is whatever cards the others show", async () => {
+    test("one card chosen: the engines on it, and where there is none that is said", async () => {
       const page = onOverview({ summaries: [told([figures()])] });
       await page.open(CHARTS);
       cardsOf(page)[0].fire("mouseenter");
       expect(page.chartOf(PANEL).highlights).toEqual([]);
+      await page.pick("cards-menu", "GPU 1");
+      expect(page.state.asked.at(-1)[1]).toEqual([...cardKeys(1), "engine.8000.out"]);
+      expect([labels(page), valueOf(page), noteOf(page).hidden]).toEqual([["vLLM · example-model-70b"], "150 tokens/s", true]);
       await page.pick("cards-menu", "GPU 0");
-      expect(page.state.asked.at(-1)[1]).toEqual([...cardKeys(0), "engine.8000.out"]);
-      expect(labels(page)).toEqual(["vLLM · example-model-70b"]);
-      expect(valueOf(page)).toBe("150 tokens/s");
+      expect([labels(page), valueOf(page), noteOf(page).textContent]).toEqual([[], "n/a", "Nothing matches the filterClear all"]);
+      expect(page.chartOf(PANEL).inputs.at(-1).series).toEqual([]);
     });
 
     test("another holder on the port gives the line its name and its look", async () => {
@@ -6400,8 +6422,7 @@ describe("the tabs", () => {
       const page = telling({ runs: [run("c:one")] });
       await page.open();
       await page.pick("cards-menu", "GPU 1");
-      // The choice is for the charts and the band on Runs.
-      expect(page.lanes("run-card").map((el) => el.textContent)).toEqual(["GPU 0", "GPU 1"]);
+      expect(page.lanes("run-card").map((el) => el.textContent)).toEqual(["GPU 1"]);
       await page.click(rows(page, "head")[0]);
       expect([shown(page), page.chosenIn("lane-cards"), page.doc.activeElement === page.one("run-segment")]).toEqual(["runs", "All cards", true]);
     });
@@ -8488,6 +8509,377 @@ describe("the details", () => {
       expect(page.state.places).toEqual([[ofCard(0), false]]);
       await goTo(page, place());
       expect([isOpen(page), tabPanel(page, "overview").hidden]).toEqual([false, false]);
+    });
+  });
+
+  describe("the filters", () => {
+    const [MODEL, OTHER_MODEL] = ["vLLM · example-org/example-model", "vLLM · example-org/other-model"];
+    // One that goes on, on GPU 0, and one of another model that ended, on GPU 1.
+    const PAIR = [run("c:one"), over("c:two", { engine: "vLLM", model: "example-org/other-model", cards: [1] })];
+    // The time of the second one in whole minutes.
+    const TIME = { fromS: NOW_S - 840, toS: NOW_S - 540 };
+    const NOTHING_LEFT = "Nothing matches the filterClear all";
+    const spanReply = (keys, fromS, toS) => {
+      const steps = range((toS - fromS) / 60, (i) => i);
+      const figures = { avg: 3, max: 5, coveredS: toS - fromS };
+      return reply(200, { fromS, toS, stepS: 60, t: steps.map((i) => fromS + i * 60), series: keys.map((key) => ({ key, avg: steps.map((i) => i + 1), figures })) });
+    };
+    const filtering = (options = {}) => telling({ runs: PAIR, spans: spanReply, ...options });
+    const chips = (page) => (page.one("chips").hidden ? [] : page.all("chip-text").map((el) => el.textContent));
+    const inMenu = (page) => page.one("filter-menu").find("host-monitor-menu-item").map((el) => [el.textContent, el.getAttribute("aria-checked")]);
+    const only = (page) => page.all("only").map((el) => [el.textContent, el.getAttribute("aria-pressed")]);
+    const clearIn = (page, name) => page.one(name).find("host-monitor-nothing-clear")[0];
+    const faint = (page) => page.all("run-segment").map((el) => el.dataset.faint);
+    const spanOf = (page, series) => page.chartOf(series).inputs.at(-1).span;
+
+    describe("the menu and the chips", () => {
+      test("the models of the range in their colours, the cards and, once one holds, the way out of all", async () => {
+        const page = filtering();
+        await page.open();
+        const free = [["other-model", "false"], ["example-model", "false"], ["GPU 0", "false"], ["GPU 1", "false"]];
+        expect([inMenu(page), page.chosenIn("filter-menu"), chips(page)]).toEqual([free, "Filter", []]);
+        const samples = page.one("filter-menu").find("host-monitor-legend-sample").map((el) => el.style.color);
+        expect(samples).toEqual(["var(--chart-gpu-0)", "var(--chart-gpu-1)"]);
+
+        // Everything of a model is here already.
+        expect(await asking(page, () => page.pick("filter-menu", "example-model"))).toEqual(NOTHING);
+        expect(inMenu(page)).toEqual([free[0], ["example-model", "true"], free[2], free[3], ["Clear all", null]]);
+        expect([page.chosenIn("filter-menu"), menuButton(page, "filter-menu").dataset.chosen, chips(page)]).toEqual(["Filter", "true", ["Model: example-model"]]);
+        expect(page.state.places).toEqual([[place({ model: MODEL }), false]]);
+        // The colours stay those of the whole range.
+        expect(page.one("filter-menu").find("host-monitor-legend-sample").map((el) => el.style.color)).toEqual(samples);
+
+        // Another one takes its place, and the chosen one pressed again is taken away.
+        await page.pick("filter-menu", "other-model");
+        await page.pick("filter-menu", "other-model");
+        expect(page.state.places.slice(1)).toEqual([[place({ model: OTHER_MODEL }), false], [place(), false]]);
+        expect([inMenu(page), chips(page), page.one("chips").hidden]).toEqual([free, [], true]);
+      });
+
+      test("the card is the choice of cards that the other menus have", async () => {
+        const page = filtering();
+        await page.open();
+        await page.pick("filter-menu", "GPU 1");
+        expect([page.chosenIn("cards-menu"), chips(page), page.state.places.at(-1)]).toEqual(["GPU 1", ["GPU 1"], [place({ mode: 1 }), false]]);
+        await page.pick("cards-menu", "GPU 0");
+        expect([chips(page), inMenu(page).slice(2, 4)]).toEqual([["GPU 0"], [["GPU 0", "true"], ["GPU 1", "false"]]]);
+        await page.pick("filter-menu", "GPU 0");
+        expect([page.chosenIn("cards-menu"), chips(page)]).toEqual(["All together", []]);
+        // All cards or each of them is no filter.
+        await page.pick("cards-menu", "Each card");
+        expect(chips(page)).toEqual([]);
+      });
+
+      test("a chip per filter, each taken away by its own button, which hands the keyboard on", async () => {
+        const page = filtering();
+        await page.open({ place: place({ mode: 0, model: MODEL, time: TIME }) });
+        expect(chips(page).map((text) => text.replace(/\d\d:\d\d/g, "_"))).toEqual(["Model: example-model", "GPU 0", "_–_"]);
+        expect([page.one("chips").getAttribute("aria-label"), page.all("chips-clear").length]).toEqual(["Filters", 1]);
+        const removals = () => page.all("chip-remove");
+        expect(removals().map((el) => el.getAttribute("aria-label"))).toEqual([
+          `Remove the filter Model: ${MODEL}`, "Remove the filter GPU 0", `Remove the filter ${chips(page)[2]}`,
+        ]);
+        await page.click(removals()[0]);
+        expect([chips(page).length, page.doc.activeElement === removals()[0], page.all("chips-clear").length]).toEqual([2, true, 1]);
+        await page.click(removals()[0]);
+        // One that holds alone needs no second way out.
+        expect([chips(page).length, page.doc.activeElement === removals()[0], page.all("chips-clear").length]).toEqual([1, true, 0]);
+        await page.click(removals()[0]);
+        expect([chips(page), page.one("chips").hidden, page.doc.activeElement === menuButton(page, "filter-menu")]).toEqual([[], true, true]);
+        expect(page.state.places).toEqual([[place({ mode: 0, time: TIME }), false], [place({ time: TIME }), false], [place(), false]]);
+      });
+
+      test("\"Clear all\" takes all of them away and is told as one place", async () => {
+        const page = filtering();
+        await page.open({ place: place({ mode: 0, model: MODEL, time: TIME }) });
+        await page.click(page.one("chips-clear"));
+        expect([chips(page), page.state.places, page.chosenIn("cards-menu")]).toEqual([[], [[place(), false]], "All together"]);
+        expect(page.doc.activeElement).toBe(menuButton(page, "filter-menu"));
+      });
+
+      test("a detail in place of the tab has no chips, one beside it leaves them", async () => {
+        const page = filtering({ width: 1400 });
+        await page.open({ place: place({ model: MODEL }) });
+        await page.click(page.all("overview-card")[0]);
+        expect(chips(page)).toEqual(["Model: example-model"]);
+        const narrow = filtering();
+        await narrow.open({ place: ofCard(0, { model: MODEL }) });
+        expect(narrow.one("chips").hidden).toBe(true);
+        await goTo(narrow, place({ model: MODEL }));
+        expect(chips(narrow)).toEqual(["Model: example-model"]);
+      });
+    });
+
+    describe("a model", () => {
+      test("narrows the lanes and the lists; the others stay as outlines, in the colours they had", async () => {
+        const page = filtering();
+        await page.open({ tab: "runs" });
+        const colours = () => page.all("run-segment").map((el) => el.style.color);
+        const before = colours();
+        expect(faint(page)).toEqual(["false", "false"]);
+        await page.pick("filter-menu", "example-model");
+        expect([faint(page), colours(), page.one("runs-message").hidden]).toEqual([["false", "true"], before, true]);
+        expect(page.all("run-segment")[1].title).toEndWith(" Not of the chosen model.");
+        // The only one that ended is of the other model.
+        expect([page.one("runs-toggle-text").textContent, page.one("earlier-none").textContent]).toEqual(["Run history (0)", NOTHING_LEFT]);
+        await page.pick("filter-menu", "other-model");
+        expect([faint(page), page.one("runs-toggle-text").textContent]).toEqual([["true", "false"], "Run history (1)"]);
+      });
+
+      test("does not narrow the charts of the cards, the server's and the energy, which say so meanwhile", async () => {
+        const page = filtering();
+        await page.open();
+        const { series } = page.chartOf("gpus.power").inputs.at(-1);
+        const said = () => ["overtime-note", "server-note", "energy-narrowed"].map((name) => (page.one(name).hidden ? "" : page.one(name).textContent));
+        expect(said()).toEqual(["", "", ""]);
+        await page.pick("filter-menu", "example-model");
+        expect(said()).toEqual([
+          "Not narrowed by the model: a card's figures cannot be told apart by model.",
+          "Not narrowed by the model: these are the figures of the whole server.",
+          "Not narrowed by the model: a card's energy cannot be told apart by model.",
+        ]);
+        expect(page.chartOf("gpus.power").inputs.at(-1).series).toEqual(series);
+        await page.pick("filter-menu", "example-model");
+        expect(said()).toEqual(["", "", ""]);
+      });
+
+      test("one that the range does not have keeps its chip and explains the empty page", async () => {
+        const gone = "vLLM · example-org/<b>gone";
+        const page = filtering();
+        await page.open({ place: place({ tab: "runs", model: gone }) });
+        expect(chips(page)).toEqual(["Model: <b>gone"]);
+        expect(page.all("chip-remove")[0].getAttribute("aria-label")).toBe(`Remove the filter Model: ${gone}`);
+        // The outlines say that the cards were not free.
+        expect([page.one("runs-message").textContent, page.one("run-lanes").hidden, faint(page)]).toEqual([NOTHING_LEFT, false, ["true", "true"]]);
+        await page.click(clearIn(page, "runs-message"));
+        expect([chips(page), page.one("runs-message").hidden, faint(page)]).toEqual([[], true, ["false", "false"]]);
+        expect([page.state.places, page.doc.activeElement === menuButton(page, "filter-menu")]).toEqual([[[place({ tab: "runs" }), false]], true]);
+      });
+
+      test("leaves what is of now as it is", async () => {
+        const page = filtering();
+        await page.open();
+        const now = () => ["overview-head-name", "overview-card", "line-cards", "overview-look"].map((name) => page.all(name).map(textOf));
+        const before = now();
+        await page.pick("filter-menu", "other-model");
+        await page.pick("filter-menu", "GPU 1");
+        expect(now()).toEqual(before);
+      });
+    });
+
+    describe("a time", () => {
+      test("the history is asked for between its two moments, once; the charts have it as their axis", async () => {
+        const page = filtering();
+        await page.open();
+        await goTo(page, place({ time: TIME }));
+        expect(page.state.askedSpans).toEqual([[[TOTAL_POWER], TIME.fromS, TIME.toS]]);
+        expect([spanOf(page, "gpus.power"), page.chartOf("gpus.power").inputs.at(-1).t.length]).toEqual([[TIME.fromS, TIME.toS], 5]);
+        // The last step stands in the legend with its moment, and the header has the value of now.
+        expect(page.panel("gpus.power").find("host-monitor-legend-value").map((el) => el.textContent)).toEqual(["5 W"]);
+        expect(page.one("time").textContent).toMatch(/^\d\d:\d\d to \d\d:\d\d$/);
+        expect(page.panel("gpus.power").find("host-monitor-panel-value")[0].textContent).toStartWith("now ");
+        // It is over, so nothing of it changes; the rest goes on by the range.
+        const { history, runs, summary } = await asking(page, () => page.advance(60_000));
+        expect([history, runs > 0, summary > 0, page.state.askedSpans.length]).toEqual([0, true, true, 1]);
+        // Another figure has other lines.
+        await page.pick("figure-menu", "Busy");
+        expect(page.state.askedSpans.at(-1)).toEqual([["gpus.util"], TIME.fromS, TIME.toS]);
+      });
+
+      test("one that is not over yet is asked for again every minute", async () => {
+        const page = filtering();
+        await page.open({ place: place({ time: { fromS: NOW_S - 600, toS: NOW_S + 600 } }) });
+        expect(page.state.askedSpans.length).toBe(1);
+        await page.advance(50_000);
+        expect(page.state.askedSpans.length).toBe(1);
+        await page.advance(15_000);
+        expect(page.state.askedSpans.length).toBe(2);
+      });
+
+      test("no range reads as the shown one; a range takes the time away, and so does its chip", async () => {
+        const page = filtering();
+        await page.open({ place: place({ time: TIME }) });
+        const shown = () => [page.all("range").filter((el) => el.getAttribute("aria-checked") === "true").map((el) => el.textContent), page.chosenIn("all-ranges")];
+        expect([shown(), page.all("range")[0].tabIndex]).toEqual([[[], "Range"], 0]);
+        await page.click(page.all("chip-remove")[0]);
+        expect([shown(), page.state.asked.at(-1), spanOf(page, "gpus.power")]).toEqual([[["15 min"], "15 min"], [900, [TOTAL_POWER]], undefined]);
+        // Also the range that it was chosen in.
+        await goTo(page, place({ time: TIME }));
+        await page.click(page.rangeButton("15 min"));
+        expect([shown(), chips(page), page.state.places.at(-1)]).toEqual([[["15 min"], "15 min"], [], [place(), false]]);
+      });
+
+      test("the lanes and the lists have what lies in it", async () => {
+        const page = filtering();
+        await page.open({ place: place({ tab: "runs", time: TIME }) });
+        expect(page.all("run-segment").map((el) => el.title.includes("other-model"))).toEqual([true]);
+        expect(page.one("runs-toggle-text").textContent).toBe("Run history (1)");
+        const quiet = filtering({ runs: [PAIR[0]] });
+        await quiet.open({ place: place({ tab: "runs", time: TIME }) });
+        expect([quiet.one("runs-message").textContent, quiet.one("run-lanes").hidden]).toEqual([NOTHING_LEFT, true]);
+      });
+
+      test("the events of the range are cut to it", async () => {
+        const happenings = [{ id: "began", kind: "run-began", atS: NOW_S - 450, run: PAIR[0] }];
+        const page = filtering({ events: (rangeS) => reply(200, { fromS: NOW_S - rangeS, toS: NOW_S, concerns: [], happenings, truncated: false, unknown: [] }) });
+        await page.open({ place: place({ detail: { kind: "events" } }) });
+        const told = () => [page.one("events-toggle-text").textContent, page.one("events-message").hidden ? "" : page.one("events-message").textContent];
+        expect(told()).toEqual(["Event history (1)", ""]);
+        await goTo(page, place({ detail: { kind: "events" }, time: TIME }));
+        expect(told()).toEqual(["Event history (0)", NOTHING_LEFT]);
+        await page.click(clearIn(page, "events-message"));
+        expect(told()).toEqual(["Event history (1)", ""]);
+      });
+
+      test("a chart without anything in it says that nothing matches", async () => {
+        const page = filtering({ spans: (keys, fromS, toS) => reply(200, { fromS, toS, stepS: 60, t: [], series: [] }) });
+        await page.open({ place: place({ time: TIME }) });
+        const note = page.panel("gpus.power").find("host-monitor-chart-note")[0];
+        expect([note.hidden, note.textContent, page.chartOf("gpus.power").inputs.at(-1).t]).toEqual([false, NOTHING_LEFT, [TIME.fromS, TIME.toS]]);
+        await page.click(note.find("host-monitor-nothing-clear")[0]);
+        expect([note.hidden, page.state.places]).toEqual([true, [[place(), false]]]);
+      });
+
+      test("a server that answers no history between two moments shows its range again, and offers no time", async () => {
+        const page = filtering({ spans: (keys) => reply(200, { t: [NOW_S - 6, NOW_S], stepS: 6, series: keys.map((key) => ({ key, avg: [1, 2] })) }) });
+        await page.open({ place: place({ time: TIME }) });
+        expect([chips(page), page.state.places, page.state.asked]).toEqual([[], [[place(), false]], [[900, [TOTAL_POWER]]]]);
+        await goTo(page, ofRun(OTHER));
+        expect(only(page)).toEqual([["Only this model", "false"]]);
+        // Nor does a page that cannot ask for it.
+        const older = filtering({ spans: null });
+        await older.open({ place: place({ time: TIME }) });
+        expect([chips(older), older.state.places, older.state.asked]).toEqual([[], [[place(), false]], [[900, [TOTAL_POWER]]]]);
+      });
+    });
+
+    describe("from a detail", () => {
+      test("a run: its model and its time, pressed and pressed again", async () => {
+        const page = filtering();
+        await page.open({ place: ofRun(OTHER, { tab: "runs" }) });
+        expect(only(page)).toEqual([["Only this model", "false"], ["Only this time", "false"]]);
+        const press = (at) => page.click(page.all("only")[at]);
+        await press(0);
+        await press(1);
+        expect(only(page)).toEqual([["Only this model", "true"], ["Only this time", "true"]]);
+        expect(page.state.places.at(-1)).toEqual([ofRun(OTHER, { tab: "runs", model: OTHER_MODEL, time: TIME }), false]);
+        // It is the same detail, in the same words.
+        expect(title(page)).toBe(OTHER_MODEL);
+        await press(1);
+        await press(0);
+        expect([only(page).map(([, on]) => on), page.state.places.at(-1)]).toEqual([["false", "false"], [ofRun(OTHER, { tab: "runs" }), false]]);
+      });
+
+      test("one that goes on has its time up to the last full minute, and reads as chosen afterwards too", async () => {
+        const page = filtering();
+        await page.open({ place: ofRun(REF) });
+        await page.click(page.all("only")[1]);
+        expect(page.state.places.at(-1)).toEqual([ofRun(REF, { time: { fromS: NOW_S - 480, toS: NOW_S } }), false]);
+        await page.advance(120_000);
+        expect(only(page)[1]).toEqual(["Only this time", "true"]);
+      });
+
+      test("a program has no model to choose, and a card has itself", async () => {
+        const script = run("p:one", { engine: null, model: null, program: "train.py" });
+        const page = filtering({ runs: [script] });
+        await page.open({ place: ofRun(REF) });
+        expect(only(page).map(([text]) => text)).toEqual(["Only this time"]);
+        await goTo(page, ofCard(1));
+        expect(only(page)).toEqual([["Only this card", "false"]]);
+        await page.click(page.one("only"));
+        expect([only(page), page.state.places.at(-1), page.chosenIn("cards-menu")]).toEqual([[["Only this card", "true"]], [ofCard(1, { mode: 1 }), false], "GPU 1"]);
+        await page.click(page.one("only"));
+        expect([only(page), page.state.places.at(-1)]).toEqual([[["Only this card", "false"]], [ofCard(1), false]]);
+        // What the Monitor reads has nothing to choose.
+        await goTo(page, place({ detail: { kind: "events" } }));
+        expect([only(page), page.one("detail-only").hidden]).toEqual([[], true]);
+      });
+    });
+
+    describe("chosen by dragging", () => {
+      const MOUSE = { pointerType: "mouse", button: 0 };
+      // Six hundred pixels for the fifteen minutes, twenty behind the edge of the frame.
+      const onChart = async (options) => {
+        const page = filtering(options);
+        await page.open();
+        page.chartOf("gpus.power").axis = { left: 100, width: 600, fromS: NOW_S - 900, toS: NOW_S };
+        const frame = page.panel("gpus.power").find("host-monitor-chart-frame")[0];
+        frame.rect = { left: 80 };
+        const bands = () => frame.find("host-monitor-chosen-time").map((el) => [el.style.left, el.style.width]);
+        const listens = () => ["pointermove", "pointerup", "pointercancel", "keydown"].reduce((sum, type) => sum + (page.listening.get(type)?.size ?? 0), 0);
+        const down = (clientX, more = {}) => frame.fire("pointerdown", { ...MOUSE, clientX, ...more });
+        return { page, bands, listens, down };
+      };
+
+      test("a band follows the pointer, and the whole minutes around it are the time", async () => {
+        const { page, bands, listens, down } = await onChart();
+        down(400);
+        expect([bands(), listens()]).toEqual([[], 4]);
+        page.hear("pointermove", { clientX: 260 });
+        expect(bands()).toEqual([["180px", "140px"]]);
+        // Out of the plot it ends at the plot's edge.
+        page.hear("pointermove", { clientX: 20 });
+        expect(bands()).toEqual([["20px", "300px"]]);
+        page.hear("pointermove", { clientX: 200 });
+        page.hear("pointerup", { clientX: 200 });
+        await settle();
+        const time = { fromS: NOW_S - 780, toS: NOW_S - 420 };
+        expect([bands(), listens(), page.state.places]).toEqual([[], 0, [[place({ time }), false]]]);
+        expect(page.state.askedSpans).toEqual([[[TOTAL_POWER], time.fromS, time.toS]]);
+        // The click that the browser sends behind it is none, the next one is.
+        expect([page.hear("click"), page.hear("click")]).toEqual([false, true]);
+      });
+
+      test("less than eight pixels is a press, and Escape gives the drag up without closing anything", async () => {
+        const { page, bands, listens, down } = await onChart();
+        down(200);
+        page.hear("pointermove", { clientX: 207 });
+        page.hear("pointerup", { clientX: 207 });
+        expect([bands(), listens(), page.hear("click"), page.state.places]).toEqual([[], 0, true, []]);
+        down(200);
+        // Before there is a band the key is for whatever is open.
+        expect(page.hear("keydown", { key: "Escape" })).toBe(true);
+        page.hear("pointermove", { clientX: 400 });
+        expect(page.hear("keydown", { key: "Escape" })).toBe(false);
+        expect(bands()).toEqual([]);
+        page.hear("pointermove", { clientX: 500 });
+        page.hear("pointerup", { clientX: 500 });
+        expect([bands(), listens(), page.hear("click"), page.state.places]).toEqual([[], 0, false, []]);
+      });
+
+      test("only with the mouse, its first button, no other key, over the plot, and where a time can be asked for", async () => {
+        const { page, listens, down } = await onChart();
+        for (const [clientX, more] of [[200, { pointerType: "touch" }], [200, { button: 2 }], [200, { shiftKey: true }], [200, { ctrlKey: true }], [90, {}], [710, {}]]) {
+          down(clientX, more);
+          expect([clientX, more, listens()]).toEqual([clientX, more, 0]);
+        }
+        down(200);
+        page.view.close();
+        expect(listens()).toBe(0);
+        const older = await onChart({ spans: null });
+        older.down(200);
+        expect(older.listens()).toBe(0);
+      });
+
+      test("over the lanes too, where a drag that begins on a segment does not open it", async () => {
+        const page = filtering();
+        await page.open({ tab: "runs" });
+        page.one("run-plot").rect = { left: 0 };
+        page.one("run-over").rect = { left: 64, width: 900 };
+        page.all("run-segment")[0].fire("pointerdown", { ...MOUSE, clientX: 64 });
+        page.hear("pointermove", { clientX: 264 });
+        expect(page.one("run-plot").find("host-monitor-chosen-time")).toHaveLength(1);
+        page.hear("pointerup", { clientX: 264 });
+        await settle();
+        const time = { fromS: NOW_S - 900, toS: NOW_S - 660 };
+        expect([page.state.places, isOpen(page), page.hear("click")]).toEqual([[[place({ tab: "runs", time }), false]], false, false]);
+        // The lanes are of that time now, and so is a drag over them.
+        page.one("run-plot").fire("pointerdown", { ...MOUSE, clientX: 514 });
+        page.hear("pointermove", { clientX: 964 });
+        page.hear("pointerup", { clientX: 964 });
+        await settle();
+        expect(page.state.places.at(-1)).toEqual([place({ tab: "runs", time: { fromS: NOW_S - 780, toS: NOW_S - 660 } }), false]);
+      });
     });
   });
 

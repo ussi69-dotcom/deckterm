@@ -40,7 +40,7 @@
 
   function detailPart(view, kit) {
     const {
-      now, doc, data, details, reads, serviceWords, references, NO_FIGURES, element, button, icon, cardName, arrange, write,
+      now, doc, data, details, filters, reads, serviceWords, references, NO_FIGURES, element, button, icon, cardName, arrange, write,
       buildTable, buildRow,
     } = kit;
     const { findRun, runDetail, cardDetail } = details;
@@ -169,15 +169,20 @@
       const name = element("span", "detail-name");
       const head = element("div", "detail-head");
       head.append(back, sign, title, name, close);
+      const only = element("div", "detail-only");
+      only.setAttribute("role", "group");
+      only.setAttribute("aria-label", "Filter");
       const lines = element("div", "detail-lines");
       const facts = element("dl", "detail-facts");
       const message = element("p", "detail-message");
       const sections = element("div", "detail-sections");
       const events = view.buildHappened();
-      el.append(head, lines, facts, message, events, sections);
+      el.append(head, only, lines, facts, message, events, sections);
       marked = null;
       view.ui.detail = {
         el, back, close, sign, title, name, message, events,
+        // The buttons that narrow the Monitor to what this detail is of.
+        only, shownOnly: new Map(),
         lines, shownLines: new Map(),
         facts, shownFacts: new Map(),
         // The buttons to a run's cards, which stand in place of the fact's text.
@@ -201,9 +206,9 @@
 
     // Before another detail is drawn: nothing of the one before stays.
     function resetDetail() {
-      const { lines, shownLines, facts, shownFacts, cards, shownCards, sections, shownSections } = view.ui.detail;
-      for (const shown of [shownLines, shownFacts, shownCards, shownSections]) shown.clear();
-      for (const el of [lines, facts, cards, sections]) el.replaceChildren();
+      const { only, shownOnly, lines, shownLines, facts, shownFacts, cards, shownCards, sections, shownSections } = view.ui.detail;
+      for (const shown of [shownOnly, shownLines, shownFacts, shownCards, shownSections]) shown.clear();
+      for (const el of [only, lines, facts, cards, sections]) el.replaceChildren();
     }
 
     const focusDetail = () => view.ui.detail.title.focus({ preventScroll: true });
@@ -260,6 +265,24 @@
       el.dataset.opens = `head card ${card.index}`;
       el.append(cardName("detail-card-name", card));
       return { el };
+    }
+
+    // told: { id, text, isOn, press } of each; what is on is taken away by another press.
+    function drawOnly(told) {
+      const { only, shownOnly } = view.ui.detail;
+      const rows = arrange(only, shownOnly, told.map(({ id }) => id), () => {
+        const row = { press: null };
+        row.el = button("only", "", () => row.press());
+        return row;
+      });
+      told.forEach(({ text, isOn, press }, place) => {
+        const row = rows[place];
+        row.press = press;
+        write(row.el, text);
+        row.el.setAttribute("aria-pressed", String(isOn));
+        row.el.title = isOn ? "Remove this filter" : "";
+      });
+      only.hidden = told.length === 0;
     }
 
     function drawHead({ title, name, mark, token, lines, facts, cards }) {
@@ -411,7 +434,8 @@
     // ---------------------------------------------------------- what it shows
 
     // readsAsk: what is still to be asked for of what was read during a run, or null.
-    const PLAIN = { name: "", mark: "", token: "", lines: [], facts: [], cards: [], message: "", sections: [], readsAsk: null, muted: false };
+    // only: what drawOnly() takes.
+    const PLAIN = { only: [], name: "", mark: "", token: "", lines: [], facts: [], cards: [], message: "", sections: [], readsAsk: null, muted: false };
 
     // The newest answer for the runs, as both details take it.
     function runsAndRange() {
@@ -439,6 +463,22 @@
       const waits = view.summary === null;
       const { title, text, lines, facts, sections } = reads.readsDetail(answer, { failed, told: waits || view.tellsReads() });
       return { ...PLAIN, title, lines, facts, sections, message: waits ? waitingText() : text };
+    }
+
+    // The filters that this run gives: its model, when it is known, and the time that it took.
+    function onlyOfRun(run) {
+      const model = data.modelNameOf(run);
+      const own = view.takesTime() ? filters.timeOfRun(run, view.nowOfServer()) : null;
+      const [ofModel, ofTime] = [model !== null && view.model === model, filters.isTimeOfRun(view.time, own)];
+      return [
+        ...(model === null ? [] : [{ id: "model", text: "Only this model", isOn: ofModel, press: () => view.setModel(ofModel ? null : model) }]),
+        ...(own === null ? [] : [{ id: "time", text: "Only this time", isOn: ofTime, press: () => view.setTime(ofTime ? null : own.time) }]),
+      ];
+    }
+
+    function onlyOfCard(index) {
+      const isOn = view.mode === index;
+      return [{ id: "card", text: "Only this card", isOn, press: () => view.setMode(isOn ? data.USUAL_MODE : index) }];
     }
 
     function tellRun() {
@@ -475,6 +515,7 @@
       const { line, why, id } = told.case;
       return {
         ...PLAIN,
+        only: onlyOfRun(told.run),
         title: told.head.title,
         // Why no record is known stands in the section about its validity.
         lines: [line, id === "recorded" ? why : "", told.note],
@@ -498,7 +539,7 @@
       const { summary, missed: missedPolls } = view;
       if (summary === null) {
         const { label, mark, token } = data.namedCard(index);
-        return { ...PLAIN, title: label, mark, token, message: waitingText() };
+        return { ...PLAIN, only: onlyOfCard(index), title: label, mark, token, message: waitingText() };
       }
       const events = view.noEvents ? null : view.events;
       const { head, sections } = cardDetail(index, {
@@ -506,7 +547,7 @@
         lastHeld: view.lastHeld.get(index) ?? null, history: historyTold(), spansIgnored: view.spansIgnored,
       });
       const { title, name, mark, token } = head;
-      return { ...PLAIN, title, name, mark, token, lines: [head.text, head.note], sections };
+      return { ...PLAIN, only: onlyOfCard(index), title, name, mark, token, lines: [head.text, head.note], sections };
     }
 
     // The run of the holder that belongs to this service, while the Monitor sees one. Which
@@ -552,6 +593,7 @@
       el.dataset.muted = String(told.muted);
       events.hidden = view.detail.kind !== "events";
       drawHead(told);
+      drawOnly(told.only);
       write(message, told.message);
       message.hidden = told.message === "";
       const time = told.sections.find(({ id }) => id === "time");

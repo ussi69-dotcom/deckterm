@@ -153,6 +153,10 @@ describe("planChart", () => {
     expect(span([], null, null)).toEqual([null, null]);
   });
 
+  test("with a span of its own it has that, wherever the samples begin and end", () => {
+    for (const t of [T, [1000], []]) expect(planChart(input({ t, series: [], span: [900, 1100] })).options.scales.x.range(null, 1000, 1015)).toEqual([900, 1100]);
+  });
+
   test("a reading alone between two gaps is drawn as a point, nothing else is", () => {
     const pointsOf = (values) => {
       const plan = planChart(input({ series: [line(0, { values })] }));
@@ -531,6 +535,20 @@ describe("createChart", () => {
     chart.setData(without(input({ t: T.map((time) => time + 5) })));
     made[0].moveCursor(3);
     expect(moves).toEqual([[1015, 3], [1020, 3]]);
+  });
+
+  test("tells where its time lies on the page, while something is drawn", () => {
+    const { chart, made } = mount();
+    expect(chart.timeAxis()).toBeNull();
+    chart.setData(without(input()));
+    const [plot] = made;
+    plot.over = { getBoundingClientRect: () => ({ left: 50, width: 400 }) };
+    Object.assign(plot.scales.x, { min: null, max: null });
+    expect(chart.timeAxis()).toBeNull();
+    Object.assign(plot.scales.x, { min: 1000, max: 1015 });
+    expect(chart.timeAxis()).toEqual({ left: 50, width: 400, fromS: 1000, toS: 1015 });
+    chart.destroy();
+    expect(chart.timeAxis()).toBeNull();
   });
 
   test("after destroy nothing is drawn or watched any more", () => {
