@@ -436,7 +436,7 @@ describe("the detail of a run", () => {
         ["From its own record", [["tokens per s", "1,840"]]],
         [
           "Steady part, the longest stretch at working power",
-          [["Tokens per second", "1,840/s"], ["Mean power", "1,000 W"], ["Busy", "90%"], ["Hottest", "70 °C"], ["Time", "4 of 6 min, 14:19 to 14:23"]],
+          [["Tokens per second", "1,840/s"], ["Average power", "1,000 W"], ["Busy", "90%"], ["Hottest", "70 °C"], ["Time", "4 of 6 min, 14:19 to 14:23"]],
         ],
       ]);
     });
@@ -548,15 +548,15 @@ describe("the detail of a run", () => {
     test("its value, the reference by name, the middle and the range of its runs, and where it lies", () => {
       const section = against(3, [...three, trial(3, 1050, more)]);
       expect(section.parts[0].facts.map(({ label, text }) => [label, text])).toEqual([
-        ["Figure", "Mean power"], ["This run", "1,050 W"], ["Reference", "vLLM · 2 cards · max-num-seqs 128"],
-        ["Its runs that count", "3"], ["Their middle", "1,010 W"], ["Their range", "1,000 to 1,020 W"],
+        ["Figure", "Average power"], ["This run", "1,050 W"], ["Reference", "vLLM · 2 cards · max-num-seqs 128"],
+        ["Its runs that count", "3"], ["Their median", "1,010 W"], ["Their range", "1,000 to 1,020 W"],
       ]);
-      expect(notesOf(section)).toEqual(["Among the runs of the last 6 h: +4.0 % from the middle of the reference, above every run of the reference."]);
+      expect(notesOf(section)).toEqual(["Among the runs of the last 6 h: +4.0 % from the median of the reference, above every run of the reference."]);
     });
 
     test("below, within, and a run of the reference itself", () => {
-      expect(notesOf(against(3, [...three, trial(3, 900, more)]))[0]).toEndWith("−10.9 % from the middle of the reference, below every run of the reference.");
-      expect(notesOf(against(3, [...three, trial(3, 1015, more)]))[0]).toEndWith("+0.5 % from the middle of the reference, within the range of the reference's runs.");
+      expect(notesOf(against(3, [...three, trial(3, 900, more)]))[0]).toEndWith("−10.9 % from the median of the reference, below every run of the reference.");
+      expect(notesOf(against(3, [...three, trial(3, 1015, more)]))[0]).toEndWith("+0.5 % from the median of the reference, within the range of the reference's runs.");
       const own = against(0, three);
       expect(own.parts[0].facts[2].detail).toBe("this run is one of its own");
       expect(notesOf(own)[0]).toContain("−1.0 % from the middle");
@@ -617,7 +617,7 @@ describe("the detail of a run", () => {
         expect(against(3, [trial(3, 1050, { model: null })], cut).empty).toBe(`Not compared: there is nothing to compare ${ANSWERED}.`);
         expect(notesOf(against(3, [trial(0, null), trial(3, 1050, more)], cut))).toEqual([`Not compared: no run of the reference counts ${ANSWERED}.`]);
         expect(notesOf(against(3, [...three, trial(3, 1050, more)], cut))).toEqual([
-          `+4.0 % from the middle of the reference, above every run of the reference, ${ANSWERED}.`,
+          `+4.0 % from the median of the reference, above every run of the reference, ${ANSWERED}.`,
         ]);
       }
       // What is said of the run itself needs no other run.
@@ -704,7 +704,7 @@ describe("the detail of a card", () => {
   const detail = (index, overrides = {}, options = {}) => cardDetail(index, { summary: summary(overrides), runs: answer([]), range: RANGE, events: events(), ...options });
 
   test("four sections in their order, in every state", () => {
-    const headings = [["holders", "Who holds it now"], ["release", "After the last release"], ["margins", "Margins"], ["runs", "Recent runs"]];
+    const headings = [["holders", "Processes on this card now"], ["release", "After the last release"], ["margins", "Margins"], ["runs", "Recent runs"]];
     for (const told of [detail(1), detail(1, { holders: holders(holder("c:one", [1])) }), detail(5), detail(1, { holders: null }), cardDetail(1)]) {
       expect(told.sections.map(({ id, heading }) => [id, heading])).toEqual(headings);
     }
@@ -730,7 +730,7 @@ describe("the detail of a card", () => {
       expect(now(1, {}, { missedPolls: 3 })).toEqual(NOT_NOW);
       expect(now(1, {}, { missedPolls: 2 })[0]).toBe("free");
       expect(now(1, {}, { summary: null })).toEqual(NOT_NOW);
-      expect(now(1, { holders: undefined })).toEqual(["unknown", "This server does not say who holds its cards"]);
+      expect(now(1, { holders: undefined })).toEqual(["unknown", "This server does not say which processes are on its cards"]);
     });
 
     test("a card that the server still calls busy without a process is not free", () => {
@@ -839,7 +839,7 @@ describe("the detail of a card", () => {
       for (const told of [null, events({ fromS: at(14, 25) }), events({ truncated: true }), events(stretch(at(14, 25), at(14, 26)))]) expect(said(told)).toEqual([NOT_ALL]);
       expect(said(events(stretch(at(14, 20), at(14, 21))))).toEqual([QUIET]);
       const unread = { ...runs, unknown: [{ fromS: at(14, 25), toS: at(14, 27) }] };
-      expect(notesOf(release({}, { runs: unread }))[0]).toBe("Who held the cards was not read all the time since then.");
+      expect(notesOf(release({}, { runs: unread }))[0]).toBe("The processes on the cards were not read all the time since then.");
     });
 
     test("events that end before the runs do say nothing of the time since then", () => {
@@ -907,7 +907,7 @@ describe("the detail of a card", () => {
       expect(said({ unknown: [between] })).toEqual([NOT_ALL]);
       expect(said({ holdersUnread: [between] })).toEqual([NOT_ALL]);
       expect(said({ fromS: at(14, 22) })).toEqual([NOT_ALL]);
-      expect(said({}, unseen({ unknown: [between] }))[0]).toBe("Who held the cards was not read all the time since then.");
+      expect(said({}, unseen({ unknown: [between] }))[0]).toBe("The processes on the cards were not read all the time since then.");
       expect(said({})).toEqual([QUIET]);
     });
 
@@ -987,7 +987,7 @@ describe("figures over time", () => {
   const QUARTERS = "The charts of this time are drawn in averages over quarters of an hour, because its beginning is older than the minutes are kept.";
   const STEPS = "The steps of these charts are whole minutes, or whole quarters of an hour: the first and the last can reach beyond the run.";
   const TOO_OLD = "This time is older than the history is kept.";
-  const BEFORE_RELEASE = "The first step of these charts, and the highest values, can include up to a quarter of an hour from before the release.";
+  const BEFORE_RELEASE = "The first step of these charts, and the peaks, can include up to a quarter of an hour from before the release.";
   const FAILED_UNTIL = "The newest figures could not be read. Trying again. These reach until";
   const WAITING_UNTIL = "The newest figures are not here yet. These reach until";
   const card = (index, overrides = {}) => ({
@@ -1362,10 +1362,10 @@ describe("figures over time", () => {
       expect(section.parts).toEqual([{
         heading: "",
         facts: [
-          { id: "busy", label: "GPU busy", text: "mean 3%, highest 40%", detail: "" },
-          { id: "mem", label: "GPU memory", text: "mean 2 GiB, highest 6 GiB", detail: "" },
-          { id: "power", label: "Power", text: "mean 31 W, highest 95 W", detail: "" },
-          { id: "temp", label: "Temperature", text: "mean 38 °C, highest 52 °C", detail: "" },
+          { id: "busy", label: "GPU busy", text: "average 3%, peak 40%", detail: "" },
+          { id: "mem", label: "GPU memory", text: "average 2 GiB, peak 6 GiB", detail: "" },
+          { id: "power", label: "Power", text: "average 31 W, peak 95 W", detail: "" },
+          { id: "temp", label: "Temperature", text: "average 38 °C, peak 52 °C", detail: "" },
         ],
         notes: [],
       }]);
@@ -1374,7 +1374,7 @@ describe("figures over time", () => {
 
     test("figures that are not there are not known, and never 0", () => {
       const section = answered(since(usual), (ask) => answerTo(ask, { "gpu.1.temp": null }));
-      expect(factsOf(section)).toMatchObject({ busy: "mean 5%, highest 7%", temp: "not known" });
+      expect(factsOf(section)).toMatchObject({ busy: "average 5%, peak 7%", temp: "not known" });
       expect(statesOf(section).at(-1)).toEqual(["temp", "nothing"]);
       // Points without figures: they are not worked out from the points.
       const bare = answered(since(usual), (ask) => {
@@ -1455,7 +1455,7 @@ describe("figures over time", () => {
       const [ask] = tell(new Map()).asks;
       const section = tell(new Map([[ask.id, sent(ask, { failed: true, answer: answerTo(ask, {}, { toS: at(14, 27) }) })]]));
       const stale = `${FAILED_UNTIL} 14:27:00.`;
-      expect(factsOf(section).busy).toBe("mean 5%, highest 7%");
+      expect(factsOf(section).busy).toBe("average 5%, peak 7%");
       expect(notesOf(section)).toEqual([stale]);
       expect(section.charts.map((chart) => [chart.state, chart.stale])).toEqual(Array(4).fill(["drawn", stale]));
     });

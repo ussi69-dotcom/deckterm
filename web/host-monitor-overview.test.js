@@ -100,7 +100,7 @@ const answer = (runs, overrides = {}) => ({ fromS: TO_S - 900, toS: TO_S, runs, 
 const of = (value, runs = null, options = {}) => overview(value, runs, { nowMs: TO_S * 1000, rangeS: 900, ...options });
 
 test("the four headings", () => {
-  expect(HEADINGS).toEqual({ now: "Running now", lanes: "What ran on the cards", look: "Needs a look", server: "This server" });
+  expect(HEADINGS).toEqual({ now: "Running now", lanes: "What ran on the cards", look: "Alerts", server: "This server" });
 });
 
 test("before the first summary nothing is claimed", () => {
@@ -236,7 +236,7 @@ describe("running now", () => {
   });
 
   test("while it is not known who holds the cards that is said, whatever the answer for the runs has", () => {
-    const NOT_KNOWN = "Who holds the cards is not known now";
+    const NOT_KNOWN = "Which processes are on the cards is not known now";
     const told = (overrides, options) => [[], [run()], [ended()]].map((runs) => running(summary(overrides), answer(runs), options)).map(({ text, last }) => [text, last]);
     const unknown = Array(3).fill([NOT_KNOWN, null]);
     expect(told({ holders: null })).toEqual(unknown);
@@ -356,8 +356,8 @@ describe("this server", () => {
   });
 
   test("what needs a look on it is counted, wherever on its tab it is", () => {
-    expect(server({ watch: watch(full) })).toEqual({ state: "look", text: "1 thing on the server needs a look" });
-    expect(server({ watch: watch(concern("reader-silent"), short, full) })).toEqual({ state: "look", text: "2 things on the server need a look" });
+    expect(server({ watch: watch(full) })).toEqual({ state: "look", text: "1 alert on the server" });
+    expect(server({ watch: watch(concern("reader-silent"), short, full) })).toEqual({ state: "look", text: "2 alerts on the server" });
   });
 
   test("without its health nothing is called healthy, and a full disk is still told", () => {
@@ -365,7 +365,7 @@ describe("this server", () => {
     // Switched off, or not read just now: the field does not say which.
     expect(server({ health: null })).toEqual({ state: "unread", text: "The server's health is not known" });
     expect(server({ health: null, watch: undefined }).text).toBe("The server's health is not known");
-    expect(server({ health: null, watch: watch(full) }).text).toBe("1 thing on the server needs a look");
+    expect(server({ health: null, watch: watch(full) }).text).toBe("1 alert on the server");
   });
 
   test("nor when it is not known what needs a look", () => {
@@ -402,7 +402,7 @@ describe("while the pause file holds", () => {
         const told = of(held(paused, { watch: none }), answer([run()]));
         expect(told.look).toEqual({ known: false, items: [], more: 0, why: `Not read ${during}` });
         expect(told.server).toEqual({ state: "unread", text: `The server is not read ${during}` });
-        expect([told.running.text, told.running.last]).toEqual(["Who holds the cards is not known now", null]);
+        expect([told.running.text, told.running.last]).toEqual(["Which processes are on the cards is not known now", null]);
       }
     }
   });
@@ -418,8 +418,8 @@ describe("while the pause file holds", () => {
         ],
         more: 0,
       });
-      expect(one.server).toEqual({ state: "look", text: `1 thing on the server needed a look ${began}` });
-      expect(of(held(paused, { watch: watch(full, short) })).server.text).toBe(`2 things on the server needed a look ${began}`);
+      expect(one.server).toEqual({ state: "look", text: `1 alert on the server ${began}` });
+      expect(of(held(paused, { watch: watch(full, short) })).server.text).toBe(`2 alerts on the server ${began}`);
       // A hot card is no thing on the server.
       expect(of(held(paused, { watch: watch(hot) })).server.text).toBe(`The server is not read ${during}`);
     }
@@ -430,12 +430,12 @@ describe("while the pause file holds", () => {
     const told = (overrides) => of(held(gone, { quiet: false, quietState: "off", ...overrides }));
     const waiting = told({ watch: watch(full) });
     expect(waiting.look.items).toEqual([{ id: "volume-full", text: "/data was up to 93 % full · not read again yet", panel: "host.volumes" }]);
-    expect(waiting.server).toEqual({ state: "look", text: "1 thing on the server needed a look when last read" });
-    expect(told({ watch: watch(full, short) }).server.text).toBe("2 things on the server needed a look when last read");
+    expect(waiting.server).toEqual({ state: "look", text: "1 alert on the server when last read" });
+    expect(told({ watch: watch(full, short) }).server.text).toBe("2 alerts on the server when last read");
     const volumes = { atMs: AT_S * 1000, list: [{ id: "data", mount: "/data", totalBytes: 100, usedBytes: 93, fillPercent: 93 }] };
     const read = told({ watch: watch(full), host: summary().host, volumes, health: HEALTH });
     expect(read.look.items[0].text).toBe("/data is 93 % full · for 4 min");
-    expect(read.server.text).toBe("1 thing on the server needs a look");
+    expect(read.server.text).toBe("1 alert on the server");
   });
 
   test("after it the line of the server is of now only when all that it counts was read again", () => {
@@ -444,11 +444,11 @@ describe("while the pause file holds", () => {
     // The first sample is there, and neither the filesystems nor the cards were read again.
     const told = (open, overrides = {}) =>
       of(held(gone, { quiet: false, quietState: "off", atMs: null, host: summary().host, watch: watch(...open), ...overrides })).server.text;
-    expect(told([full])).toBe("1 thing on the server needed a look when last read");
-    expect(told([low, full])).toBe("2 things on the server needed a look when last read");
-    expect(told([low, full], { volumes: { atMs: AT_S * 1000, list: [] } })).toBe("2 things on the server need a look");
+    expect(told([full])).toBe("1 alert on the server when last read");
+    expect(told([low, full])).toBe("2 alerts on the server when last read");
+    expect(told([low, full], { volumes: { atMs: AT_S * 1000, list: [] } })).toBe("2 alerts on the server");
     // A card is none of what it counts.
-    expect(told([hot, low])).toBe("1 thing on the server needs a look");
+    expect(told([hot, low])).toBe("1 alert on the server");
   });
 
   test("without an answer for a while nobody knows whether it still holds", () => {

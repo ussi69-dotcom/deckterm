@@ -1,5 +1,8 @@
 # Host monitor, slice 2: the Monitor window with charts over time: design
 
+Since 29 December 2026 the cards stand on Overview, in "Running now", and their charts are one place with two
+menus: see [one screen](2026-12-29-host-monitor-one-screen-design.md).
+
 Date: 22 December 2026. Builds on [2026-12-22-host-monitor-design.md](2026-12-22-host-monitor-design.md)
 (slice 1: the sampler, the history and the GPU group in the toolbar). Delivery record:
 `2026-12-22-host-monitor-view.md`.

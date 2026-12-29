@@ -259,7 +259,7 @@ test.describe("GPU group in the toolbar", () => {
     const calm = await measure();
     answer = { json: { ...LIVE, watch: watching(2) } };
     await askAgain(page);
-    await expect(group(page).getByRole("img", { name: "2 things need a look" })).toBeVisible();
+    await expect(group(page).getByRole("img", { name: "2 alerts" })).toBeVisible();
     await page.waitForTimeout(300);
     expect(await measure()).toEqual(calm);
     answer = { json: { ...LIVE, watch: watching(0) } };
@@ -272,7 +272,7 @@ test.describe("GPU group in the toolbar", () => {
     const concerns = [{ id: "unheld", kind: "card-unheld", subject: { card: 1 }, figure: 231 }];
     answer = { json: { ...LIVE, gpus, watch: { atMs: Date.now(), concerns } } };
     await open(page);
-    await expect(group(page).getByRole("img", { name: "1 thing needs a look" })).toBeVisible();
+    await expect(group(page).getByRole("img", { name: "1 alert" })).toBeVisible();
     answer = { json: { ...LIVE, watch: watching(0) } };
     await askAgain(page);
     await expect(sign(page, "#host-gpu-stats")).toBeHidden();
@@ -284,7 +284,7 @@ test.describe("GPU group in the toolbar", () => {
     await open(page);
     await expect(group(page)).toBeHidden();
     await expect(sign(page, "#stat-cpu")).toBeVisible();
-    await expect(page.locator("#stat-cpu")).toHaveAccessibleDescription("1 thing needs a look");
+    await expect(page.locator("#stat-cpu")).toHaveAccessibleDescription("1 alert");
     const withSign = await chipsWidth(page);
     answer = { json: { ...alone, watch: watching(0) } };
     await askAgain(page);

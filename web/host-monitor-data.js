@@ -447,7 +447,8 @@
   const TIMELINE_AXIS_PX = 72;
 
   // series: the panel's name everywhere, and the toolbar figure that leads here. all / one: the value now for all cards and for one.
-  // several: the word before a value of more than one card. axisWidth: that room.
+  // several: the word before a value of more than one card; a mean of the cards in one moment, so
+  // that "average" stays the word for one over time. axisWidth: that room.
   const PANELS = [
     {
       series: "gpus.util",
@@ -1925,7 +1926,7 @@
       `busy ${busy}${busy === NOT_REPORTED ? "" : " on average"}`,
       energy === NOT_REPORTED ? `energy ${energy}` : energy,
     ];
-    if (full) parts.push(`mean power ${power}`, `hottest ${hottest}`);
+    if (full) parts.push(`average power ${power}`, `hottest ${hottest}`);
     return `${subject}: ${parts.join(", ")}.${full && covered ? ` Figures for ${covered}.` : ""}`;
   }
 
@@ -2227,7 +2228,7 @@
         known(coveredS) === null || known(tokensCoveredS) === null ? null : Math.min(coveredS, tokensCoveredS),
     },
     power: {
-      label: "Mean power",
+      label: "Average power",
       unit: " W",
       write: threeDigits,
       differences: IN_PERCENT,
@@ -2736,7 +2737,7 @@
     const alone = configurations.every(({ statistics }) => (statistics?.count ?? 0) < 2);
     const count = configurations.length;
     return {
-      line: `Runs compared (${count} ${count === 1 ? "configuration" : "configurations"})`,
+      line: `Compare configurations (${count})`,
       figure: chosen,
       choices: [...figures].map(([name, { label }]) => ({ name, label })),
       // Whether a run here has a record of its own, and so a label.
@@ -3274,7 +3275,7 @@
   function happeningText({ kind, unseen, run }) {
     const who = holderText(run, { short: true });
     const where = `${who} on ${run.cards.map((index) => `GPU ${index}`).join(", ")}`;
-    if (kind === "run-began" && unseen) return `A run was already going: ${where} (it began while the holders were not read)`;
+    if (kind === "run-began" && unseen) return `A run was already going: ${where} (it began while the processes on the cards were not read)`;
     if (kind === "run-began") return `A run began: ${where}`;
     const seconds = (run.endedUnseen ? run.lastSeenS : (known(run.endedAtS) ?? run.lastSeenS)) - countedFromS(run);
     if (!run.endedUnseen) return `A run ended after ${run.beganUnseen ? "at least " : ""}${heldText(seconds)}: ${who}`;
@@ -3345,7 +3346,7 @@
     const sentences = [];
     if (nothing.length > 0) sentences.push(`Nothing was watched ${stretchesText(nothing, range)}: what happened then is not known.`);
     if (holders.length > 0) {
-      sentences.push(`Who held the cards was not read ${stretchesText(holders, range)}: runs that began or ended then are told later or not at all.`);
+      sentences.push(`The processes on the cards were not read ${stretchesText(holders, range)}: runs that began or ended then are told later or not at all.`);
     }
     return sentences.join(" ");
   }
@@ -3353,7 +3354,7 @@
   // The same in a few words, for the line that opens the list.
   function unwatchedMark(answer, { rangeS }) {
     if ((answer?.unknown ?? []).length > 0) return "not watched all the time";
-    return holdersOnlyUnread(answer, rangeS).length > 0 ? "holders not read all the time" : "";
+    return holdersOnlyUnread(answer, rangeS).length > 0 ? "processes not read all the time" : "";
   }
 
   // Does the answer have other concerns without an end than the summary says hold
