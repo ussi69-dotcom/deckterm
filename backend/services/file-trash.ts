@@ -41,10 +41,18 @@ export class FileTrashError extends Error {
   constructor(
     readonly code: FileTrashErrorCode,
     message: string,
+    /** A cause that has a sentence of its own on the page (`byDetail` in
+     *  web/access-denied.js). */
+    readonly detail?: "no_trash_place",
   ) {
     super(message);
     this.name = "FileTrashError";
   }
+}
+
+/** The field `detail` of an answer, for a failure that names such a cause. */
+export function trashErrorDetail(err: unknown): { detail?: string } {
+  return err instanceof FileTrashError && err.detail ? { detail: err.detail } : {};
 }
 
 /** The route must build this from its current actor, a freshly authorized
@@ -258,6 +266,7 @@ function snapshotBinding(binding: FileTrashBinding): BindingSnapshot {
     throw new FileTrashError(
       "binding_changed",
       'The Trash needs an allowed folder other than "/": an administrator can name one beside it in ALLOWED_FILE_ROOTS.',
+      "no_trash_place",
     );
   }
   if (binding.fsContext.kind === "brokered") {

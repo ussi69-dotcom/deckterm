@@ -374,7 +374,11 @@ const OTHER_REFUSALS = Object.freeze({
   },
   binding_changed: {
     text: "This folder or your link to a Unix account has changed since the item went to the Trash, so DeckTerm cannot do this any more. Ask an administrator if you need the item back.",
-    serverFirst: true,
+    byDetail: {
+      no_trash_place: {
+        text: 'The Trash needs an allowed folder other than "/": an administrator can name one beside it in ALLOWED_FILE_ROOTS.',
+      },
+    },
   },
   unsupported_entry: {
     text: "Only files and folders can be moved to the Trash, not special entries such as devices or sockets.",
@@ -471,6 +475,11 @@ const OTHER_REFUSALS = Object.freeze({
   save_trash_failed: {
     text: "The version on disk could not be moved to the Trash, so your version was not saved. Your text is still in the editor.",
     serverFirst: true,
+    byDetail: {
+      no_trash_place: {
+        text: 'Your version was not saved, and your text is still in the editor. The version on disk goes to the Trash first, and the Trash needs an allowed folder other than "/": an administrator can name one beside it in ALLOWED_FILE_ROOTS.',
+      },
+    },
   },
   save_create_failed: {
     text: "Your version could not be saved. Your text is still in the editor.",
@@ -489,6 +498,11 @@ const OTHER_REFUSALS = Object.freeze({
   upload_replace_not_trashed: {
     text: "The old file could not be moved to the Trash, so nothing was replaced and nothing was uploaded.",
     serverFirst: true,
+    byDetail: {
+      no_trash_place: {
+        text: 'Nothing was replaced and nothing was uploaded. The old file goes to the Trash first, and the Trash needs an allowed folder other than "/": an administrator can name one beside it in ALLOWED_FILE_ROOTS.',
+      },
+    },
   },
   upload_create_failed: {
     text: "Your file could not be saved.",

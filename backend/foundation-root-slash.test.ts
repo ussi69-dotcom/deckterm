@@ -198,6 +198,7 @@ test("/ itself and a folder that holds the state folder are not deleted", async 
       error:
         'The Trash needs an allowed folder other than "/": an administrator can name one beside it in ALLOWED_FILE_ROOTS.',
       reason: "binding_changed",
+      detail: "no_trash_place",
     },
   };
   expect(await ask("DELETE", `/api/files?path=${at(file)}`)).toEqual(noTrash);
@@ -205,6 +206,38 @@ test("/ itself and a folder that holds the state folder are not deleted", async 
   expect(await ask("GET", `/api/files/trash?path=${at(work)}`)).toEqual(noTrash);
   for (const action of ["restore", "purge"])
     expect(await ask("POST", `/api/files/trash/${action}`, { root: work, id: crypto.randomUUID() })).toEqual(noTrash);
+  // What moves the old version to the Trash first changes nothing, and says
+  // the same cause beside its own reason.
+  const text = await readFile(file, "utf8");
+  const { mtimeMs } = (await ask("GET", `/api/files/content?path=${at(file)}`)).body;
+  const saved = await ask("PUT", "/api/files/content", {
+    path: file,
+    content: "mine",
+    expectedMtimeMs: mtimeMs,
+    diskVersionToTrash: true,
+  });
+  expect(saved).toMatchObject({ status: 409, body: { reason: "save_trash_failed", detail: "no_trash_place" } });
+  const form = new FormData();
+  form.append("file", new File(["new"], "b.txt"));
+  const query = new URLSearchParams({ path: join(work, "sub"), onExists: "replace" });
+  expect(await ask("POST", `/api/files/upload?${query}`, form)).toMatchObject({
+    status: 409,
+    body: { reason: "upload_replace_not_trashed", detail: "no_trash_place" },
+  });
+  const asked = { cwd: join(work, "sub"), query: "needle", replacement: "thread" };
+  const preview = await ask("POST", "/api/files/replace", { ...asked, preview: true });
+  const applied = await ask("POST", "/api/files/replace", {
+    ...asked,
+    preview: false,
+    previewToken: preview.body.previewToken,
+    files: preview.body.files.map((f: any) => f.path),
+  });
+  expect(applied).toMatchObject({
+    status: 200,
+    body: { results: [{ path: file, state: "error", reason: "no_copy", detail: "no_trash_place" }] },
+  });
+  expect(await readFile(file, "utf8")).toBe(text);
+
   const gone = join(own, "gone.txt");
   await writeFile(gone, "gone");
   expect((await ask("DELETE", `/api/files?path=${at(gone)}`)).status).toBe(200);

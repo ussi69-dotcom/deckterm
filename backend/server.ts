@@ -2,6 +2,7 @@ import {
   initTrashSchema,
   isReservedTrashPath,
   containsManagedTrash,
+  trashErrorDetail,
   trashItemAfterFailure,
   trashPath,
   listTrashItems,
@@ -7946,6 +7947,8 @@ async function applyReplace(
     // "left_in_trash": the file's earlier content is the Trash item
     // trashItemId, because something new has the name.
     reason?: string;
+    // Beside "no_copy": the cause that the Trash names (trashErrorDetail).
+    detail?: string;
     trashItemId?: string;
   }> = [];
   const counts: Record<ReplaceFileResultState, number> = {
@@ -8052,7 +8055,7 @@ async function applyReplace(
         results.push({ path: p, state: "dropped_symlink" });
         counts.dropped_symlink++;
       } else {
-        results.push({ path: p, state: "error", reason: "no_copy" });
+        results.push({ path: p, state: "error", reason: "no_copy", ...trashErrorDetail(err) });
         counts.error++;
       }
       continue;
@@ -20154,6 +20157,7 @@ export function createWebApp(
               error:
                 "The version on disk could not be moved to the Trash, so your version was not saved. Your text is still in the editor.",
               reason: "save_trash_failed",
+              ...trashErrorDetail(err),
             },
             409,
           );
@@ -20796,6 +20800,7 @@ export function createWebApp(
               {
                 error: `The old "${fileName}" could not be moved to the Trash, so nothing was replaced and nothing was uploaded.`,
                 reason: "upload_replace_not_trashed",
+                ...trashErrorDetail(err),
                 name: fileName,
               },
               409,
@@ -21004,7 +21009,7 @@ export function createWebApp(
     } catch (err) {
       if (err instanceof FileTrashError)
         return c.json(
-          { error: err.message, reason: err.code },
+          { error: err.message, reason: err.code, ...trashErrorDetail(err) },
           err.code === "collision" || err.code === "not_moved" ? 409 : 403,
         );
       if (err instanceof FsExecError)
@@ -21063,7 +21068,7 @@ export function createWebApp(
       const withItem = failedItem ? { item: failedItem } : {};
       if (error instanceof FileTrashError)
         return c.json(
-          { error: error.message, reason: error.code, ...withItem },
+          { error: error.message, reason: error.code, ...trashErrorDetail(error), ...withItem },
           error.code === "not_found"
             ? 404
             : error.code === "binding_changed"

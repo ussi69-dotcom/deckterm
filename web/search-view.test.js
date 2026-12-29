@@ -347,6 +347,9 @@ test("each Undo result has a plain badge and the counts read as a sentence", () 
   expect(replaceResultBadge("error", "no_copy")).toBe(
     "Not changed — no copy could be kept for Undo",
   );
+  expect(replaceResultBadge("error", "no_copy", "no_trash_place")).toBe(
+    'Not changed — the Trash needs an allowed folder other than "/"',
+  );
   expect(replaceResultBadge("skipped_conflict", "appeared")).toBe(
     "Not changed — a new file took the name; the earlier version is in the Trash",
   );
