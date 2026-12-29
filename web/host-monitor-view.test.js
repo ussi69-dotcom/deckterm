@@ -1346,7 +1346,8 @@ describe("runs over time", () => {
       expect(second.title).toMatch(/^vLLM · example-org\/example-model-70b on GPU 0 and GPU 1\. Since .*, for 7 min, still running\.$/);
       expect(second.getAttribute("aria-label")).toBe(second.title);
       expect(page.all("run-edge").map((el) => el.textContent.length > 0)).toEqual([true, true]);
-      const order = page.one("content").children.map((el) => [el.dataset.tab, ...el.children.map((part) => part.className.replace("host-monitor-", ""))]);
+      expect(page.one("content").children).toEqual([page.one("tab-content"), page.one("detail")]);
+      const order = [...page.one("tab-content").children, page.one("detail")].map((el) => [el.dataset.tab, ...el.children.map((part) => part.className.replace("host-monitor-", ""))]);
       expect(order).toEqual([
         ["overview", "empty", "reserved", "overview-now", "overview-lanes", "engine-panels", "engine-runs", "panel", "overview-look", "overview-server"],
         ["measuring", "reserved", "empty", "runs"],
@@ -7774,8 +7775,8 @@ describe("the details", () => {
       await page.click(head);
       expect(page.state.places).toEqual([[ofCard(0), true], [ofCard(1), false], [ofRun(REF), false]]);
       expect([first, second, head].map(isMarked)).toEqual([false, false, true]);
-      // The segment of the run that is open, and not that of the one before it.
-      expect(page.lanes("run-segment").map((el) => [el.dataset.leads, isMarked(el)])).toEqual([[`run ${OTHER}`, false], [`run ${REF}`, true]]);
+      // The segment of the run that is open, the only one in the time of these charts.
+      expect(page.lanes("run-segment").map((el) => [el.dataset.leads, isMarked(el)])).toEqual([[`run ${REF}`, true]]);
       expect(page.chartOf("overview.power").resized).toBe(resized);
       await goTo(page, place());
       expect([isOpen(page), page.doc.activeElement === head, isMarked(head)]).toEqual([false, true, false]);
