@@ -6,7 +6,7 @@ import {
   GIT_TOP_CHANGED_MESSAGE,
   GIT_TOP_UNKNOWN_MESSAGE,
 } from "./git-readonly";
-import { rmSync } from "node:fs";
+import { rmSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, symlink, writeFile, readFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import {
@@ -1876,20 +1876,53 @@ test("discard of paths where nothing can be discarded is refused, and beside oth
   });
 });
 
-test("foldersLeft names the folders that are still there, the same with and without per-user isolation, and lists a folder once", async () => {
-  const { mkdir } = await import("node:fs/promises");
-  const { foldersLeft } = await import("./git-discard-check");
+// The ignore rules can change between the route's status and its git clean,
+// which then leaves the file and exits 0.
+test("discard names an untracked file that is still there in kept, not among the discarded ones", async () => {
+  const top = await patternRepo("kept-file", ["a.txt"]);
+  await changeFiles(top, ["a.txt"]);
+  await mkdir(join(top, "new"));
+  for (const path of ["gone.txt", "late.log", "new/late.log"]) await writeFile(join(top, path), "mine\n");
+  setGitCallSeamsForTests({
+    spawn: (argv, options) => {
+      if (argv.includes("clean")) writeFileSync(join(top, ".git/info/exclude"), "*.log\n");
+      return Bun.spawn(argv, options as any) as any;
+    },
+  });
+  try {
+    expect(await discardOf(top, ["a.txt", "gone.txt", "late.log", "new"])).toEqual({
+      status: 200,
+      answer: {
+        ok: true,
+        discarded: { tracked: ["a.txt"], untracked: ["gone.txt"] },
+        kept: ["late.log", "new/"],
+      },
+    });
+  } finally {
+    setGitCallSeamsForTests({});
+  }
+  expect(await kindAt(join(top, "gone.txt"))).toBe("nothing");
+  expect(await readFile(join(top, "late.log"), "utf8")).toBe("mine\n");
+  expect(await readFile(join(top, "new/late.log"), "utf8")).toBe("mine\n");
+});
+
+test("untrackedLeft names the files and folders that are still there, the same with and without per-user isolation, and lists a folder once", async () => {
+  const { untrackedLeft } = await import("./git-discard-check");
   const { executors, ops } = await discardChecks();
   await mkdir(join(allowedRoot, "left-rule/deep/still"), { recursive: true });
-  const folders = ["deep/", "deep/still/", "deep/gone/", "gone/", "missing/gone/"];
+  await writeFile(join(allowedRoot, "left-rule/deep/file.txt"), "still\n");
+  // A link that leads nowhere is there: it is not followed.
+  await symlink("nowhere", join(allowedRoot, "left-rule/deep/link"));
+  const left = ["deep/", "deep/still/", "deep/file.txt", "deep/link"];
+  const gone = ["deep/gone/", "gone/", "missing/gone/", "deep/gone.txt", "missing/gone.txt"];
   for (const fx of executors) {
-    expect(await foldersLeft(fx, allowedRoot, "left-rule", folders)).toEqual(["deep/", "deep/still/"]);
+    expect(await untrackedLeft(fx, allowedRoot, "left-rule", [...left, ...gone])).toEqual(left);
   }
   // One call of the root helper for each folder they are in.
   expect(ops).toEqual(["list", "list", "list"]);
   // A look that is not possible proves nothing.
   const failing = { list: () => Promise.reject(Object.assign(new Error("denied"), { code: "EACCES" })) };
-  expect(await foldersLeft(failing, allowedRoot, "", ["still/"])).toEqual(["still/"]);
+  expect(await untrackedLeft(failing, allowedRoot, "", ["still/", "file.txt"])).toEqual(["still/", "file.txt"]);
 });
 
 test("commit --amend rewrites the last message", async () => {

@@ -745,13 +745,13 @@ import {
   bareRepositories,
   checkDiscard,
   entriesToDiscard,
-  foldersLeft,
   isOnlyStaged,
   nothingRefusal,
   onlyStagedRefusal,
   placesOf,
   repositoryInside,
   stagedInPlaceOf,
+  untrackedLeft,
   untrackedMode,
   type DiscardRefusal,
 } from "./git-discard-check";
@@ -23133,8 +23133,9 @@ export function createWebApp(
   // untracked: true means the untracked files at the paths and nothing else,
   // which is what the panel's Untracked rows ask for: a staged deletion and a
   // new file at its path are two rows with one path.
-  // `kept` in the answer: untracked folders of which something stayed
-  // (ignored files); they are not among the discarded ones. `staged`: files
+  // `kept` in the answer: untracked files that are still there and untracked
+  // folders of which something stayed (git clean leaves what is ignored by
+  // then); they are not among the discarded ones. `staged`: files
   // that were left because all their changes are staged.
   app.post("/api/git/discard", async (c) => {
     const body = await readJsonObjectBody(c.req);
@@ -23295,7 +23296,7 @@ export function createWebApp(
           );
         }
         // Looked at before the restore, so that a failure there can tell too.
-        kept = await foldersLeft(fx, g.git.root, g.git.reldir, folders);
+        kept = await untrackedLeft(fx, g.git.root, g.git.reldir, untracked);
       }
       const removed = untracked.filter((path) => !kept.includes(path));
       const done: string[] = [];

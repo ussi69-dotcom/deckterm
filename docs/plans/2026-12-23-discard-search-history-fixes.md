@@ -73,7 +73,10 @@ any git write):
   there; if it is, the listed entry is what stands at that place. When a link is among the listed ones, the question
   is about the entry itself, so a link that leads nowhere counts too.
 - An untracked folder of which something stayed (git clean keeps ignored files, and a repository in an ignored
-  folder) is not among the `discarded` paths of the answer; the answer names it in `kept`.
+  folder) is not among the `discarded` paths of the answer; the answer names it in `kept`. The same holds for an
+  untracked file that is still there, for example because it became ignored after the route's status. The route looks
+  at the disk after git clean, with one listing for each folder that holds such a path; a look that fails counts as
+  still there.
 
 **Limits that stay.** Something that appears in the way between the look and git's own work is not protected.
 A submodule whose folder is missing has the status of a deleted file, so it is not refused: Git makes the folder again,
@@ -94,10 +97,11 @@ lists the files of the folder one by one. For a file the result is the same. The
 difference is for an API request that names a folder:
 
 - the files in it that git does not ignore are removed, and `discarded.untracked` names each of them. The folder itself
-  stays, with its subfolders, empty ones too, and with what git ignores. The answer has no `kept` then;
+  stays, with its subfolders, empty ones too, and with what git ignores. The answer does not name the folder in
+  `kept` then, only a file of the list that is still there;
 - a repository in it, a bare one too, refuses the whole request as before, and the sentence names the repository. The
   look at the folders above an untracked path finds it, because the path of each file is looked at;
-- each subfolder with such files costs a call of the root helper before anything is removed, and every file is an
+- each subfolder with such files costs a call of the root helper before anything is removed and one after, and every file is an
   argument of the one `git clean`. A folder with very many subfolders takes long, and one with so many files that
   their names do not fit into one command (about 2 MB on Linux) cannot be discarded in one request: the call
   fails before git starts, and nothing is removed.
