@@ -1,5 +1,5 @@
 // The Monitor's part "Reserved": who has reserved the cards, first on Overview and first on
-// Measuring. What it says comes from web/host-monitor-slot.js.
+// Runs. What it says comes from web/host-monitor-slot.js.
 // A part of web/host-monitor-view.js, which joins it with the others.
 
 // Wrapped so its helpers never leak into (or clash with) the other classic

@@ -1,4 +1,4 @@
-// The Monitor's tab Measuring: the band of runs with a lane per card, the comparison of
+// The Monitor's tab Runs: the band of runs with a lane per card, the comparison of
 // configurations and the list of earlier runs, with the run that is pointed at in all
 // of them. The lanes on Overview are a band of the same code (buildBand, drawBand).
 // A part of web/host-monitor-view.js, which joins it with the others.
@@ -214,7 +214,7 @@
       return el;
     }
 
-    // Overview's is drawn first: the texts of the runs are Measuring's where both have one.
+    // Overview's is drawn first: the texts of the runs are those of Runs where both have one.
     const bands = () => [view.ui.overviewBand, view.ui.band];
 
     // The runs to show: those of the chosen range or, until its answer is here,
@@ -711,9 +711,9 @@
     }
 
     function showRun(key) {
-      view.showTab("measuring");
+      view.showTab("runs");
       const segmentOf = () => [...view.ui.band.shown.values()].find(({ segments }) => segments.has(key))?.segments.get(key).el;
-      if (!segmentOf() && typeof view.mode === "number") view.setMode("cards");
+      if (!segmentOf() && typeof view.mode === "number") view.setMode(data.USUAL_MODE);
       const segment = segmentOf();
       if (segment) {
         selectRun(segment, key);

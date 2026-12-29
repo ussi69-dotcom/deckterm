@@ -1260,7 +1260,7 @@ test("the cards and the holders: a jump to them ends as at a panel, with the sam
   // What takes the focus and is no part to jump to has the bare height.
   expect(roomAbove([".host-monitor-holder", "[tabindex]"])).toBe("var(--host-monitor-top, 96px)");
   expect(roomAbove([".host-monitor-look-list", "[tabindex]"])).toBe("var(--host-monitor-top, 96px)");
-  for (const part of [".host-monitor-tiles", ".host-monitor-holders"]) {
+  for (const part of [".host-monitor-overview-now", ".host-monitor-holders", ".host-monitor-production"]) {
     expect({ part, room: roomAbove([part, "[tabindex]"]) }).toEqual({ part, room });
     expect(resolve(`${part}.is-called`, "outline")).toBe(resolve(".host-monitor-panel.is-called", "outline"));
   }

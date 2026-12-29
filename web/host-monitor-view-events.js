@@ -1,5 +1,7 @@
-// The Monitor's tab Events: what needs a look, one sentence per thing, and what happened
-// in the range. A part of web/host-monitor-view.js, which joins it with the others.
+// The Monitor's detail "Events": what needs a look, one sentence per thing, and what happened
+// in the range. It stands beside the shown tab or in its place, as every detail (the frame is
+// in web/host-monitor-view-detail.js), and the events are asked for only while it is open.
+// A part of web/host-monitor-view.js, which joins it with the others.
 
 // Wrapped so its helpers never leak into (or clash with) the other classic
 // <script> globals; the public surface is the exported function below.
@@ -8,9 +10,7 @@
   const NO_EVENT_TEXT = "No event in this range";
   const EVENTS_OLD_TEXT = "What happened is not known now.";
 
-  // The columns of each table: the part of a row and its header.
-
-  // The same for what happened.
+  // The columns of the table of what happened: the part of a row and its header.
   const EVENT_COLUMNS = [
     ["when", "When"],
     ["what", "What"],
@@ -22,6 +22,14 @@
       doc, data, tabs, EVENT_ROWS, WARNING_SIGN, element, button, icon, arrange, write, buildTable,
       buildRow,
     } = kit;
+
+    // The two parts of the detail, built once.
+    function buildHappened() {
+      const el = element("div", "detail-events");
+      el.hidden = true;
+      el.append(buildLook(), buildEvents());
+      return el;
+    }
 
     // What needs a look in full: one line, and one sentence per thing.
     function buildLook() {
@@ -65,11 +73,10 @@
     function drawLook() {
       const line = data.watchLine(view.summary, { missedPolls: view.missed });
       const focused = view.ui.look.contains(doc.activeElement);
-      view.ui.look.hidden = line === null || view.enlarged !== null;
+      view.ui.look.hidden = line === null;
       if (line) writeLook(line);
-      view.drawEmpties();
       // The sentences took the keyboard with them.
-      if (focused && (view.ui.look.hidden || view.ui.lookList.hidden || !view.ui.look.contains(doc.activeElement))) view.focusRange();
+      if (focused && (view.ui.look.hidden || view.ui.lookList.hidden || !view.ui.look.contains(doc.activeElement))) view.focusDetail();
     }
 
     function writeLook({ text, items }) {
@@ -84,8 +91,7 @@
       });
       items.forEach((item, at) => {
         const row = rows[at];
-        const place = item.panel && view.placeOf(item.panel);
-        const leads = Boolean(place && !place.hidden && view.offered().includes(tabs.tabOf(item.panel)));
+        const leads = item.panel !== undefined && view.isThere(item.panel);
         if (leads !== (row.open !== null)) {
           row.open = leads ? button("look-open", "", () => view.openPlace(item.panel)) : null;
           row.el.replaceChildren(...(leads ? [row.open] : []));
@@ -95,24 +101,29 @@
       view.ui.lookList.hidden = items.length === 0;
     }
 
-    // To the top of Events, and the keyboard to the first thing that needs a look, when
-    // there is one.
-    function openEvents() {
-      view.showTab("events");
-      view.ui.view.scrollTop = 0;
+    // Opens the events, and the keyboard goes to the first thing that needs a look, when there
+    // is one. el: the button that leads there.
+    function openEvents(el) {
+      view.openDetail({ kind: "events" }, el);
       const [first] = view.ui.lookList.children;
       if (first && !view.ui.look.hidden) (first.children[0] ?? first).focus({ preventScroll: true });
     }
 
-    // Where something that needs a look leads: without a place to the list of all.
-    function tabOfConcern(panel) {
-      const home = panel === null ? null : tabs.tabOf(panel);
-      return view.offered().includes(home) ? home : "events";
+    // The tab that something that needs a look leads to; null: it has no place of its own and
+    // leads to the events.
+    const tabOfConcern = (panel) => (panel === null ? null : tabs.tabOf(panel));
+
+    // el: the button with its sentence.
+    function openConcern(panel, el) {
+      if (tabOfConcern(panel) === null) openEvents(el);
+      else view.openPlace(panel);
     }
 
-    function openConcern(panel) {
-      if (panel === null || tabOfConcern(panel) !== tabs.tabOf(panel)) openEvents();
-      else view.openPlace(panel);
+    // Why there is neither of the two parts.
+    function eventsMessage() {
+      if (!view.ui.look.hidden || !view.ui.events.hidden) return "";
+      if (view.summary && view.noEvents) return "This server does not tell what happened";
+      return view.summary === null ? data.stateLine(null, { missedPolls: view.missed }).text : "Loading";
     }
 
     function buildEventRow() {
@@ -127,10 +138,9 @@
     function drawEvents() {
       const known = view.events !== null || view.eventsFailedRangeS !== null;
       const focused = view.ui.events.contains(doc.activeElement);
-      view.ui.events.hidden = view.noEvents || !known || view.enlarged !== null;
-      // It goes for good: the keyboard goes on to what is below it.
-      if (focused && view.noEvents) view.ui.rangeButtons.find(({ tabIndex }) => tabIndex === 0).focus({ preventScroll: true });
-      view.drawEmpties();
+      view.ui.events.hidden = view.noEvents || !known;
+      // It goes for good, and must not take the keyboard along.
+      if (focused && view.noEvents) view.focusDetail();
       if (view.ui.events.hidden) return;
       const failed = view.eventsFailedRangeS === view.rangeS;
       // An old answer says nothing of the present, so it is not shown as if it did.
@@ -171,7 +181,7 @@
       if (focused && view.ui.moreEvents.hidden) view.ui.eventsToggle.focus({ preventScroll: true });
     }
 
-    return { buildLook, buildEvents, drawLook, openEvents, tabOfConcern, openConcern, drawEvents };
+    return { buildHappened, drawLook, openEvents, tabOfConcern, openConcern, eventsMessage, drawEvents };
   }
 
   if (typeof window !== "undefined") {

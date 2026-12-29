@@ -10,18 +10,25 @@
 // ADDRESSES
 //
 // A place is what an address says of the Monitor:
-//   { tab, detail, rangeS, mode }
+//   { tab, detail, rangeS, mode, figure }
 //   tab: the id of the shown tab; with a detail that of the tab under it.
 //   detail: null, { kind: "run", ref }, { kind: "card", index }, { kind: "service", name }, which
-//     is a service that the host defines (web/host-services.js), or { kind: "reads" }, which is
-//     what the Monitor reads (web/host-monitor-reads.js) and has nothing beside its kind.
+//     is a service that the host defines (web/host-services.js), { kind: "events" }, which is
+//     what needs a look and what happened, or { kind: "reads" }, which is what the Monitor reads
+//     (web/host-monitor-reads.js). These two have nothing beside their kind.
 //   rangeS: the chosen range in seconds, one of data.RANGES.
-//   mode: which cards are chosen, as the view has it: "cards" (all), "summary" or the
-//     position of one card. Whether there is such a card is not known here.
+//   mode: which cards are chosen, as the view has it: "summary" (one line for all of them),
+//     "cards" (a line for each) or the position of one. Whether there is such a card is not
+//     known here.
+//   figure: what the charts of the cards show, the id of one of data.CARD_FIGURES.
+//   part: only in the place of an address of before that names a part of a tab: the place
+//     (data.SERVICES_PLACE) to go to there. It is written into no address.
 //
 // parseAddress(search) -> a place, or null when the Monitor is closed.
 //   search: location.search, with or without its "?". A value that is not in the design's
-//   table counts as left out: the usual range, all cards, the tab Overview, no detail.
+//   table counts as left out: the usual range, all cards together, their power, the tab
+//   Overview, no detail. An address with one of the tabs of before (OLD_TABS) leads to where
+//   that is now, and is never written again.
 //   A reference in capital digits is the same one, as for the server; the place has it in
 //   small digits, and so has every address that is written.
 // writeAddress(search, place) -> the new query, "" or beginning with "?".
@@ -114,7 +121,7 @@
 //     address must not be handed over. oneRange: as range, for it; left out it is the
 //     answer's own.
 //   failed: whether the last request for it could not be answered.
-//   figure, references: what is chosen under Measuring, as data.compareRuns() takes them.
+//   figure, references: what is chosen under Runs, as data.compareRuns() takes them.
 //   summary: the newest one, or null; for the pace, the limits and the time of now.
 //   history, spansIgnored: see above.
 //   reads: the section "What the Monitor read meanwhile", as runReads() of
@@ -190,9 +197,20 @@
 
   // ------------------------------------------------------------- addresses
 
-  const PARAMETERS = ["monitor", "run", "card", "service", "from", "range", "cards"];
-  const DETAIL_KINDS = ["run", "card", "service", "reads"];
+  const PARAMETERS = ["monitor", "run", "card", "service", "from", "range", "cards", "figure"];
+  const DETAIL_KINDS = ["run", "card", "service", "events", "reads"];
   const FIRST_TAB = "overview";
+  // The names of the tabs that are gone, with the place that each leads to. Cards had every
+  // card and all four of their charts: an address of it that names no card means that.
+  const OLD_TABS = new Map([
+    ["measuring", { tab: "runs" }],
+    ["services", { tab: "overview", part: data.SERVICES_PLACE }],
+    ["cards", { tab: "overview", mode: "cards", figure: "all" }],
+    // As an address it is the detail of the same name.
+    ["events", { tab: "overview" }],
+  ]);
+  // In an address each card has a word of its own, as "cards=cards" would say nothing.
+  const EACH_CARD = "each";
   const USUAL_RANGE_S = data.RANGES.find(({ initial }) => initial).seconds;
 
   // As the server writes it.
@@ -205,13 +223,19 @@
   const isServiceName = (value) => typeof value === "string" && /^[a-z0-9][a-z0-9-]{0,39}$/.test(value);
   const tabIn = (value) => tabs.TABS.find(({ id }) => id === value)?.id ?? FIRST_TAB;
   const rangeIn = (value) => data.RANGES.find(({ seconds }) => String(seconds) === String(value))?.seconds ?? USUAL_RANGE_S;
-  const modeIn = (value) => (value === "summary" ? value : (positionIn(value) ?? "cards"));
+  const modeIn = (value) => (value === "cards" ? value : (positionIn(value) ?? data.USUAL_MODE));
+  const figureIn = (value) => data.figureNamed(value)?.id ?? data.USUAL_FIGURE;
+  // The choice of cards that an address names; usual: what it means without one.
+  function modeOfAddress(value, usual) {
+    if (value === EACH_CARD) return "cards";
+    return value === "summary" ? value : (positionIn(value) ?? usual);
+  }
 
   function detailIn(kind, { ref, index, name }) {
     if (kind === "run" && refIn(ref) !== null) return { kind, ref: refIn(ref) };
     if (kind === "card" && positionIn(index) !== null) return { kind, index: positionIn(index) };
     if (kind === "service" && isServiceName(name)) return { kind, name };
-    if (kind === "reads") return { kind };
+    if (kind === "events" || kind === "reads") return { kind };
     return null;
   }
 
@@ -219,11 +243,17 @@
     const params = new URLSearchParams(search ?? "");
     if (!params.has("monitor")) return null;
     const named = params.get("monitor");
+    const detail = detailIn(named, { ref: params.get("run"), index: params.get("card"), name: params.get("service") });
+    const tab = DETAIL_KINDS.includes(named) ? params.get("from") : named;
+    const { part = null, ...old } = OLD_TABS.get(tab) ?? { tab: tabIn(tab) };
     return {
-      tab: tabIn(DETAIL_KINDS.includes(named) ? params.get("from") : named),
-      detail: detailIn(named, { ref: params.get("run"), index: params.get("card"), name: params.get("service") }),
+      tab: old.tab,
+      detail,
       rangeS: rangeIn(params.get("range")),
-      mode: modeIn(params.get("cards")),
+      mode: modeOfAddress(params.get("cards"), old.mode ?? data.USUAL_MODE),
+      figure: params.has("figure") ? figureIn(params.get("figure")) : (old.figure ?? data.USUAL_FIGURE),
+      // Under a detail the tab is shown as it is.
+      ...(part !== null && detail === null && { part }),
     };
   }
 
@@ -236,13 +266,14 @@
     if (place) {
       const tab = tabIn(place.tab);
       const detail = detailIn(place.detail?.kind, place.detail ?? {});
-      const [rangeS, mode] = [rangeIn(place.rangeS), modeIn(place.mode)];
+      const [rangeS, mode, figure] = [rangeIn(place.rangeS), modeIn(place.mode), figureIn(place.figure)];
       written.push(`monitor=${detail?.kind ?? tab}`);
       const which = detail?.ref ?? detail?.index ?? detail?.name ?? null;
       if (which !== null) written.push(`${detail.kind}=${which}`);
       if (detail) written.push(`from=${tab}`);
       if (rangeS !== USUAL_RANGE_S) written.push(`range=${rangeS}`);
-      if (mode !== "cards") written.push(`cards=${mode}`);
+      if (mode !== data.USUAL_MODE) written.push(`cards=${mode === "cards" ? EACH_CARD : mode}`);
+      if (figure !== data.USUAL_FIGURE) written.push(`figure=${figure}`);
     }
     return written.length > 0 ? `?${written.join("&")}` : "";
   }
@@ -973,7 +1004,7 @@
   }
 
   function recentSection(index, { runs, range }) {
-    const link = { text: "All under Measuring", tab: "measuring" };
+    const link = { text: "All under Runs", tab: "runs" };
     const build = (told) => section("runs", "Recent runs", { ...told, link });
     if (!runs) return build({ empty: NOT_NOW });
     const drawn = rangeOf(runs, range);

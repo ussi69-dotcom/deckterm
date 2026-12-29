@@ -1,5 +1,6 @@
-// The Monitor's tab Server: the server's own values and panels, who uses it, its health,
-// and the energy of the range with its bars.
+// The Monitor's tab Server: the server's own values and panels, its health, who uses it,
+// and the energy of the range with its bars. The processes on the cards stand between the last
+// two (host-monitor-view-services.js).
 // A part of web/host-monitor-view.js, which joins it with the others.
 
 // Wrapped so its helpers never leak into (or clash with) the other classic
@@ -71,10 +72,10 @@
     }
 
     // The energy of the range: a total, a row of bars that is one stop for the
-    // keyboard, and every card, or where to find them. It has no chart, so it is none of ui.panels, and
-    // nothing in it would gain from the whole area.
+    // keyboard, and every card, or the one that the menu in its head chooses. It has no chart,
+    // so it is none of ui.panels, and nothing in it would gain from the whole area.
     function buildEnergy() {
-      const { series, title, sentence, hint: hintText, apart: apartText } = data.ENERGY_PANEL;
+      const { series, title, sentence, apart: apartText } = data.ENERGY_PANEL;
       const el = element("section", "panel");
       el.dataset.series = series;
       el.setAttribute("role", "group");
@@ -82,20 +83,19 @@
       el.tabIndex = -1;
       const header = element("div", "panel-header");
       const value = element("span", "panel-value", "n/a");
-      header.append(element("h3", "panel-title", title), value);
+      const menu = view.buildCardsMenu("energy-cards");
+      header.append(element("h3", "panel-title", title), menu.el, value);
       const row = element("div", "energy-row");
       row.hidden = true;
       row.setAttribute("role", "group");
       row.addEventListener("keydown", onEnergyKey);
       const note = element("p", "energy-note", "Loading");
       const legend = element("div", "legend");
-      const hint = element("p", "energy-hint", hintText);
-      hint.hidden = true;
       const apart = element("p", "energy-apart", apartText);
       apart.hidden = true;
-      el.append(header, row, note, legend, apart, hint, element("p", "sentence", sentence));
+      el.append(header, row, note, legend, apart, element("p", "sentence", sentence));
       view.ui.energy = {
-        el, value, row, note, legend, apart, hint,
+        el, value, row, note, legend, apart,
         bars: new Map(),
         cards: new Map(),
         texts: new Map(),
@@ -251,7 +251,7 @@
 
     function drawEnergy() {
       const { energy } = view.ui;
-      const { el, value, row, legend, apart, hint, bars, cards: lines, texts } = energy;
+      const { el, value, row, legend, apart, bars, cards: lines, texts } = energy;
       const shown = view.energyShown;
       const text = shown?.value ?? "n/a";
       write(value, text);
@@ -285,8 +285,7 @@
       drawEnergyStop();
       if (focused && !row.contains(doc.activeElement)) (bars.get(energy.stop)?.el ?? el).focus({ preventScroll: true });
 
-      // Only with a line per card in the charts is each told here.
-      const list = view.mode === "cards" ? (shown?.cards ?? []) : [];
+      const list = (shown?.cards ?? []).filter(({ index }) => typeof view.mode !== "number" || index === view.mode);
       const cells = arrange(legend, lines, list.map(({ index }) => index), (index) => {
         const { mark, token, label } = list.find((card) => card.index === index);
         const entry = element("span", "legend-entry");
@@ -302,9 +301,8 @@
         write(cells[place].amount, told);
         cells[place].el.title = title;
       });
-      hint.hidden = view.mode === "cards" || !shown?.known;
-      legend.hidden = !hint.hidden;
-      apart.hidden = list.length === 0 || !shown.apart;
+      // Said of all cards together, so only beside all of them.
+      apart.hidden = list.length === 0 || typeof view.mode === "number" || !shown.apart;
       drawEnergyNote();
     }
 
