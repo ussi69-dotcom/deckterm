@@ -219,7 +219,8 @@ function energyOf({ watts = () => 200, read = (fromS, toS) => toS - fromS, card:
 // energy(edges, cards, count): the answer about the energy, by default 100 W on each of
 // two cards, all of it read; null: no way to ask for it.
 // tab: the one open() opens on when it is not told another place; without it the view's own.
-function harness({ summaries = [reply(200, answer())], history = null, quietReplies = [], runs = null, run = null, spans = null, reads = null, readsWindow = null, events = null, energy = energyOf(), services = null, service = null, look = null, act = null, tab } = {}) {
+// width: that of the element the view is in; without it the view does not know how wide it is.
+function harness({ summaries = [reply(200, answer())], history = null, quietReplies = [], runs = null, run = null, spans = null, reads = null, readsWindow = null, events = null, energy = energyOf(), services = null, service = null, look = null, act = null, tab, width } = {}) {
   const state = {
     nowMs: START_MS + 3000,
     hidden: false,
@@ -240,6 +241,8 @@ function harness({ summaries = [reply(200, answer())], history = null, quietRepl
     // somebody wanted to go back.
     places: [],
     backs: 0,
+    // How the last one wanted to go back.
+    lastBack: null,
     askedEvents: [],
     eventSignals: [],
     askedEnergy: [],
@@ -258,6 +261,7 @@ function harness({ summaries = [reply(200, answer())], history = null, quietRepl
   };
   const doc = { activeElement: null, createElement: (tag) => new FakeElement(tag, doc) };
   const root = doc.createElement("div");
+  root.clientWidth = width;
   const take = (list, at) => {
     const next = list[Math.min(at, list.length - 1)];
     if (next instanceof Error) throw next;
@@ -389,8 +393,9 @@ function harness({ summaries = [reply(200, answer())], history = null, quietRepl
     isHidden: () => state.hidden,
     onState: (line) => state.states.push(line),
     onPlace: (place, { added }) => state.places.push([place, added]),
-    onBack: () => {
+    onBack: (how) => {
       state.backs += 1;
+      state.lastBack = how;
     },
     onNotice: (notice) => state.notices.push(notice),
   });
@@ -7672,6 +7677,304 @@ describe("the details", () => {
     });
   });
 
+  describe("beside the tab's content, where the Monitor is wide enough", () => {
+    const [WIDE, NARROW] = [1100, 1099];
+    const wide = (options) => telling({ width: WIDE, ...options });
+    const resize = async (page, width) => {
+      page.root.clientWidth = width;
+      page.view.resize();
+      await settle();
+    };
+    const isBeside = (page) => [page.one("view").dataset.beside, visible(page.one("detail")), visible(tabPanel(page, page.one("view").dataset.tab))];
+    const BESIDE = ["true", true, true];
+    const COVERED = ["false", true, false];
+    // The way out that is shown.
+    const wayOut = (page) => ["detail-back", "detail-close"].filter((name) => visible(page.one(name)));
+    const escape = (page) => page.one("view").fire("keydown", { key: "Escape" }).stopped;
+    const isMarked = (el) => el.getAttribute("aria-current") === "true";
+    const enlarge = (page, series) => page.click(page.panel(series).find("host-monitor-enlarge")[0]);
+
+    test("the tab stays in view with its controls and its scroll place, and its charts are resized once", async () => {
+      const page = wide();
+      await page.open({ tab: "cards" });
+      const chart = page.chartOf("gpus.util");
+      const { resized } = chart;
+      page.one("view").scrollTop = 240;
+      await page.click(page.all("tile-details")[0]);
+      expect([title(page), ...isBeside(page)]).toEqual(["GPU 0", ...BESIDE]);
+      expect([visible(page.one("controls")), page.one("view").scrollTop, chart.resized - resized]).toEqual([true, 240, 1]);
+      expect([focusOn(page), tabButton(page, "cards").getAttribute("aria-selected")]).toEqual(["detail-title", "true"]);
+      // The style sheet cannot know how high the view is.
+      page.one("view").clientHeight = 700;
+      page.view.resize();
+      expect(page.one("view").style["--host-monitor-height"]).toBe("700px");
+      await goTo(page, place({ tab: "cards" }));
+      expect([isOpen(page), page.one("view").dataset.beside, page.one("view").scrollTop]).toEqual([false, "false", 240]);
+    });
+
+    test("one pixel less, or a width that is not known: the detail covers the content as before", async () => {
+      for (const width of [NARROW, 0, undefined]) {
+        const page = telling({ width });
+        await page.open({ tab: "cards" });
+        await page.click(page.all("tile-details")[0]);
+        expect([width, ...isBeside(page), visible(page.one("controls")), wayOut(page)]).toEqual([width, ...COVERED, false, ["detail-back"]]);
+      }
+    });
+
+    test("the tab goes on asking for what it shows, and the detail asks for its own beside it", async () => {
+      const page = wide();
+      await page.open({ tab: "cards" });
+      expect(await asking(page, () => page.click(page.all("tile-details")[0]))).toEqual({ ...NOTHING, events: 1 });
+      expect(await asking(page, () => page.advance(10_000))).toEqual({ ...NOTHING, summary: 2, history: 2 });
+      expect(await asking(page, () => page.advance(5000))).toEqual({ ...NOTHING, summary: 1, history: 1, runs: 1, events: 1 });
+      // Closed, the tab needs nothing that it does not have.
+      expect(await asking(page, () => goTo(page, place({ tab: "cards" })))).toEqual(NOTHING);
+      expect(await asking(page, () => page.advance(5000))).toEqual({ ...NOTHING, summary: 1, history: 1 });
+    });
+
+    test("a history on its way for the tab is not given up", async () => {
+      const { slow, release } = later();
+      const page = wide({ history: () => slow });
+      await page.open({ tab: "cards" });
+      await page.click(page.all("tile-details")[0]);
+      expect(page.state.signals[1].aborted).toBe(false);
+      release(reply(200, { t: [7], stepS: 6, series: [] }));
+      await settle();
+      expect(page.chartOf("gpus.util").inputs.at(-1).t).toEqual([7]);
+    });
+
+    test("the tab's cursor, its pointer marks and its range work beside the detail", async () => {
+      const page = wide();
+      await page.open({ tab: "cards" });
+      const chart = page.chartOf("gpus.util");
+      chart.onCursor(START_MS / 1000, 2);
+      await page.click(page.all("tile-details")[0]);
+      expect(page.one("view").dataset.cursor).toBe("true");
+      chart.onCursor(null, null);
+      expect(page.one("view").dataset.cursor).toBe("false");
+      page.all("tile")[1].fire("mouseenter");
+      expect(chart.highlights.at(-1)).toBe("gpu.1.util");
+      const made = await asking(page, () => page.click(page.rangeButton("1 h")));
+      expect(made).toEqual({ ...NOTHING, history: 1, runs: 1, events: 1 });
+      expect([title(page), ...isBeside(page)]).toEqual(["GPU 0", ...BESIDE]);
+      expect(page.state.places.at(-1)).toEqual([ofCard(0, { tab: "cards", rangeS: 3600 }), false]);
+    });
+
+    test("another row pressed in the tab takes the place of the open one, also in the browser's history", async () => {
+      const page = wide();
+      await page.open();
+      const [first, second] = page.all("overview-card");
+      const [head] = page.all("overview-head");
+      await page.click(first);
+      expect([title(page), ...[first, second, head].map(isMarked)]).toEqual(["GPU 0", true, false, false]);
+      const { resized } = page.chartOf("overview.power");
+      await page.click(second);
+      expect([title(page), focusOn(page), wayOut(page)]).toEqual(["GPU 1", "detail-title", ["detail-close"]]);
+      expect([first, second, head].map(isMarked)).toEqual([false, true, false]);
+      await page.click(head);
+      expect(page.state.places).toEqual([[ofCard(0), true], [ofCard(1), false], [ofRun(REF), false]]);
+      expect([first, second, head].map(isMarked)).toEqual([false, false, true]);
+      // The segment of the run that is open, and not that of the one before it.
+      expect(page.lanes("run-segment").map((el) => [el.dataset.leads, isMarked(el)])).toEqual([[`run ${OTHER}`, false], [`run ${REF}`, true]]);
+      expect(page.chartOf("overview.power").resized).toBe(resized);
+      await goTo(page, place());
+      expect([isOpen(page), page.doc.activeElement === head, isMarked(head)]).toEqual([false, true, false]);
+    });
+
+    test("the row of the open detail pressed again leads to its beginning", async () => {
+      const page = wide();
+      await page.open();
+      const [row] = page.all("overview-card");
+      await page.click(row);
+      page.one("detail").scrollTop = 80;
+      row.focus();
+      expect(await asking(page, () => page.click(row))).toEqual(NOTHING);
+      expect([page.one("detail").scrollTop, focusOn(page), page.state.places.length]).toEqual([0, "detail-title", 1]);
+    });
+
+    test("a mark comes with a row that is drawn later, too", async () => {
+      const page = wide();
+      await page.open({ place: ofRun(OTHER, { tab: "measuring" }) });
+      await page.click(page.one("runs-toggle"));
+      const [row] = page.all("earlier-run");
+      expect([lead(row).dataset.leads, isMarked(lead(row))]).toEqual([`run ${OTHER}`, true]);
+    });
+
+    test("\"Close\" while no other detail is behind this one, else \"Back\"", async () => {
+      const page = wide();
+      await page.open();
+      const [row] = page.all("overview-head");
+      await page.click(row);
+      const close = page.one("detail-close");
+      expect([wayOut(page), close.getAttribute("aria-label"), close.title]).toEqual([["detail-close"], "Close", "Close (Esc)"]);
+      page.one("view").scrollTop = 240;
+      page.one("detail").scrollTop = 70;
+      await page.click(page.one("detail-card"));
+      expect([title(page), wayOut(page), page.one("detail").scrollTop, page.state.places.at(-1)]).toEqual(["GPU 0", ["detail-back"], 0, [ofCard(0), true]]);
+      await page.click(page.one("detail-back"));
+      expect(page.state.lastBack).toEqual({ closes: false, keeps: true });
+      await goTo(page, ofRun(REF));
+      expect([wayOut(page), focusOn(page), page.one("detail").scrollTop, page.one("view").scrollTop]).toEqual([["detail-close"], "head card 0", 70, 240]);
+      await page.click(close);
+      expect([page.state.lastBack, page.state.backs]).toEqual([{ closes: true, keeps: true }, 2]);
+      await goTo(page, place());
+      expect([isOpen(page), page.doc.activeElement === row, page.one("view").scrollTop]).toEqual([false, true, 240]);
+    });
+
+    test("pressed in the tab while another detail is behind the open one: \"Back\" still leads to that", async () => {
+      const page = wide();
+      await page.open();
+      await page.click(page.all("overview-head")[0]);
+      await page.click(page.one("detail-card"));
+      await page.click(page.all("overview-card")[1]);
+      expect([title(page), wayOut(page), page.state.places.at(-1)]).toEqual(["GPU 1", ["detail-back"], [ofCard(1), false]]);
+      await goTo(page, ofRun(REF));
+      expect(wayOut(page)).toEqual(["detail-close"]);
+    });
+
+    test("Escape closes the innermost: an enlarged chart, then the detail, then the window", async () => {
+      const page = wide();
+      await page.open({ tab: "cards" });
+      await page.click(page.all("tile-details")[0]);
+      await enlarge(page, "gpus.util");
+      expect([page.one("view").dataset.enlarged, ...isBeside(page)]).toEqual(["true", ...BESIDE]);
+      expect([escape(page), page.one("view").dataset.enlarged, page.state.backs]).toEqual([true, "false", 0]);
+      expect([escape(page), page.state.backs, page.state.lastBack]).toEqual([true, 1, { closes: true, keeps: true }]);
+      // The keyboard is in the tab, on the button of the chart, and stays there.
+      await goTo(page, place({ tab: "cards" }));
+      expect([focusOn(page), escape(page), page.state.backs]).toEqual(["enlarge", false, 1]);
+    });
+
+    test("a detail that opens or closes beside an enlarged chart leaves it enlarged", async () => {
+      const page = wide();
+      await page.open({ tab: "cards" });
+      await enlarge(page, "gpus.util");
+      await goTo(page, ofCard(1, { tab: "cards" }));
+      expect([title(page), page.one("view").dataset.enlarged, ...isBeside(page)]).toEqual(["GPU 1", "true", ...BESIDE]);
+      await goTo(page, place({ tab: "cards" }));
+      expect([isOpen(page), page.one("view").dataset.enlarged]).toEqual([false, "true"]);
+      // Under one that covers the tab it ends.
+      await goTo(page, ofCard(1, { tab: "cards" }));
+      await resize(page, NARROW);
+      expect([page.one("view").dataset.enlarged, ...isBeside(page)]).toEqual(["false", ...COVERED]);
+    });
+
+    test("another tab: the detail stays where that has runs and cards, and closes on Server and Events", async () => {
+      const page = wide();
+      await page.open();
+      await page.click(page.all("overview-card")[0]);
+      page.one("detail").scrollTop = 70;
+      for (const id of ["measuring", "services", "cards"]) {
+        const made = await asking(page, () => page.click(tabButton(page, id)));
+        expect([id, made.events, title(page), ...isBeside(page)]).toEqual([id, 0, "GPU 0", ...BESIDE]);
+        expect([page.one("detail").scrollTop, page.state.places.at(-1)]).toEqual([70, [ofCard(0, { tab: id }), false]]);
+        expect(page.doc.activeElement).toBe(tabButton(page, id));
+      }
+      expect(isMarked(page.all("tile-details")[0])).toBe(true);
+      // The chosen one again changes nothing.
+      await page.click(tabButton(page, "cards"));
+      expect([page.state.backs, isOpen(page), page.state.places.length]).toEqual([0, true, 4]);
+      // The row it was opened from is on another tab now.
+      page.one("detail-title").focus();
+      await goTo(page, place({ tab: "cards" }));
+      expect(page.doc.activeElement).toBe(tabButton(page, "cards"));
+      for (const id of ["server", "events"]) {
+        await goTo(page, ofCard(0, { tab: "cards" }));
+        await page.click(tabButton(page, id));
+        expect([id, isOpen(page), page.state.places.at(-1)]).toEqual([id, false, [place({ tab: id }), false]]);
+      }
+    });
+
+    test("a link out of a card's detail to the runs shows them beside it", async () => {
+      const page = wide();
+      await page.open();
+      await page.click(page.all("overview-card")[0]);
+      await page.click(inSection(page, "runs", "detail-link")[0]);
+      expect([page.one("view").dataset.tab, title(page), ...isBeside(page)]).toEqual(["measuring", "GPU 0", ...BESIDE]);
+    });
+
+    test("a figure of the toolbar shows its panel beside the detail, and the page is told that this one stays", async () => {
+      const page = wide();
+      await page.open();
+      await page.click(page.all("overview-card")[0]);
+      await page.open({ series: "gpus.temp" });
+      expect([page.panel("gpus.temp").scrolledInto, ...isBeside(page)]).toEqual([1, ...BESIDE]);
+      expect(page.state.places.slice(1)).toEqual([[ofCard(0, { tab: "cards" }), false]]);
+      await page.open({ series: "host.cpu" });
+      expect([isOpen(page), page.state.places.length]).toEqual([false, 2]);
+    });
+
+    test("an address opens it beside its tab; without a row to go back to, closing leaves the keyboard to the tab", async () => {
+      const page = wide();
+      await page.open({ place: ofCard(0, { tab: "cards" }) });
+      expect([title(page), wayOut(page), ...isBeside(page)]).toEqual(["GPU 0", ["detail-close"], ...BESIDE]);
+      expect(asked(page)).toEqual({ ...NOTHING, summary: 1, history: 1, runs: 1, events: 1 });
+      await goTo(page, place({ tab: "cards" }));
+      expect(page.doc.activeElement).toBe(tabButton(page, "cards"));
+      // One that was pressed in the tab meanwhile is such a row.
+      await goTo(page, ofCard(0, { tab: "cards" }));
+      const row = page.all("tile-details")[1];
+      await page.click(row);
+      await goTo(page, place({ tab: "cards" }));
+      expect(page.doc.activeElement).toBe(row);
+    });
+
+    test("the window gets narrower and wider again: the detail stays open, the tab's requests stop and go on", async () => {
+      const page = wide();
+      await page.open({ tab: "cards" });
+      page.one("view").scrollTop = 240;
+      await page.click(page.all("tile-details")[0]);
+      page.one("detail").scrollTop = 50;
+      page.all("tile")[0].focus();
+      expect(await asking(page, () => resize(page, NARROW))).toEqual(NOTHING);
+      expect([title(page), ...isBeside(page), page.one("view").scrollTop, wayOut(page)]).toEqual(["GPU 0", ...COVERED, 50, ["detail-back"]]);
+      // What had the keyboard is hidden now.
+      expect(page.doc.activeElement).toBe(tabButton(page, "cards"));
+      expect(await asking(page, () => page.advance(5000))).toEqual({ ...NOTHING, summary: 1 });
+      const { resized } = page.chartOf("gpus.util");
+      expect(await asking(page, () => resize(page, WIDE))).toEqual({ ...NOTHING, history: 1 });
+      expect([title(page), ...isBeside(page), wayOut(page)]).toEqual(["GPU 0", ...BESIDE, ["detail-close"]]);
+      expect([page.one("view").scrollTop, page.one("detail").scrollTop]).toEqual([240, 50]);
+      expect(page.chartOf("gpus.util").resized).toBeGreaterThan(resized);
+      expect(await asking(page, () => page.advance(5000))).toEqual({ ...NOTHING, summary: 1, history: 1 });
+      // A window that is not shown has no width, which says nothing of the room there is.
+      await resize(page, 0);
+      expect(isBeside(page)).toEqual(BESIDE);
+      expect(page.state.places).toEqual([[ofCard(0, { tab: "cards" }), true]]);
+      // The way back still has the row.
+      page.one("detail-title").focus();
+      await goTo(page, place({ tab: "cards" }));
+      expect(page.doc.activeElement).toBe(page.all("tile-details")[0]);
+    });
+
+    test("without a detail a change of the width asks for nothing and moves nothing", async () => {
+      const page = wide();
+      await page.open({ tab: "cards" });
+      page.one("view").scrollTop = 240;
+      for (const width of [NARROW, WIDE]) {
+        expect(await asking(page, () => resize(page, width))).toEqual(NOTHING);
+        expect([page.one("view").scrollTop, visible(tabPanel(page, "cards"))]).toEqual([240, true]);
+      }
+    });
+
+    test("a run that has left the runs' answer keeps the place in the panel, not in the tab", async () => {
+      const { slow, release } = later();
+      const page = wide({
+        runs: (rangeS, count) => runsReply(rangeS, count === 1 ? [...BOTH, over("c:third", { ref: THIRD })] : BOTH),
+        run: () => slow,
+      });
+      await page.open({ place: ofRun(THIRD) });
+      page.one("view").scrollTop = 240;
+      page.one("detail").scrollTop = 70;
+      page.one("detail-card").focus();
+      await page.advance(15_000);
+      expect([message(page), page.one("detail").scrollTop, page.one("view").scrollTop]).toEqual(["Loading", 0, 240]);
+      release(oneReply([old(THIRD)]));
+      await settle();
+      expect([page.one("detail").scrollTop, focusOn(page), page.one("view").scrollTop]).toEqual([70, "head card 0", 240]);
+    });
+  });
+
   describe("the ways in", () => {
     // The place that was told last, with whether an entry was added.
     const opened = (page) => page.state.places.at(-1);
@@ -8377,6 +8680,24 @@ describe("the details", () => {
         page.one("line-reads").focus();
         await page.click(page.one("line-reads"));
         expect([page.one("view").scrollTop, focusOn(page), page.state.places.length, page.state.askedReads]).toEqual([0, "detail-title", 1, 1]);
+      });
+
+      test("it takes the place of the content at every width, and gives it back to the detail beside the tab", async () => {
+        const page = withReads({ width: 1400 });
+        await page.open();
+        page.one("view").scrollTop = 240;
+        await page.click(page.all("overview-card")[0]);
+        page.one("detail").scrollTop = 70;
+        await page.click(page.one("line-reads"));
+        expect([title(page), page.one("view").dataset.beside, tabPanel(page, "overview").hidden]).toEqual([TITLE, "false", true]);
+        expect([visible(page.one("detail-back")), page.one("view").scrollTop, opened(page)]).toEqual([true, 0, [READS, true]]);
+        expect((await asking(page, () => page.advance(5000))).history).toBe(0);
+        expect([escape(page), page.state.lastBack]).toEqual([true, { closes: false, keeps: false }]);
+        await goTo(page, ofCard(0));
+        expect([title(page), page.one("view").dataset.beside, tabPanel(page, "overview").hidden]).toEqual(["GPU 0", "true", false]);
+        expect([page.one("view").scrollTop, page.one("detail").scrollTop, focusOn(page)]).toEqual([240, 70, "line reads"]);
+        await goTo(page, place());
+        expect([isOpen(page), page.one("view").scrollTop]).toEqual([false, 240]);
       });
 
       test("the link in the question of the switch, which stays open meanwhile", async () => {
@@ -9150,6 +9471,18 @@ describe("the services that the host defines", () => {
       await goTo(page, { tab: "services" });
       await page.advance(10_000);
       expect([page.state.askedServices, page.state.askedService.length]).toEqual([2, 2]);
+    });
+
+    test("both of them while the detail stands beside the list", async () => {
+      const page = await onDetail({ width: 1400 });
+      expect([page.one("view").dataset.beside, inSight(page.one("production")), lead(page).getAttribute("aria-current")]).toEqual(["true", true, "true"]);
+      expect([page.state.askedServices, page.state.askedService]).toEqual([1, [NAME]]);
+      await page.advance(15_000);
+      await settled();
+      expect([page.state.askedServices, page.state.askedService.length]).toEqual([2, 2]);
+      // No other tab has ways to a service.
+      await page.show("cards");
+      expect([page.one("detail").hidden, page.state.places.at(-1)[0].detail]).toEqual([true, null]);
     });
 
     test("the computer's clock is set back an hour: it goes on being asked", async () => {
