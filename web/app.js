@@ -18102,6 +18102,7 @@ class TerminalManager {
     this.editorTabs.model.activate(keys[nextIndex]);
   }
 
+  // False when the tab shows only why a side could not be read.
   async mountEditorDiffTab(hostEl, tab) {
     const r = tab.ref || {};
     const key = window.EditorTabs.tabKey(tab);
@@ -18111,14 +18112,12 @@ class TerminalManager {
       err.className = "muted";
       err.textContent = text;
       hostEl.appendChild(err);
+      return false;
     };
     try {
       const [original, modified] = await this.fetchDiffTabSources(r);
       const error = original.error || modified.error;
-      if (error) {
-        showFailure(error);
-        return;
-      }
+      if (error) return showFailure(error);
       // Reuse the GitManager's CodeMirror merge-view machinery (split/inline per
       // the diff-layout preference) — rendered into the tab body, not #git-diff.
       if (window.gitManager?.renderMergeDiffInto) {
@@ -18140,7 +18139,7 @@ class TerminalManager {
         }
       }
     } catch {
-      showFailure("Failed to load diff.");
+      return showFailure("Failed to load diff.");
     }
   }
 

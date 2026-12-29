@@ -1648,8 +1648,8 @@ async function openDiffTabWith(ref, answers, { disk = textAnswer("disk"), status
     },
   });
   page.gitStatusStore = { getStatus: async () => status };
-  await page.mountEditorDiffTab(host, { ref: { cwd: "/x", relPath: "a.txt", ...ref } });
-  return { drawn, notices, asked, shown: host.children.map((el) => [el.tag, el.className, el.textContent]) };
+  const result = await page.mountEditorDiffTab(host, { ref: { cwd: "/x", relPath: "a.txt", ...ref } });
+  return { result, drawn, notices, asked, shown: host.children.map((el) => [el.tag, el.className, el.textContent]) };
 }
 
 test("IDE diff tab: a side that could not be read is told in place of the diff, in every mode", async () => {
@@ -1666,6 +1666,7 @@ test("IDE diff tab: a side that could not be read is told in place of the diff, 
         const tab = await openDiffTabWith(ref, { ...answers, [failing]: answer });
         expect([ref.mode, failing, tab.drawn]).toEqual([ref.mode, failing, []]);
         expect(tab.shown).toEqual([["p", "muted", sentence]]);
+        expect(tab.result).toBe(false); // the tab bar asks again when it is selected again
       }
     }
   }

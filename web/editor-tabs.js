@@ -489,7 +489,8 @@ class EditorTabsModel {
 //   mountFileBody   async (hostEl, tab) => void — render a file editor into host;
 //                   false = the body only says why the file could not be read,
 //                   so the next activation of the tab asks for it again
-//   mountDiffBody   async (hostEl, tab) => void — render a merge diff into host
+//   mountDiffBody   async (hostEl, tab) => void — render a merge diff into host;
+//                   false as for mountFileBody
 //   mountSettingsBody (hostEl) => void — render the settings UI into host
 //   onActiveBodyMeasure (hostEl, tab) => void — post-mount measure/refresh hook
 //                   (CodeMirror needs a requestMeasure after its container sizes)
@@ -880,17 +881,18 @@ class EditorTabsController {
       bodyEl.tabIndex = 0;
       this.bodyHostEl.appendChild(bodyEl);
       this.bodies.set(activeKey, bodyEl);
+      let failed = false;
       try {
         if (tab.type === TAB_SETTINGS) {
           if (this.mountSettingsBody) await this.mountSettingsBody(bodyEl);
         } else if (tab.type === TAB_TASKS) {
           if (this.mountTasksBody) await this.mountTasksBody(bodyEl);
         } else if (tab.type === TAB_DIFF) {
-          if (this.mountDiffBody) await this.mountDiffBody(bodyEl, tab);
-        } else if (this.mountFileBody) {
-          const shown = await this.mountFileBody(bodyEl, tab);
-          if (shown === false) bodyEl.dataset.failed = "true";
+          failed = (await this.mountDiffBody?.(bodyEl, tab)) === false;
+        } else {
+          failed = (await this.mountFileBody?.(bodyEl, tab)) === false;
         }
+        if (failed) bodyEl.dataset.failed = "true";
       } catch {
         // A mount failure leaves an empty body; never break the tab switch.
       } finally {
