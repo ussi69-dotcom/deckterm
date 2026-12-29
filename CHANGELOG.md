@@ -21,6 +21,7 @@ release candidate.
 - Git panel: in the history of a file with more than 50 commits, the oldest commit in the list shows what it changed. Before, it showed the whole file as added.
 - IDE mode: after a reload, a diff tab stays open and says why when one side of the file could not be read, for example because it is not on the server's disk. Before, the tab was gone without a word.
 - Git panel and IDE Source Control: when the list of branches cannot be read, the view says why and keeps the list it had. Before, nothing was shown.
+- Setup wizard: the example for the tunnel's configuration file is right also for a home folder, a public address or a port with characters that YAML reads as its own, such as a space followed by `#`. Such a value stands in quotes now; before, the file was broken.
 - Git panel, for API users: `POST /api/git/discard` looks at the disk after Git ran. An untracked file that is still there, for example because it became ignored in the meantime, is named in `kept`, as a folder already was. Before, it was listed as removed.
 - Command palette: a branch in a palette that was open when the person's account was turned off sends nothing any more and leads to the card or the notice that says why.
 

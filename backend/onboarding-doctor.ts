@@ -1348,6 +1348,24 @@ function buildSystemdSnippet() {
   return systemdUnitSnippet;
 }
 
+/** A value of the YAML example below, written so that YAML reads back exactly
+ *  this text: as it is where that is enough, else in double quotes. */
+function yamlValue(value: string): string {
+  const needsQuotes =
+    // An indicator at the start, a space at an end, a comment or a key inside.
+    /^[-?:](\s|$)|^[,[\]{}#&*!|>'"%@`]|^\s|\s$|:\s|:$|\s#/.test(value) ||
+    /[\x00-\x1f\x7f-\x9f\u2028\u2029\ufeff]/.test(value) ||
+    // Text that YAML takes for nothing, a truth value, a number or a date.
+    /^(|~|null|true|false|yes|no|on|off|y|n|[-+]?\.(inf|nan)|\d{4}-\d\d?-\d\d?.*)$/i.test(value) ||
+    !Number.isNaN(Number(value.replaceAll("_", "")));
+  if (!needsQuotes) return value;
+  // JSON's escapes are YAML's too; it leaves some line breaks as they are.
+  return JSON.stringify(value).replace(
+    /[\x7f-\x9f\u2028\u2029\ufeff]/g,
+    (char) => `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+}
+
 function buildCloudflaredSnippet(
   config: DoctorConfig,
   env: NodeJS.ProcessEnv,
@@ -1356,11 +1374,11 @@ function buildCloudflaredSnippet(
   const origin = getPrimaryOrigin(config, publicOrigin);
   const hostname = origin.replace(/^https?:\/\//, "");
   return `tunnel: deckterm
-credentials-file: ${env.HOME || "<home>"}/.cloudflared/deckterm.json
+credentials-file: ${yamlValue(`${env.HOME || "<home>"}/.cloudflared/deckterm.json`)}
 
 ingress:
-  - hostname: ${hostname}
-    service: http://127.0.0.1:${config.port || "4174"}
+  - hostname: ${yamlValue(hostname)}
+    service: ${yamlValue(`http://127.0.0.1:${config.port || "4174"}`)}
   - service: http_status:404
 `;
 }
