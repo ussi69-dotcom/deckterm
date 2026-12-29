@@ -1000,7 +1000,7 @@ test("nothing the person presses sends a request while the account is turned off
 test("a press in an open Git panel sends nothing while the account is turned off, and the panel's own reads show the sentence", () =>
   withFreshFlag(async () => {
     const GitScm = require("./git-scm.js");
-    const { formatGitError, gitDiskSide, gitShowSide } = require("./git-error.js");
+    const { discardKeptNote, formatGitError, gitDiskSide, gitShowSide } = require("./git-error.js");
     const { GitStatusStore } = require("./git-status-store.js");
     const asked = [];
     let explained = 0;
@@ -1029,6 +1029,7 @@ test("a press in an open Git panel sends nothing while the account is turned off
       [...Object.keys(presses), "refresh", "showPatchDiff", "fetchDiffSource", "fetchRevisionContent", "statusAbsPath", "renderStatusFailure", "clearDiff"],
       {
         ...GitScm,
+        discardKeptNote,
         formatGitError,
         gitDiskSide,
         gitShowSide,

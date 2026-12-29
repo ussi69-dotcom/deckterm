@@ -1,6 +1,6 @@
 import { test, expect } from "bun:test";
 import { forbiddenRootDetail } from "../backend/forbidden-root";
-import { formatGitError, formatGitCheckoutError, gitDiskSide, gitShowSide } from "./git-error";
+import { discardKeptNote, formatGitError, formatGitCheckoutError, gitDiskSide, gitShowSide } from "./git-error";
 
 test("formatGitCheckoutError surfaces the git stderr reason", () => {
   expect(
@@ -94,6 +94,19 @@ test("a refused discard shows the server's sentence about what is in the way", (
       "Discard failed",
     ),
   ).toBe(`Discard refused: ${message}`);
+});
+
+test("a discard that left something names the one path, or the number of more, and is silent otherwise", () => {
+  expect(discardKeptNote(["notes.txt"])).toBe(
+    '"notes.txt" is still on the disk because Git ignores it or could not remove it.',
+  );
+  expect(discardKeptNote(["docs/drafts/"])).toBe(
+    '"docs/drafts" is still on the disk because Git ignores it or could not remove it.',
+  );
+  expect(discardKeptNote(["a.txt", "b/"])).toBe(
+    "2 files or folders are still on the disk because Git ignores them or could not remove them.",
+  );
+  for (const none of [undefined, null, [], "a.txt"]) expect(discardKeptNote(none)).toBe("");
 });
 
 

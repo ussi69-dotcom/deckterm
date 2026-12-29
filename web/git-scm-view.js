@@ -991,16 +991,17 @@ class GitScmViewController {
     }
   }
 
-  // Runs an action of the GitManager and shows what it hands back, { ok, error? }:
-  // the sentence of a failure (the Git panel's own status line is hidden here), or
-  // an empty line once it has worked. Nothing handed back (the person answered no)
+  // Runs an action of the GitManager and shows what it hands back, { ok, error?,
+  // note? }: the sentence of a failure (the Git panel's own status line is hidden
+  // here) or of a success that has one, else an empty line once it has worked. Nothing handed back (the person answered no)
   // leaves the line as it is, and so does a success when the line changed meanwhile.
   async runAction(action, done = () => this.render()) {
     const line = () => this.q(".ide-scm-commit-status");
     const before = line()?.textContent;
     const result = await action;
     const statusEl = line();
-    if (statusEl && result && !result.ok) statusEl.textContent = result.error;
+    if (statusEl && result?.note) statusEl.textContent = result.note;
+    else if (statusEl && result && !result.ok) statusEl.textContent = result.error;
     else if (statusEl && result && statusEl.textContent === before) {
       statusEl.textContent = "";
     }

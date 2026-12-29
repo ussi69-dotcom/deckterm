@@ -76,7 +76,7 @@ any git write):
   folder) is not among the `discarded` paths of the answer; the answer names it in `kept`. The same holds for an
   untracked file that is still there, for example because it became ignored after the route's status. The route looks
   at the disk after git clean, with one listing for each folder that holds such a path; a look that fails counts as
-  still there.
+  still there. The page says in one sentence that such a path is still on the disk.
 
 **Limits that stay.** Something that appears in the way between the look and git's own work is not protected.
 A submodule whose folder is missing has the status of a deleted file, so it is not refused: Git makes the folder again,

@@ -5540,12 +5540,14 @@ class GitManager {
         if (!stale) void this.refresh();
         return { ok: false, error };
       }
-      this.showCommitStatus("");
+      // Silent, unless something is still on the disk.
+      const note = discardKeptNote(data.kept);
+      this.showCommitStatus(note);
       if (this.state.selectedPath === file.path) {
         this.state.selectedPath = null;
       }
       await this.refresh();
-      return { ok: true };
+      return note ? { ok: true, note } : { ok: true };
     } catch (err) {
       console.error("Discard error:", err);
       const error = "Discard failed: network error";

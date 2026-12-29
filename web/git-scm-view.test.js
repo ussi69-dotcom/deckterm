@@ -775,6 +775,11 @@ test("a refused discard shows its sentence in the view, and the next one that wo
   expect(statusEl.textContent).toBe("Discard refused: What to do.");
   await press({ ok: true });
   expect(statusEl.textContent).toBe("");
+  // It worked, but something is still on the disk.
+  await press({ ok: true, note: "Still there." });
+  expect(statusEl.textContent).toBe("Still there.");
+  await press({ ok: true });
+  expect(statusEl.textContent).toBe("");
 });
 
 test("every action of the view shows the sentence of its failure, and the next one that works clears it", async () => {

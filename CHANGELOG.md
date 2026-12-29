@@ -17,6 +17,7 @@ release candidate.
 
 ### Fixed
 
+- Git panel and IDE Source Control: when a discarded untracked file or folder is still on the disk, because Git ignores it by now or could not remove it, the view says so in one sentence. Before, nothing was said.
 - Git panel: after a branch is switched, the list of branches closes only when the panel still shows the folder it was switched in, and a closed list stays closed. Before, the list of another folder could close or open.
 - Git panel: when the panel moves to another folder, the diff and the selected file of the folder before go at once, and a diff that comes late is not shown. Before, the old file's name and text stayed until another file was chosen.
 - Files, Git, search and terminals, without per-user isolation: `ALLOWED_FILE_ROOTS=/` (with `DECKTERM_ALLOW_ROOT_FILESYSTEM=1`) means every folder. Before, everything below `/` was refused. What needs the Trash (delete, replace in files, an upload over a file) works only in folders that the setting names beside `/`.

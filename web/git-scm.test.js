@@ -796,6 +796,7 @@ test("app.js: discard of an untracked row says that it means the untracked file,
     "statusLetter",
     "formatGitError",
     "gitTopBody",
+    "discardKeptNote",
     `return ({ ${text} }).discardFile;`,
   );
   const discardFile = make(
@@ -812,6 +813,7 @@ test("app.js: discard of an untracked row says that it means the untracked file,
     statusLetter,
     (data, fallback) => fallback,
     gitTopBody,
+    () => "",
   );
   const panel = { state: { cwd: "/repo", root: "/repo" }, showCommitStatus() {}, async refresh() {} };
   await discardFile.call(panel, { path: "a.txt", status: "??", untracked: true });
@@ -1095,7 +1097,7 @@ test("app.js: focus on a row selects it also when the other row of its path is s
 });
 
 test("app.js: the sentence of every discard refusal is shown in the panel and handed to the caller", async () => {
-  const { formatGitError } = require("./git-error.js");
+  const { discardKeptNote, formatGitError } = require("./git-error.js");
   const text = appMethod("  async discardFile(file) {") + "\n  }";
   let answer;
   const make = new Function(
@@ -1104,6 +1106,7 @@ test("app.js: the sentence of every discard refusal is shown in the panel and ha
     "statusLetter",
     "formatGitError",
     "gitTopBody",
+    "discardKeptNote",
     `return ({ ${text} }).discardFile;`,
   );
   const discardFile = make(
@@ -1112,6 +1115,7 @@ test("app.js: the sentence of every discard refusal is shown in the panel and ha
     statusLetter,
     formatGitError,
     gitTopBody,
+    discardKeptNote,
   );
   const shown = [];
   const panel = {
@@ -1149,7 +1153,7 @@ test("app.js: the sentence of every discard refusal is shown in the panel and ha
 // The actions of the Git panel, read out of app.js, on a panel with a real
 // status line. `answer` is the server's (a function that throws: no answer).
 function gitActionPanel() {
-  const { formatGitError } = require("./git-error.js");
+  const { discardKeptNote, formatGitError } = require("./git-error.js");
   const text = [
     "  async loadBranches() {",
     "  async switchBranch(branch, cwd = this.state.cwd || this.currentCwd) {",
@@ -1179,6 +1183,7 @@ function gitActionPanel() {
     "gitTopBody",
     "isGitTopChanged",
     "setTimeout",
+    "discardKeptNote",
     "return ({\n" + text.join(",\n") + "\n});",
   )(
     async () => {
@@ -1193,6 +1198,7 @@ function gitActionPanel() {
     gitTopBody,
     isGitTopChanged,
     () => 0,
+    discardKeptNote,
   );
   page.git = Object.assign(methods, {
     state: { cwd: "/repo", root: "/repo", branches: { current: "main" }, sync: { upstream: "origin/main" } },
@@ -1328,4 +1334,16 @@ test("app.js: a discard that failed or got no answer reads the status again and 
   };
   await page.git.discardFile({ path: "a.txt", status: "M" });
   expect([page.refreshes, page.line.textContent]).toEqual([2, "Discard failed: network error"]);
+});
+
+test("app.js: a discard that left something on the disk says so in the panel and to its caller", async () => {
+  const page = gitActionPanel();
+  page.answer = () => ({ ok: true, discarded: { tracked: [], untracked: [] }, kept: ["build/"] });
+  const note = '"build" is still on the disk because Git ignores it or could not remove it.';
+  expect(await page.git.discardFile({ path: "build/", status: "??", untracked: true })).toEqual({ ok: true, note });
+  expect([page.refreshes, page.line.textContent, page.line.className]).toEqual([1, note, "git-commit-status info"]);
+  // The next one that leaves nothing is silent and takes the sentence away.
+  page.answer = () => ({ ok: true, discarded: { tracked: [], untracked: ["a.txt"] } });
+  expect(await page.git.discardFile({ path: "a.txt", status: "??", untracked: true })).toEqual({ ok: true });
+  expect(page.line.textContent).toBe("");
 });
