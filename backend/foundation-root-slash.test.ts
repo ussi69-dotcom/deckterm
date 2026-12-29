@@ -191,8 +191,20 @@ test("/ itself and a folder that holds the state folder are not deleted", async 
   // The Trash has no place in "/", so a delete there removes nothing; in a
   // folder that the setting names as well it works.
   const file = join(work, "sub", "b.txt");
-  expect((await ask("DELETE", `/api/files?path=${at(file)}`)).status).toBe(403);
+  // The answer says what an administrator can do.
+  const noTrash = {
+    status: 403,
+    body: {
+      error:
+        'The Trash needs an allowed folder other than "/": an administrator can name one beside it in ALLOWED_FILE_ROOTS.',
+      reason: "binding_changed",
+    },
+  };
+  expect(await ask("DELETE", `/api/files?path=${at(file)}`)).toEqual(noTrash);
   expect(existsSync(file)).toBe(true);
+  expect(await ask("GET", `/api/files/trash?path=${at(work)}`)).toEqual(noTrash);
+  for (const action of ["restore", "purge"])
+    expect(await ask("POST", `/api/files/trash/${action}`, { root: work, id: crypto.randomUUID() })).toEqual(noTrash);
   const gone = join(own, "gone.txt");
   await writeFile(gone, "gone");
   expect((await ask("DELETE", `/api/files?path=${at(gone)}`)).status).toBe(200);

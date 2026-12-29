@@ -257,7 +257,7 @@ function snapshotBinding(binding: FileTrashBinding): BindingSnapshot {
   if (!rootPath || rootPath === "/") {
     throw new FileTrashError(
       "binding_changed",
-      "a concrete granted root is required",
+      'The Trash needs an allowed folder other than "/": an administrator can name one beside it in ALLOWED_FILE_ROOTS.',
     );
   }
   if (binding.fsContext.kind === "brokered") {

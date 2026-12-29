@@ -1058,6 +1058,18 @@ test("the server's own sentence is kept; the copy is used when the answer has on
     reason: "mtime_conflict",
   });
   expect(changed.text).toContain("That version is in the Trash");
+  // The Trash where only "/" is allowed: what an administrator can do. The
+  // other cases of that reason are no sentence and keep the module's.
+  const noTrash =
+    'The Trash needs an allowed folder other than "/": an administrator can name one beside it in ALLOWED_FILE_ROOTS.';
+  expect(readFileSync(join(BACKEND, "services", "file-trash.ts"), "utf8")).toContain(noTrash);
+  expect(describeAccessDenied({ error: noTrash, reason: "binding_changed" }).text).toBe(noTrash);
+  expect(
+    describeAccessDenied({
+      error: "trash item no longer matches the current root or Unix mapping",
+      reason: "binding_changed",
+    }).text,
+  ).toContain("has changed since the item went to the Trash");
   // The audit export that is busy: the server's words, and a Retry.
   const busy = describeAccessDenied({ reason: "export_busy" });
   expect(busy.text).toBe("An export is already running. Wait until it has finished, then try again.");

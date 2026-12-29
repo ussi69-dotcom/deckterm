@@ -374,6 +374,7 @@ const OTHER_REFUSALS = Object.freeze({
   },
   binding_changed: {
     text: "This folder or your link to a Unix account has changed since the item went to the Trash, so DeckTerm cannot do this any more. Ask an administrator if you need the item back.",
+    serverFirst: true,
   },
   unsupported_entry: {
     text: "Only files and folders can be moved to the Trash, not special entries such as devices or sockets.",
