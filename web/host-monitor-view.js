@@ -589,8 +589,6 @@
     Object.assign(kit, resolvePart("dom")(view, kit));
     Object.freeze(kit);
     const { element, button, icon, write, buildRadios, markRadio, buildMenu, drawMenu, closeMenu } = kit;
-    // The ranges with a button each in a wide window.
-    const OFTEN = data.RANGES.filter(({ seldom }) => !seldom);
 
     // Puts functions on view, for the other files to call. Never over what is there: a piece
     // of the state, or a function of another file.
@@ -606,6 +604,10 @@
     for (const name of Object.keys(PARTS)) {
       if (name !== "dom") share(resolvePart(name)(view, kit));
     }
+
+    // The ranges with a button each in a wide window. After the parts, so that one that did not
+    // load is named first.
+    const OFTEN = data.RANGES.filter(({ seldom }) => !seldom);
 
     function noHistory() {
       view.history = null;
