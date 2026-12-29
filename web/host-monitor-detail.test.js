@@ -70,7 +70,7 @@ const factsOf = (section) => Object.fromEntries(section.parts.flatMap(({ facts }
 const notesOf = (section) => section.parts.flatMap(({ notes }) => notes);
 
 describe("addresses", () => {
-  const place = (overrides = {}) => ({ tab: "overview", detail: null, rangeS: 900, mode: "cards", ...overrides });
+  const place = (overrides = {}) => ({ tab: "overview", detail: null, rangeS: 21_600, mode: "cards", ...overrides });
 
   test("without the parameter the Monitor is closed, whatever else is there", () => {
     for (const search of ["", "?", "?session=abc", `?run=${REF}&range=3600`, null, undefined]) expect(parseAddress(search)).toBeNull();
@@ -87,6 +87,7 @@ describe("addresses", () => {
     const pairs = [
       ["?monitor=overview", place()],
       ["?monitor=events", place({ tab: "events" })],
+      ["?monitor=measuring&range=900", place({ tab: "measuring", rangeS: 900 })],
       ["?monitor=cards&cards=0", place({ tab: "cards", mode: 0 })],
       ["?monitor=server&range=3600&cards=summary", place({ tab: "server", rangeS: 3600, mode: "summary" })],
       ["?monitor=card&card=0&from=overview", place({ detail: { kind: "card", index: 0 } })],

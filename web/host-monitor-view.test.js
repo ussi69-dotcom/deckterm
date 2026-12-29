@@ -422,8 +422,11 @@ function harness({ summaries = [reply(200, answer())], history = null, quietRepl
     el.fire("click");
     await settle();
   };
+  // The cases are about a quarter of an hour: that range is chosen as the view opens, unless
+  // the place that is asked for has one of its own. An open view keeps the range it has.
   const open = async (options = tab && { tab }) => {
-    view.open(options);
+    const opens = root.children.length === 0;
+    view.open(opens ? { ...options, place: { rangeS: 900, ...options?.place } } : options);
     await settle();
   };
   const show = async (id) => {
@@ -2818,6 +2821,16 @@ describe("ranges and the cursor", () => {
     all("range")[0].fire("keydown", { key: "ArrowLeft" });
     await settle();
     expect(checked()).toEqual(["30 d"]);
+  });
+
+  test("opened without a range it shows the last six hours", async () => {
+    const { state, view, all, one } = onOverview({ runs: () => reply(200, { fromS: 0, toS: 1, runs: [], truncated: false, unknown: [] }) });
+    view.open();
+    await settle();
+    expect(all("range").filter((el) => el.getAttribute("aria-checked") === "true").map((el) => el.textContent)).toEqual(["6 h"]);
+    expect([one("range-menu").value, state.asked, state.askedRuns]).toEqual(["21600", [[21_600, [TOTAL_POWER]]], [21_600]]);
+    // Nobody chose it: the page has nothing to write into its address.
+    expect(state.places).toEqual([]);
   });
 
   test("the step of the answer in words", async () => {
