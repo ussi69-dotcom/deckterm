@@ -1,9 +1,10 @@
-// The Monitor's detail of a run, of a card and of a service that the host defines, and the place
-// of what the Monitor itself reads: a panel beside the shown tab's content or in its place, with
-// the way out ("Back" or "Close"), a head and the sections in their order. What it says comes from
-// web/host-monitor-detail.js, of what is read from web/host-monitor-reads.js, and of a service
+// The Monitor's detail of a run, of a card and of a service that the host defines, the events,
+// and the place of what the Monitor itself reads: a panel beside the shown tab's content or in
+// its place, with the way out ("Back" or "Close"), a head and the sections in their order. What
+// it says comes from web/host-monitor-detail.js, of what is read from web/host-monitor-reads.js, and of a service
 // from web/host-services.js, whose buttons and what they lead to are drawn by
-// host-monitor-view-production.js; which detail is open, and what is asked for it, is in the core.
+// host-monitor-view-production.js; the events are drawn by host-monitor-view-events.js. Which
+// detail is open, and what is asked for it, is in the core.
 // Here is also what the lists of the tabs need to lead to a detail and to get the keyboard
 // back from it: every such row or button has its key in data-opens, and what it opens in
 // data-leads, by which the one whose detail is open beside it is marked.
@@ -106,7 +107,8 @@
 
     // Writes whom a row is about into its cell: as a button to the run's detail while ref
     // is known, else as plain text. row: with its key, and with open, that button or null.
-    // place: the name of the list; made(el): what else a new button gets.
+    // place: the name of the list; made(el): what else a new button gets. row.takesKeyboard:
+    // the row can have it although it is no stop of the Tab key.
     function writeWho(row, text, ref, { place, made = null }) {
       row.ref = ref;
       if ((ref !== null) !== (row.open !== null)) {
@@ -118,7 +120,7 @@
         }
         row.who.replaceChildren(...(row.open ? [row.open] : []));
         // The button took the keyboard along; the row has it where it can.
-        if (focused && row.el.tabIndex >= 0) row.el.focus({ preventScroll: true });
+        if (focused && (row.takesKeyboard || row.el.tabIndex >= 0)) row.el.focus({ preventScroll: true });
       }
       if (row.open) leadToRun(row.open, ref);
       write(row.open ?? row.who, text);
@@ -171,10 +173,11 @@
       const facts = element("dl", "detail-facts");
       const message = element("p", "detail-message");
       const sections = element("div", "detail-sections");
-      el.append(head, lines, facts, message, sections);
+      const events = view.buildHappened();
+      el.append(head, lines, facts, message, events, sections);
       marked = null;
       view.ui.detail = {
-        el, back, close, sign, title, name, message,
+        el, back, close, sign, title, name, message, events,
         lines, shownLines: new Map(),
         facts, shownFacts: new Map(),
         // The buttons to a run's cards, which stand in place of the fact's text.
@@ -205,8 +208,9 @@
 
     const focusDetail = () => view.ui.detail.title.focus({ preventScroll: true });
 
-    // Without its sections it has only a word on why they are not there.
-    const detailIsWhole = () => view.ui.detail.shownSections.size > 0;
+    // Without its sections it has only a word on why they are not there. The events have none:
+    // their two parts are drawn with every summary, open or not.
+    const detailIsWhole = () => view.detail?.kind === "events" || view.ui.detail.shownSections.size > 0;
 
     // Once the detail's run is here, or here again: what had to wait for it, once. Who has
     // scrolled or moved the keyboard meanwhile stays there.
@@ -481,12 +485,12 @@
       };
     }
 
-    // A card that was seen before and is not in the reading, in the words of its tile.
+    // A card that was seen before and is not in the reading, in the words of Overview.
     function lostCard(index) {
       const reported = (view.summary.gpus ?? []).some((gpu) => gpu.index === index);
       if (reported || !view.seen.has(index)) return null;
       const line = data.stateLine(view.summary, { missedPolls: view.missed, nowMs: now() });
-      return { gpu: { ...view.seen.get(index).gpu, ...NO_FIGURES }, note: view.tileNote({ index, live: false }, false, line) };
+      return { gpu: { ...view.seen.get(index).gpu, ...NO_FIGURES }, note: view.cardNote({ index, live: false }, false, line) };
     }
 
     function tellCard() {
@@ -533,17 +537,20 @@
       };
     }
 
-    const TELLERS = { run: tellRun, card: tellCard, reads: tellReads, service: tellService };
+    const tellEvents = () => ({ ...PLAIN, title: "Events", message: view.eventsMessage() });
+
+    const TELLERS = { run: tellRun, card: tellCard, reads: tellReads, service: tellService, events: tellEvents };
 
     function drawDetail() {
       if (view.detail === null) return;
-      const { el, message, sections, shownSections } = view.ui.detail;
+      const { el, message, events, sections, shownSections } = view.ui.detail;
       const held = doc.activeElement;
       const focused = el.contains(held);
       const before = detailIsWhole() ? { scrollTop: view.detailScroller().scrollTop, row: focused ? rowOf(held) : null } : null;
       const told = TELLERS[view.detail.kind]();
       el.dataset.kind = view.detail.kind;
       el.dataset.muted = String(told.muted);
+      events.hidden = view.detail.kind !== "events";
       drawHead(told);
       write(message, told.message);
       message.hidden = told.message === "";
