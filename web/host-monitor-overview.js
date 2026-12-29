@@ -1,8 +1,8 @@
 // The Monitor's first tab, Overview (design:
-// docs/plans/2026-12-24-host-monitor-tabs-design.md), as data: what is on the cards, what
-// runs, what needs a look and how the server is, in a few rows each. Pure;
-// web/host-monitor-view.js draws it. Every text is one that another tab shows too, by
-// the rules of web/host-monitor-data.js.
+// docs/plans/2026-12-29-host-monitor-one-screen-design.md), as data: what runs on which
+// cards, what needs a look and how the server is. Pure; web/host-monitor-view.js draws it,
+// with the lanes and the charts that stand between them. Every text is one that another
+// tab shows too, by the rules of web/host-monitor-data.js.
 //
 // What is not known says so: a missing figure reads "n/a", never 0.
 
@@ -23,68 +23,174 @@
   const { cardLine, knowsHolders, tabOf } = resolveTabs();
 
   const HEADINGS = {
-    cards: "On the cards now",
-    running: "Running now",
+    now: "Running now",
+    lanes: "What ran on the cards",
     look: "Needs a look",
     server: "This server",
   };
-  const MOST_RUNS = 4;
   const MOST_CONCERNS = 3;
 
-  // name: the card's model, as in its tile; "" when it is not known. lost: the cards that
-  // were seen before and are not in the reading, each { gpu, note } without a figure and
-  // with what its tile says of that.
-  function cardRows(summary, { missedPolls, lost }) {
+  // ------------------------------------------------------------ running now
+
+  const holdersIn = (summary) => (Array.isArray(summary?.holders?.list) ? summary.holders.list : []);
+  const isOn = ({ cards }, index) => (Array.isArray(cards) ? cards : []).some((card) => card.index === index);
+
+  // What is said of who holds a card, or null where the server does not tell it. An old list
+  // still names a holder, but that it has nobody does not make the card free now.
+  function lineOf(summary, index, gpu, { missedPolls, unheld, held }) {
+    const tells = summary?.holders !== undefined;
+    if (tells && !held && unheld === null && !knowsHolders(summary, { missedPolls })) return data.holderLine(null, index);
+    if (gpu) return cardLine(summary, gpu, { missedPolls });
+    return data.holderLine(summary?.holders, index, { missing: true, unheld });
+  }
+
+  // The cards from left to right, in the order of their numbers: those of the reading, those
+  // that were seen before (lost, each { gpu, note } without a figure and with what its tile
+  // says of that), and those that only the list of holders has. name: the card's own model.
+  // words: what is to be said of who holds it, where no head above it says it. token: the
+  // colour of the model on it, or null.
+  function cardsNow(summary, { missedPolls, lost, looks }) {
     const read = summary?.gpus ?? [];
-    const tiles = data.tiles({ gpus: [...read, ...lost.map(({ gpu }) => gpu)] });
-    if (tiles.length === 0) return null;
-    return tiles.map(({ index, name, busy, memory, power, temperature }) => {
-      const missing = lost.find(({ gpu }) => gpu.index === index);
+    const list = holdersIn(summary);
+    const seen = [...read, ...lost.map(({ gpu }) => gpu)];
+    const held = [...new Set(list.flatMap(({ cards }) => (cards ?? []).map(({ index }) => index)))];
+    const unread = held.filter((index) => !seen.some((gpu) => gpu.index === index)).map((index) => ({ index }));
+    return data.tiles({ gpus: [...seen, ...unread] }).map(({ index, label, name, busy, memory, power, temperature }) => {
+      const gpu = read.find((each) => each.index === index);
       const unheld = data.unheldState(summary, index, { missedPolls });
+      const [first] = list.filter((holder) => isOn(holder, index));
+      const line = lineOf(summary, index, gpu, { missedPolls, unheld, held: first !== undefined });
+      const says = line !== null && line.text !== data.NOT_REPORTED && (!first || unheld !== null);
+      const note = lost.find((each) => each.gpu.index === index)?.note ?? "";
       return {
         index,
+        label,
         name,
-        busy: busy.text,
-        memory: memory.text,
+        busy,
+        memory,
         power: power.text,
         temp: temperature.text,
-        holder: missing
-          ? data.holderLine(summary?.holders, index, { missing: true, unheld })
-          : cardLine(summary, read.find((gpu) => gpu.index === index), { missedPolls }),
-        ...(missing && { note: missing.note }),
+        token: first ? looks.get(data.holderText(first)).style.token : null,
+        words: says ? line.text : "",
+        title: says ? line.title : "",
+        note,
+        spoken:
+          `${label}${name && `, ${name}`}: busy ${busy.text}, memory ${memory.text}, power ${power.text}, temperature ${temperature.text}` +
+          `${line ? `, ${line.spoken}` : ""}.${note && ` ${note}.`}`,
       };
     });
   }
 
-  // The runs that go on, those that began last first, by the answer's own time; last:
-  // the one that ended last, said only when none goes on. While nobody reads who holds
-  // the cards it is not known whether any does; the summary may know that before the
-  // answer does. id: the run's key in the band.
-  function runningNow(summary, answer, { missedPolls, rangeS }) {
-    if (!answer || !knowsHolders(summary, { missedPolls })) return { known: false };
-    const range = { fromS: answer.fromS, toS: answer.toS, rangeS };
-    if (data.unreadStretches(answer, range).some(({ toS }) => toS === range.toS)) return { known: false };
-    const going = answer.runs
-      .map((run) => ({ run, times: data.runTimes(run, answer, range) }))
-      .filter(({ times }) => times.state === "running")
-      .sort((a, b) => b.run.firstSeenS - a.run.firstSeenS || (a.run.id < b.run.id ? -1 : 1));
-    const rows = going.slice(0, MOST_RUNS).map(({ run, times }) => ({
-      id: data.runKey(run),
-      who: data.withLabel(run, data.holderName(run)),
-      model: run.model || data.NOT_REPORTED,
-      cards: run.cards.map(data.namedCard),
-      since: times.began,
-      lasted: times.length,
-    }));
-    // A record may give no end.
-    const last = rows.length > 0 ? null : data.runRows(answer, { rangeS }).find(({ ended }) => ended !== data.NOT_REPORTED);
+  // Columns that lie side by side, as { from, count }.
+  function stretchesOf(columns) {
+    const stretches = [];
+    for (const column of columns) {
+      const last = stretches.at(-1);
+      if (last && last.from + last.count === column) last.count += 1;
+      else stretches.push({ from: column, count: 1 });
+    }
+    return stretches;
+  }
+
+  // What stands over the cards of one holder. run: the key of its run that goes on, or null
+  // while none is known. name: the model, short; title: in full. figures: the engine's own,
+  // or null where it is not read.
+  function headOf(holder, summary, answer, { rangeS, told, looks }) {
+    const run = told(holder.id) ? answer?.runs.find(({ id, endedAtS }) => id === holder.id && data.known(endedAtS) === null) : undefined;
+    const range = { fromS: answer?.fromS, toS: answer?.toS, rangeS };
+    const { since, lasted } = data.heldTimes(holder, { run: run ?? null, answer, range, atMs: summary.holders.atMs });
+    const { name, beside } = data.holderParts(holder);
+    const full = data.holderText(holder);
+    const label = run?.record?.label ?? "";
+    const { style, sample } = looks.get(full);
     return {
-      known: true,
-      rows,
-      more: going.length - rows.length,
-      last: last ? { id: last.key, text: `Last run ended ${last.ended}` } : null,
+      run: run ? data.runKey(run) : null,
+      name,
+      beside: [label, beside].filter(Boolean).join(" · "),
+      title: full,
+      token: style.token,
+      sample,
+      figures: data.engineParts(summary.engines, holder.id),
+      since: since && `since ${since}`,
+      lasted: lasted && `for ${lasted}`,
+      spokenName: run ? data.withLabel(run, full) : full,
     };
   }
+
+  // The heads over the cards: one for each holder and each group of its cards that lie side
+  // by side. from, count: the columns below it; row: two that share a card lie one below
+  // the other.
+  function headsNow(summary, answer, cards, options) {
+    const rows = [];
+    const rowFor = (columns) => {
+      const free = rows.findIndex((taken) => !columns.some((column) => taken.has(column)));
+      const row = free === -1 ? rows.push(new Set()) - 1 : free;
+      for (const column of columns) rows[row].add(column);
+      return row;
+    };
+    return holdersIn(summary)
+      .map((holder) => ({ holder, columns: [...cards.keys()].filter((column) => isOn(holder, cards[column].index)) }))
+      .filter(({ columns }) => columns.length > 0)
+      .sort((a, b) => a.columns[0] - b.columns[0] || (a.holder.id < b.holder.id ? -1 : 1))
+      .flatMap(({ holder, columns }) => {
+        const { spokenName, ...head } = headOf(holder, summary, answer, options);
+        const all = data.shortCards(columns.map((column) => cards[column].index));
+        const { tokens = "", queue = "", firstToken = "", note = "" } = head.figures ?? {};
+        const spoken = [spokenName, `on ${all}`, tokens, queue, firstToken, note.replace(/\.$/, ""), head.since, head.lasted].filter(Boolean).join(", ");
+        return stretchesOf(columns).map(({ from, count }) => ({
+          key: `${holder.id} ${cards[from].index}`,
+          ...head,
+          from,
+          count,
+          row: rowFor(Array.from({ length: count }, (_, place) => from + place)),
+          cards: all,
+          spoken,
+        }));
+      });
+  }
+
+  // The cards with the heads over them, in parts from left to right that share no head: so
+  // they are read, and stand in a narrow window, a head before its own cards. apart: a card
+  // without a head that follows a part with one.
+  function partsNow(heads, cards) {
+    const parts = [];
+    for (let from = 0; from < cards.length; ) {
+      let end = from + 1;
+      const inside = () => heads.filter((head) => head.from >= from && head.from < end);
+      for (let before = 0; before !== end; ) {
+        before = end;
+        end = Math.max(end, ...inside().map((head) => head.from + head.count));
+      }
+      const own = inside().sort((a, b) => a.from - b.from || a.row - b.row);
+      const apart = own.length === 0 && (parts.at(-1)?.heads.length ?? 0) > 0;
+      parts.push({ heads: own, cards: cards.slice(from, end).map((card, place) => ({ ...card, column: from + place, apart: apart && place === 0 })) });
+      from = end;
+    }
+    return parts;
+  }
+
+  // The run that ended last, told only when none goes on: { id, text }, id being its key in
+  // the band, or null. A record may give no end.
+  function lastRun(answer, { rangeS }) {
+    if (!answer || answer.runs.some(({ endedAtS }) => data.known(endedAtS) === null)) return null;
+    const last = data.runRows(answer, { rangeS }).find(({ ended }) => ended !== data.NOT_REPORTED);
+    return last ? { id: last.key, text: `Last run ended ${last.ended}` } : null;
+  }
+
+  // What runs on which cards; null: there is no card to tell of. text: what is to be said
+  // above the cards: that nobody knows who holds them, also when an old list still names
+  // somebody, or that no run goes on. A server that does not tell of holders gets no word.
+  function runningNow(summary, answer, { missedPolls, rangeS, lost, told, looks }) {
+    const cards = cardsNow(summary, { missedPolls, lost, looks });
+    if (cards.length === 0) return null;
+    const heads = headsNow(summary, answer, cards, { rangeS, told, looks });
+    const all = { columns: cards.length, rows: Math.max(0, ...heads.map(({ row }) => row + 1)), parts: partsNow(heads, cards), text: "", last: null };
+    if (summary.holders === undefined) return all;
+    if (!knowsHolders(summary, { missedPolls })) return { ...all, text: "Who holds the cards is not known now" };
+    return heads.length > 0 ? all : { ...all, text: "No run is going on", last: lastRun(answer, { rangeS }) };
+  }
+
+  // ---------------------------------------------- what needs a look, the server
 
   // Did the page get no answer for a while? Only that is asked of a summary without cards.
   const unanswered = (missedPolls) => data.stateLine({ enabled: true, provider: "none" }, { missedPolls }).kind !== "none";
@@ -130,14 +236,14 @@
   }
 
   // runs: the newest answer for the runs, or null when there is none or the view no
-  // longer trusts what it says of the present; rangeS: the range it was asked for. No
-  // part needs the page's own clock: all times are the server's. lost: see cardRows.
-  function overview(summary, runs, { missedPolls = 0, rangeS, lost = [] } = {}) {
+  // longer trusts what it says of the present; rangeS: the range it was asked for; told(id):
+  // whether that answer can know this holder. No part needs the page's own clock: all times
+  // are the server's. lost: see cardsNow. looks: as the charts have them (modelLooks).
+  function overview(summary, runs, { missedPolls = 0, rangeS, lost = [], told = () => true, looks = data.modelLooks(runs, summary) } = {}) {
     const line = data.watchLine(summary, { missedPolls });
     const held = heldNow(summary, { missedPolls });
     return {
-      cards: cardRows(summary, { missedPolls, lost }),
-      running: runningNow(summary, runs, { missedPolls, rangeS }),
+      running: runningNow(summary, runs, { missedPolls, rangeS, lost, told, looks }),
       look: lookNow(line, held),
       server: serverNow(summary, line, held, { missedPolls }),
     };

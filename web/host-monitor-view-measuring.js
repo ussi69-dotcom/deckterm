@@ -1,6 +1,7 @@
 // The Monitor's tab Measuring: the band of runs with a lane per card, the comparison of
 // configurations and the list of earlier runs, with the run that is pointed at in all
-// of them. A part of web/host-monitor-view.js, which joins it with the others.
+// of them. The lanes on Overview are a band of the same code (buildBand, drawBand).
+// A part of web/host-monitor-view.js, which joins it with the others.
 
 // Wrapped so its helpers never leak into (or clash with) the other classic
 // <script> globals; the public surface is the exported function below.
@@ -147,45 +148,74 @@
       return { el, title, settings, none, reference, table, list, heads, shownSettings: "[]", rows: new Map() };
     }
 
-    // The band: a lane per card on the time of the charts, with a segment per
-    // run, and the line under the charts' cursor over all of them.
+    // A band: a lane per card on the time of the charts, with a segment per run, and the
+    // line under the charts' cursor over all of them. Two tabs have one each.
+    //   label: its name for who hears it; press(el, key): a segment was pressed;
+    //   opens: the name of the list for the way back from a detail (data-opens), or null;
+    //   byModel: a segment has the colour of its model and not that of its card, and the
+    //   lanes are named without the mark that ties a card to its lines.
+    function buildBand({ label, press, opens = null, byModel = false }) {
+      // Plain groups: the arrow keys work here without a role that promises
+      // more. This one takes the focus when the last segment goes (keepFocus).
+      const el = element("div", "run-band");
+      el.setAttribute("role", "group");
+      el.setAttribute("aria-label", label);
+      el.tabIndex = -1;
+      const message = element("p", "runs-message");
+      const lanes = element("div", "run-lanes");
+      const list = element("div", "run-list");
+      const over = element("div", "run-over");
+      over.setAttribute("aria-hidden", "true");
+      const cursor = element("span", "run-cursor");
+      cursor.hidden = true;
+      over.append(cursor);
+      const plot = element("div", "run-plot");
+      plot.append(list, over);
+      const edgeRow = element("div", "run-edges");
+      const edges = [element("span", "run-edge"), element("span", "run-edge")];
+      edgeRow.append(...edges);
+      const note = element("p", "run-note");
+      note.hidden = true;
+      lanes.append(plot, edgeRow, note);
+      el.append(message, lanes);
+      const band = {
+        el, message, lanes, list, cursor, edges, note, press, opens, byModel,
+        // Says what the hatch is. It stands in the heading, which is not the band's.
+        hatch: element("span", "runs-key", "Not read"),
+        // The lanes by their names, and from top to bottom.
+        shown: new Map(),
+        order: [],
+        // The segment that is the band's one stop for the Tab key: { index, key, left,
+        // width } of its lane, its run and its place; null before the first.
+        stop: null,
+      };
+      el.addEventListener("keydown", (event) => onRunKey(band, event));
+      return band;
+    }
+
     function buildRuns() {
       const { el, header } = buildSection("runs", "Runs", "Runs on the cards over time");
       view.ui.runs = el;
-      view.ui.runsKey = element("span", "runs-key", "Not read");
-      header.append(view.ui.runsKey);
-      // Plain groups: the arrow keys work here without a role that promises
-      // more. This one takes the focus when the last segment goes (keepFocus).
-      view.ui.runBand = element("div", "run-band");
-      view.ui.runBand.setAttribute("role", "group");
-      view.ui.runBand.setAttribute("aria-label", "Runs per card");
-      view.ui.runBand.tabIndex = -1;
-      view.ui.runBand.addEventListener("keydown", onRunKey);
-      view.ui.runsMessage = element("p", "runs-message");
-      view.ui.runLanes = element("div", "run-lanes");
-      view.ui.laneList = element("div", "run-list");
-      const over = element("div", "run-over");
-      over.setAttribute("aria-hidden", "true");
-      view.ui.runCursor = element("span", "run-cursor");
-      view.ui.runCursor.hidden = true;
-      over.append(view.ui.runCursor);
-      const edges = element("div", "run-edges");
-      view.ui.runEdges = [element("span", "run-edge"), element("span", "run-edge")];
-      edges.append(...view.ui.runEdges);
-      view.ui.runNote = element("p", "run-note");
-      view.ui.runNote.hidden = true;
+      // A press shows the run's row, and the button below the lanes names the run.
+      const press = (segment, key) => {
+        view.pressedRun = key;
+        drawRunDetails();
+        selectRun(segment, key);
+      };
+      view.ui.band = buildBand({ label: "Runs per card", press });
+      header.append(view.ui.band.hatch);
       view.ui.runText = element("p", "run-text", RUNS_SENTENCE);
       view.ui.runDetails = button("run-details", "", () => {
         view.openDetail({ kind: "run", ref: view.refOf(view.pressedRun) }, view.ui.runDetails);
       });
       view.ui.runDetails.hidden = true;
-      const plot = element("div", "run-plot");
-      plot.append(view.ui.laneList, over);
-      view.ui.runLanes.append(plot, edges, view.ui.runNote, view.ui.runText, view.ui.runDetails);
-      view.ui.runBand.append(view.ui.runsMessage, view.ui.runLanes);
-      el.append(view.ui.runBand, ...buildCompare(), ...buildEarlier());
+      view.ui.band.lanes.append(view.ui.runText, view.ui.runDetails);
+      el.append(view.ui.band.el, ...buildCompare(), ...buildEarlier());
       return el;
     }
+
+    // Overview's is drawn first: the texts of the runs are Measuring's where both have one.
+    const bands = () => [view.ui.overviewBand, view.ui.band];
 
     // The runs to show: those of the chosen range or, until its answer is here,
     // of the range the charts still show; without charts of the one before, unless the
@@ -235,7 +265,8 @@
       // A tab without charts waits for the runs only.
       if (!view.asks().history) view.ui.view.dataset.waiting = String(waiting && view.asks().runs);
       view.ui.runTexts.clear();
-      drawBand(drawn && data.runBand(answer, drawn));
+      view.drawOverviewLanes(answer, drawn);
+      drawBand(view.ui.band, drawn && data.runBand(answer, drawn));
       drawEarlier(drawn ? data.runRows(answer, drawn) : [], {
         truncated: answer?.truncated,
         recordedTruncated: answer?.recordedTruncated,
@@ -262,7 +293,7 @@
     function keepFocus(held, inCompare) {
       const opened = [...view.ui.comparedModels.values()].map((model) => model.opened.el);
       const parts = [
-        view.ui.runLanes, view.ui.runDetails, view.ui.compareToggle, view.ui.compare, view.ui.compareChoice, ...opened,
+        view.ui.band.lanes, view.ui.runDetails, view.ui.compareToggle, view.ui.compare, view.ui.compareChoice, ...opened,
         view.ui.runsToggle, view.ui.earlier, view.ui.moreRuns,
       ];
       const isShown = (el) => view.ui.runs.contains(el) && !parts.some((part) => part.hidden && part.contains(el));
@@ -275,40 +306,41 @@
       view.focusedRun = null;
       view.focusedConfiguration = null;
       const line = inCompare && !view.ui.compareToggle.hidden ? view.ui.compareToggle : view.ui.runsToggle;
-      (line.hidden ? view.ui.runBand : line).focus({ preventScroll: true });
+      (line.hidden ? view.ui.band.el : line).focus({ preventScroll: true });
     }
 
-    // band null: there is no answer for this range.
-    function drawBand(band) {
+    // told: what data.runBand() gives; null: there is no answer for this range. failed: what
+    // is said beside older runs when the newest request failed.
+    function drawBand(band, told, { failed = "" } = {}) {
       const waiting = view.runsFailedRangeS === view.rangeS ? RUNS_FAILED_TEXT : "Loading";
-      const instead = band ? band.empty : waiting;
-      const message = instead || band.note;
-      write(view.ui.runsMessage, message);
-      view.ui.runsMessage.hidden = message === "";
-      view.ui.runLanes.hidden = instead !== "";
-      view.ui.runsKey.hidden = !band?.unread;
-      if (!band) return;
+      const instead = told ? told.empty : waiting;
+      const message = instead || [failed, told.note].filter(Boolean).join(" ");
+      write(band.message, message);
+      band.message.hidden = message === "";
+      band.lanes.hidden = instead !== "";
+      band.hatch.hidden = !told?.unread;
+      if (!told) return;
       // The name of that lane is longer than a card's.
-      view.ui.runLanes.dataset.recorded = String(band.lanes.some(({ index }) => index === "recorded"));
-      write(view.ui.runNote, band.recordedNote);
-      view.ui.runNote.hidden = band.recordedNote === "";
-      write(view.ui.runEdges[0], band.fromText);
-      write(view.ui.runEdges[1], band.toText);
+      band.lanes.dataset.recorded = String(told.lanes.some(({ index }) => index === "recorded"));
+      write(band.note, told.recordedNote);
+      band.note.hidden = told.recordedNote === "";
+      write(band.edges[0], told.fromText);
+      write(band.edges[1], told.toText);
       // The key names the unread stretches: over a segment they take no pointer.
-      view.ui.runsKey.title = band.lanes[0]?.unread.map(({ text }) => text).join(" ") ?? "";
-      const named = new Map(band.lanes.map((lane) => [lane.index, lane]));
-      const focused = view.ui.laneList.contains(doc.activeElement);
-      view.ui.laneOrder = arrange(view.ui.laneList, view.ui.lanes, [...named.keys()], (index) => buildLane(named.get(index)));
-      band.lanes.forEach((lane, place) => drawLane(view.ui.laneOrder[place], lane));
-      drawRunStop(focused);
-      drawRunDetails();
+      band.hatch.title = told.lanes[0]?.unread.map(({ text }) => text).join(" ") ?? "";
+      const named = new Map(told.lanes.map((lane) => [lane.index, lane]));
+      const focused = band.list.contains(doc.activeElement);
+      band.order = arrange(band.list, band.shown, [...named.keys()], (index) => buildLane(band, named.get(index)));
+      told.lanes.forEach((lane, place) => drawLane(band, band.order[place], lane));
+      drawRunStop(band, focused);
+      if (band === view.ui.band) drawRunDetails();
     }
 
     // The way from the band to a detail: a press on a segment shows the run's row, and
     // this button names the run. It does not follow the pointer or the focus, which leave
     // the segment on the way to it.
     function drawRunDetails() {
-      const pressed = view.ui.laneOrder.flatMap(({ list }) => list).find(({ key }) => key === view.pressedRun);
+      const pressed = view.ui.band.order.flatMap(({ list }) => list).find(({ key }) => key === view.pressedRun);
       const leads = pressed !== undefined && view.refOf(pressed.key) !== null;
       view.ui.runDetails.hidden = !leads;
       if (!leads) return;
@@ -319,33 +351,33 @@
 
     // Keeps the band's one stop for the Tab key on a segment that is there. It
     // follows its run; when that is gone, it goes to the neighbour in time.
-    // focused: the keyboard was in the band before this drawing.
-    function drawRunStop(focused = false) {
-      const lanes = view.ui.laneOrder.filter(({ list }) => list.length > 0);
-      const lane = lanes.find(({ index }) => index === view.runStop?.index) ?? lanes[0];
-      const same = lane?.list.find(({ key }) => key === view.runStop?.key);
-      const next = same ?? (view.runStop ? data.nearestInTime(lane?.list ?? [], view.runStop) : lane?.list[0]);
-      view.runStop = next ? { ...next, index: lane.index } : null;
-      for (const { index, segments } of view.ui.laneOrder) {
+    // focused: the keyboard was in the lanes before this drawing.
+    function drawRunStop(band, focused = false) {
+      const lanes = band.order.filter(({ list }) => list.length > 0);
+      const lane = lanes.find(({ index }) => index === band.stop?.index) ?? lanes[0];
+      const same = lane?.list.find(({ key }) => key === band.stop?.key);
+      const next = same ?? (band.stop ? data.nearestInTime(lane?.list ?? [], band.stop) : lane?.list[0]);
+      band.stop = next ? { ...next, index: lane.index } : null;
+      for (const { index, segments } of band.order) {
         for (const [key, { el }] of segments) {
-          el.tabIndex = index === view.runStop.index && key === view.runStop.key ? 0 : -1;
+          el.tabIndex = index === band.stop.index && key === band.stop.key ? 0 : -1;
         }
       }
-      if (focused && next && !view.ui.laneList.contains(doc.activeElement)) {
+      if (focused && next && !band.list.contains(doc.activeElement)) {
         lane.segments.get(next.key).el.focus({ preventScroll: true });
       }
     }
 
-    function onRunKey(event) {
-      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !view.runStop) return;
+    function onRunKey(band, event) {
+      if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || !band.stop) return;
       // "Details" below the lanes stands in the band too, and has no neighbours.
       if (event.target === view.ui.runDetails) return;
-      const lanes = view.ui.laneOrder.filter(({ list }) => list.length > 0);
-      const row = lanes.findIndex(({ index }) => index === view.runStop.index);
+      const lanes = band.order.filter(({ list }) => list.length > 0);
+      const row = lanes.findIndex(({ index }) => index === band.stop.index);
       const { list } = lanes[row];
-      const place = list.findIndex(({ key }) => key === view.runStop.key);
+      const place = list.findIndex(({ key }) => key === band.stop.key);
       const inLane = (to) => [lanes[row], list[to]];
-      const inOther = (to) => [lanes[to], lanes[to] && data.nearestInTime(lanes[to].list, view.runStop)];
+      const inOther = (to) => [lanes[to], lanes[to] && data.nearestInTime(lanes[to].list, band.stop)];
       const target = {
         ArrowLeft: () => inLane(place - 1),
         ArrowRight: () => inLane(place + 1),
@@ -360,23 +392,23 @@
       if (next) lane.segments.get(next.key).el.focus();
     }
 
-    function buildLane(lane) {
+    function buildLane({ byModel }, lane) {
       const el = element("div", "run-lane");
       el.setAttribute("role", "group");
       el.setAttribute("aria-label", lane.label);
       const track = element("div", "run-track");
-      // The segments take their colour from here.
-      track.style.color = `var(${lane.token})`;
+      // The segments take their colour from here, unless each has its own.
+      track.style.color = byModel ? "var(--secondary)" : `var(${lane.token})`;
       const gapList = element("div", "run-gaps");
       const segmentList = element("div", "run-segments");
       // What was not read lies over the runs that passed through it, too.
       track.append(segmentList, gapList);
-      el.append(cardName("run-card", lane), track);
+      el.append(byModel ? element("span", "run-card", lane.label) : cardName("run-card", lane), track);
       // list: the segments as data, in the order of their start.
       return { el, index: lane.index, track, gapList, segmentList, gaps: new Map(), segments: new Map(), list: [] };
     }
 
-    function drawLane(shown, { rows, segments, unread }) {
+    function drawLane(band, shown, { rows, segments, unread }) {
       shown.list = segments;
       shown.track.style.height = `calc(${rows} * (var(--run-row) + 2px) - 2px)`;
       const gaps = arrange(shown.gapList, shown.gaps, [...unread.keys()], () => {
@@ -391,22 +423,21 @@
         el.setAttribute("aria-label", text);
       });
       const entries = arrange(shown.segmentList, shown.segments, segments.map(({ key }) => key), (key) => {
-        const el = button("run-segment", "", () => {
-          view.pressedRun = key;
-          drawRunDetails();
-          selectRun(el, key);
-        });
+        const el = button("run-segment", "", () => band.press(el, key));
+        // One run has a segment on each of its lanes.
+        if (band.opens !== null) el.dataset.opens = `${band.opens} ${shown.index} ${key}`;
         const label = element("span", "run-label");
         el.append(label);
         pointAtRun(el, key);
         el.addEventListener("focus", () => {
-          view.runStop = { ...shown.list.find((segment) => segment.key === key), index: shown.index };
-          drawRunStop();
+          band.stop = { ...shown.list.find((segment) => segment.key === key), index: shown.index };
+          drawRunStop(band);
         });
         return { el, label };
       });
-      segments.forEach(({ key, left, width, row, state, before, label, text }, place) => {
+      segments.forEach(({ key, left, width, row, state, before, label, text, token = null }, place) => {
         const { el, label: name } = entries[place];
+        if (token !== null) el.style.color = `var(${token})`;
         // The shortest run is still seen, also at the right edge.
         el.style.left = `min(${left}%, 100% - var(--run-least))`;
         el.style.width = `${width}%`;
@@ -678,7 +709,7 @@
 
     function showRun(key) {
       view.showTab("measuring");
-      const segmentOf = () => [...view.ui.lanes.values()].find(({ segments }) => segments.has(key))?.segments.get(key).el;
+      const segmentOf = () => [...view.ui.band.shown.values()].find(({ segments }) => segments.has(key))?.segments.get(key).el;
       if (!segmentOf() && typeof view.mode === "number") view.setMode("cards");
       const segment = segmentOf();
       if (segment) {
@@ -717,14 +748,14 @@
       const pointedRun = view.hoveredRun ?? (view.hoveredConfiguration === null ? view.focusedRun : null);
       const lists = [
         view.ui.earlierRows,
-        ...[...view.ui.lanes.values()].map(({ segments }) => segments),
+        ...bands().flatMap(({ shown }) => [...shown.values()].map(({ segments }) => segments)),
         ...[...view.ui.comparedModels.values()].map(({ opened }) => opened.rows),
       ];
       for (const list of lists) {
         for (const [key, { el }] of list) el.dataset.lit = String(pointed.includes(key));
       }
       // That the runs are old counts for each of them.
-      const failed = view.runsFailedRangeS === null ? "" : RUNS_FAILED_TEXT;
+      const failed = runsFailure();
       const text = view.ui.runTexts.get(pointedRun) ?? (failed ? "" : view.ui.runsSentence);
       write(view.ui.runText, [failed, text].filter(Boolean).join(" "));
     }
@@ -732,11 +763,16 @@
     function drawRunCursor() {
       const answer = shownRuns();
       const at = answer && view.historyRangeS === view.runsRangeS && view.cursor !== null ? view.history.t[view.cursor] : undefined;
-      view.ui.runCursor.hidden = at === undefined;
-      if (at !== undefined) view.ui.runCursor.style.left = `${data.shareOfRange(at, runRange(answer))}%`;
+      for (const { cursor } of bands()) {
+        cursor.hidden = at === undefined;
+        if (at !== undefined) cursor.style.left = `${data.shareOfRange(at, runRange(answer))}%`;
+      }
     }
 
-    return { buildRuns, shownRuns, runRange, drawRuns, drawRunCards, openRun, drawRunMarks, drawRunCursor };
+    // Why the runs that are shown are old, or "".
+    const runsFailure = () => (view.runsFailedRangeS === null ? "" : RUNS_FAILED_TEXT);
+
+    return { buildBand, drawBand, buildRuns, shownRuns, runRange, drawRuns, runsFailure, openRun, drawRunMarks, drawRunCursor };
   }
 
   if (typeof window !== "undefined") {

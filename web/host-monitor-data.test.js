@@ -15,6 +15,7 @@ import {
   RANGES,
   SERVICES_PLACE,
   SUMMARY_STYLE,
+  TOTAL_POWER_PANEL,
   axisFor,
   cardStyle,
   cardsNow,
@@ -47,6 +48,7 @@ import {
   legendFor,
   limitsFor,
   mergeHistories,
+  modelLooks,
   momentText,
   newestValue,
   panelForSeries,
@@ -1831,11 +1833,11 @@ describe("the engines' panel", () => {
     expect(holderRows(holders({ ...vllm, settings, enginePort: 18_000 }))[0].settings).toEqual(settings);
   });
 
-  test("never more ports than fill one request: those of now, then the newest runs'", () => {
+  test("never more ports than fill one request with the power of all cards: those of now, then the newest runs'", () => {
     const many = answerOf(Array.from({ length: 40 }, (_, i) => run({ enginePort: 9000 + i })));
     const ports = enginePorts(both, many);
-    expect(ports).toHaveLength(16);
-    expect(ports.slice(0, 3)).toEqual([8000, 8001, 9026]);
+    expect(ports).toHaveLength(15);
+    expect(ports.slice(0, 3)).toEqual([8000, 8001, 9027]);
     expect(ports.at(-1)).toBe(9039);
   });
 
@@ -1877,10 +1879,10 @@ describe("the engines' panel", () => {
   const keys = ["engine.8000.out", "engine.8001.out", "engine.9000.out", "engine.9001.out", "engine.9002.out"];
   const legend = (s, options = {}) => legendFor(ENGINE_PANEL, { keys, history, summary: s, ...options });
 
-  test("a line per port with something in the range, by its holder's name and first card", () => {
+  test("a line per port with something in the range, by its holder's name and in the colour of its model", () => {
     expect(legend(both, { index: 0 }).map(({ mark, token, label, text, span }) => [mark, token, label, text, span])).toEqual([
-      ["■", "--chart-gpu-1", "vLLM · example-model-70b", "100 tokens/s", "90 to 110 tokens/s"],
-      ["▲", "--chart-gpu-2", "vLLM · another-model-8b", "1,000 tokens/s", ""],
+      ["", "--chart-gpu-0", "vLLM · example-model-70b", "100 tokens/s", "90 to 110 tokens/s"],
+      ["", "--chart-gpu-1", "vLLM · another-model-8b", "1,000 tokens/s", ""],
       ["", "--chart-summary", "port 9000", "50 tokens/s", ""],
     ]);
     expect(legend(both).map(({ card }) => card)).toEqual([null, null, null]);
@@ -2002,8 +2004,83 @@ describe("the engines' panel", () => {
       const many = Array.from({ length: 15 }, (_, i) => run({ id: `c:${i}`, enginePort: 8000 }));
       expect([told(many).rows.length, told(many).more]).toEqual([12, 3]);
       expect(engineRuns(null, { keys: [], history: null, summary: null })).toEqual({ rows: [], more: 0, cut: false });
-      expect(engineRuns(answerOf([first]), { keys: [key], history: null, summary: null, ...range }).rows[0]).toMatchObject({ look: null, highest: "n/a" });
+      expect(engineRuns(answerOf([first]), { keys: [key], history: null, summary: null, ...range }).rows[0]).toMatchObject({
+        look: { token: "--chart-gpu-0", sample: "currentColor" }, highest: "n/a",
+      });
     });
+  });
+
+  describe("a colour is a model", () => {
+    const began = (model, minute, more = {}) =>
+      run({ id: `c:${model}`, model, enginePort: 8000, firstSeenS: at(14, minute), lastSeenS: at(14, minute, 50), endedAtS: at(14, minute + 1), ...more });
+    const tokens = (looks) => [...looks].map(([full, { style }]) => [full, style.token]);
+
+    test("in the order in which each first began, whatever the order of the answer; those that no run has yet come last", () => {
+      const runs = answerOf([began("org/late", 26), began("org/early", 17), began("org/early", 28, { id: "c:again" }), run({ id: "p:script", engine: null, model: null, program: "python", account: "demo", firstSeenS: at(14, 20) })]);
+      expect(tokens(modelLooks(runs, both))).toEqual([
+        ["vLLM · org/early", "--chart-gpu-0"],
+        ["python · demo", "--chart-gpu-1"],
+        ["vLLM · org/late", "--chart-gpu-2"],
+        ["vLLM · example-org/example-model-70b", "--chart-gpu-3"],
+        ["vLLM · example-org/another-model-8b", "--chart-gpu-4"],
+      ]);
+      expect([modelLooks(null, null).size, modelLooks(answerOf([]), summary({ holders: null })).size]).toEqual([0, 0]);
+      // Of two on the cards that no run has yet, the one that started first.
+      const list = [{ ...vllm, startedAtS: 500 }, { ...other, startedAtS: 400 }];
+      expect(tokens(modelLooks(null, reading([], list))).map(([full]) => full)).toEqual(["vLLM · example-org/another-model-8b", "vLLM · example-org/example-model-70b"]);
+    });
+
+    test("the ninth has the first one's colour with another pattern", () => {
+      const nine = Array.from({ length: 9 }, (_, i) => began(`org/m${i}`, 15 + i));
+      const looks = [...modelLooks(answerOf(nine), null).values()].map(({ style: { token, dash } }) => [token, dash.join()]);
+      expect([looks[0][0], looks[8][0]]).toEqual(["--chart-gpu-0", "--chart-gpu-0"]);
+      expect(looks[8][1]).not.toBe(looks[0][1]);
+    });
+
+    test("the same in the chart, on the lanes, in the table and in the legend, also for a port with one engine", () => {
+      const key = "engine.8000.out";
+      const minutes = Array.from({ length: 15 }, (_, i) => at(14, 15 + i));
+      // Something only in the minutes of the two runs on the first port.
+      const history = { t: minutes, stepS: 60, series: [{ key, avg: minutes.map((_, i) => (i === 1 || i === 9 ? 5 : null)) }, { key: "engine.8001.out", avg: minutes.map(() => 7) }] };
+      const keys = [key, "engine.8001.out"];
+      // On port 8000 one after the other; on 8001 one alone, which began between them.
+      const runs = answerOf([began("org/a", 16), began("org/b", 24), began("org/c", 20, { enginePort: 8001, cards: [2, 3] })]);
+      const colourOf = { "vLLM · a": "--chart-gpu-0", "vLLM · c": "--chart-gpu-1", "vLLM · b": "--chart-gpu-2" };
+      const free = reading([], []);
+      const range = { rangeS: 900, fromS: FROM_S, toS: TO_S };
+      const looks = modelLooks(runs, free);
+      const ofChart = chartInput(ENGINE_PANEL, { keys, history, summary: free, runs, mode: "cards" }).series.map(({ label, color }) => [label, color]);
+      const ofLegend = legendFor(ENGINE_PANEL, { keys, history, summary: free, runs }).map(({ label, token }) => [label, token]);
+      const ofTable = engineRuns(runs, { keys, history, summary: free, ...range }).rows.map(({ who, look }) => [who, look.token]);
+      const ofLanes = runBand(runs, { cards: [0, 1, 2, 3], ...range, looks }).lanes.flatMap(({ segments }) => segments.map(({ label, token }) => [label, token]));
+      for (const told of [ofChart, ofLegend, ofTable, ofLanes]) expect(Object.fromEntries(told)).toEqual(colourOf);
+      // On both of its cards.
+      expect(ofLanes.filter(([label]) => label === "vLLM · c")).toHaveLength(2);
+      // The band on Measuring keeps the colour of each lane's card.
+      expect(runBand(runs, { cards: [0], ...range }).lanes[0].segments[0]).not.toHaveProperty("token");
+    });
+  });
+
+  test("the power of all cards has a panel of its own beside the cards' one", () => {
+    expect(panelForSeries("overview.power")).toBe(TOTAL_POWER_PANEL);
+    expect(PANELS).not.toContain(TOTAL_POWER_PANEL);
+    expect(TOTAL_POWER_PANEL.sentence).toEndWith(".");
+    const keys = keysFor({ mode: 1, cards: [0, 1], ports: [8000], total: true });
+    expect([keys["overview.power"], keys["gpus.power"], keys["engines.out"]]).toEqual([["gpus.power"], ["gpu.1.power"], ["engine.8000.out"]]);
+    expect(keysFor({ mode: "cards", cards: [], total: true })["overview.power"]).toEqual([]);
+    expect(keysFor({ mode: "cards", cards: [0] })).not.toHaveProperty(["overview.power"]);
+    // The total and its limit, whatever is chosen for the other charts.
+    const s = summary({ totals: { powerW: 350, powerLimitW: 1200 } });
+    const history = { t: [0, 60], stepS: 60, series: [line("gpus.power", [300, 350])] };
+    for (const mode of ["cards", "summary", 1]) {
+      expect(valueNow(TOTAL_POWER_PANEL, s, mode)).toBe("350 W");
+      expect(limitsFor(TOTAL_POWER_PANEL, { summary: s, mode })).toEqual([{ value: 1200, label: "Limit 1.20 kW" }]);
+      const input = chartInput(TOTAL_POWER_PANEL, { keys: ["gpus.power"], history, summary: s, mode });
+      expect(input.series.map(({ label, color, values }) => [label, color, values])).toEqual([["All cards, total", "--chart-summary", [300, 350]]]);
+      // Both charts of the first tab begin where its lanes do.
+      expect(input.axisWidth).toBe(chartInput(ENGINE_PANEL, { keys: [], history, summary: s, mode }).axisWidth);
+    }
+    expect(valueNow(TOTAL_POWER_PANEL, summary({ totals: { powerW: null } }), "cards")).toBe("n/a");
   });
 
   describe("lines that would look the same", () => {
@@ -2021,13 +2098,13 @@ describe("the engines' panel", () => {
     const onCard = (index, number) =>
       holder({ id: `c:${number}`, enginePort: number, cards: [{ index, memoryUsedBytes: GIB, processes: 1 }] });
 
-    test("get the patterns of the set in the order of their ports, the first keeps the card's", () => {
+    test("one model on several ports: one colour, whichever cards it is on, and the patterns in the order of the ports", () => {
       const s = reading([], [onCard(1, 8000), onCard(2, 8001), onCard(1, 8002), onCard(1, 8003)]);
       expect(looks(s).lines).toEqual([
-        ["--chart-gpu-1", LONG],
-        ["--chart-gpu-2", SHORT],
-        ["--chart-gpu-1", SHORT],
-        ["--chart-gpu-1", MIXED],
+        ["--chart-gpu-0", []],
+        ["--chart-gpu-0", LONG],
+        ["--chart-gpu-0", SHORT],
+        ["--chart-gpu-0", MIXED],
         ["--chart-summary", []],
       ]);
     });

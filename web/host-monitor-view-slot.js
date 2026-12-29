@@ -31,7 +31,8 @@
     function drawReserved() {
       const told = slot.slotWords(view.summary, { missedPolls: view.missed });
       for (const { el, words } of view.ui.reserved.values()) {
-        el.hidden = told === null;
+        // An enlarged chart has the room for itself.
+        el.hidden = told === null || view.enlarged !== null;
         if (told === null) continue;
         for (const name of WORDS) {
           write(words[name], told[name]);
