@@ -1917,14 +1917,16 @@
     // What an enlarged panel or a server without cards leaves in view.
     function drawPlaces() {
       const none = view.ui.view.dataset.cards === "none";
-      const enlargedPanel = view.enlarged === null ? null : data.panelForSeries(view.enlarged);
-      const serverEnlarged = enlargedPanel !== null && data.isServerPanel(enlargedPanel);
-      const noOvertime = cards().length === 0 || (enlargedPanel !== null && !data.isCardPanel(enlargedPanel));
+      const isEnlarged = (isKind) => view.enlarged !== null && isKind(data.panelForSeries(view.enlarged));
+      // Before the first answer the server may have cards: their charts wait in their places. Left
+      // first, as an enlarged chart of theirs ends with them, which decides the rest.
+      const noOvertime = (view.summary !== null && cards().length === 0) || isEnlarged((panel) => !data.isCardPanel(panel));
+      if (noOvertime) view.leavePlace(view.ui.overtime.el);
+      const serverEnlarged = isEnlarged(data.isServerPanel);
       const noHolders = view.enlarged !== null || !isThere(data.HOLDERS_PLACE);
       const noEngineRuns = view.enlarged !== null || view.ui.engineRuns.rows.size === 0;
       const noProduction = view.enlarged !== null || !tellsServices();
       // Before they are hidden: a browser may take the focus away with that.
-      if (noOvertime) view.leavePlace(view.ui.overtime.el);
       if (noHolders) view.leavePlace(view.ui.holders);
       if (noEngineRuns) view.leavePlace(view.ui.engineRuns.el);
       if (noProduction) view.leavePlace(view.ui.production.el);
