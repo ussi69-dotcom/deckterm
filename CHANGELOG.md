@@ -7,6 +7,8 @@ release candidate.
 
 ## [Unreleased]
 
+## [1.0.0-rc.25] - 2026-12-30
+
 ### Security
 
 - Files, Git, search and terminals, without per-user isolation: when none of the folders in `ALLOWED_FILE_ROOTS` exists, every path is refused, and the server log says so once. Before, the service account's home folder took their place, which opened it where `DECKTERM_LEGACY_NO_BOOTSTRAP` is on; elsewhere a second check still refused it. A folder that appears later is used from the next request on; one that is set through a link needs a restart.
