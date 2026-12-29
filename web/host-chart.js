@@ -149,9 +149,10 @@
   // edges of the bands come before the lines, so no band covers a line.
   //   fontFamily, pixelRatio: optional, for the canvas.
   //   axisWidth: optional, the least width of the vertical axis with its labels.
+  //   span: optional, [from, to] in seconds: the time axis, wherever the samples begin and end.
   function planChart(input) {
     const { width, height, t, series, format, colors } = input;
-    const { syncKey = null, highlight = null, fontFamily = FALLBACK_FAMILY, pixelRatio = 1, axisWidth = AXIS_PX } = input;
+    const { syncKey = null, highlight = null, fontFamily = FALLBACK_FAMILY, pixelRatio = 1, axisWidth = AXIS_PX, span = null } = input;
     const limits = (input.limits || []).filter(({ value }) => known(value));
     // A line of another chart may be the highlighted one: nothing is dimmed.
     const highlighted = series.some(({ key }) => key === highlight) ? highlight : null;
@@ -186,7 +187,7 @@
         x: {
           time: true,
           range: (_plot, from, to) =>
-            t.length === 1 ? [t[0] - LONE_SAMPLE_S, t[0] + LONE_SAMPLE_S] : [from, to],
+            span ?? (t.length === 1 ? [t[0] - LONE_SAMPLE_S, t[0] + LONE_SAMPLE_S] : [from, to]),
         },
         y: { range: () => range },
       },
@@ -374,6 +375,15 @@
       if (!same || fresh) draw();
     }
 
+    // Where the lines are on the page and which time that is: { left, width } in its pixels and
+    // { fromS, toS }; null while nothing is drawn.
+    function timeAxis() {
+      const { min, max } = plot?.scales.x ?? {};
+      if (!plot?.over || !known(min) || !known(max)) return null;
+      const { left, width } = plot.over.getBoundingClientRect();
+      return { left, width, fromS: min, toS: max };
+    }
+
     const observer = typeof ResizeObserver === "function" ? new ResizeObserver(resize) : null;
     if (observer) observer.observe(el);
     else globalThis.addEventListener?.("resize", resize);
@@ -387,7 +397,7 @@
       plot = null;
     }
 
-    return { setData, highlight, resize, destroy };
+    return { setData, highlight, resize, timeAxis, destroy };
   }
 
   const HostChart = { createChart, planChart };

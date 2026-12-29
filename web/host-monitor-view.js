@@ -40,6 +40,10 @@
 // the range and the choice of cards, is a place: the page keeps it in its address, tells it to
 // open() or goTo(), and is told by onPlace() when a person changed it here, or when it cannot be
 // shown as it was named.
+// So is what the Monitor is narrowed to: one model (view.model), one card (view.mode) and a
+// stretch of time (view.time), which is asked for between its two moments; the rest is asked for
+// by the range and cut on the page (docs/plans/2026-12-29-host-monitor-one-screen-design.md,
+// "The filters"; host-monitor-view-filters.js).
 // The events are such a place, of the kind "events": what needs a look and what happened in the
 // range, which is asked for only while a detail tells of it.
 // What the Monitor itself reads on the server is such a place too, of the kind "reads"
@@ -80,6 +84,8 @@
   const READS_EVERY_MS = 15_000;
   // The services that the host defines, or the one whose detail is open.
   const SERVICES_EVERY_MS = 15_000;
+  // A chosen time that is not over yet: its shortest step is a minute.
+  const SPAN_EVERY_MS = 60_000;
   // A timer that fires a little early must not cost a whole interval.
   const TIMER_SLACK_MS = 200;
   // How many earlier runs the table shows, and how many each press adds.
@@ -187,6 +193,11 @@
     return typeof require !== "undefined" ? require("./host-monitor-detail") : null;
   }
 
+  function resolveFilters() {
+    if (typeof window !== "undefined" && window.HostMonitorFilters) return window.HostMonitorFilters;
+    return typeof require !== "undefined" ? require("./host-monitor-filters") : null;
+  }
+
   // null: it did not load, and nothing of what is read is shown.
   function resolveReads() {
     if (typeof window !== "undefined" && window.HostMonitorReads) return window.HostMonitorReads;
@@ -208,6 +219,7 @@
   const PARTS = {
     dom: () => require("./host-monitor-view-dom"),
     charts: () => require("./host-monitor-view-charts"),
+    filters: () => require("./host-monitor-view-filters"),
     slot: () => require("./host-monitor-view-slot"),
     overview: () => require("./host-monitor-view-overview"),
     measuring: () => require("./host-monitor-view-measuring"),
@@ -269,7 +281,7 @@
   //   fetchSummary({ signal }), fetchHistory(keys, rangeS, { signal }),
   //   postQuiet(quiet): answers as fetch() gives them;
   //   fetchHistorySpan(keys, fromS, toS, { signal }): the same for the history between two
-  //   moments; without it the details have no figures over time;
+  //   moments; without it the details have no figures over time, and no time can be chosen;
   //   fetchRuns(rangeS, { signal }): the same for the runs; without it, or when
   //   the server has no such route, the view shows nothing of them;
   //   fetchRun(ref, { signal }): the same for one run, by its reference; without it a
@@ -296,11 +308,12 @@
   //   turned out to have another reference, and when the place that was asked for names a
   //   card that is not here or a tab that is not offered (any more). The page writes that
   //   into its address in place of what is there, and does not answer it with goTo().
-  //   place is what HostMonitorDetail.parseAddress() gives: { tab, detail, rangeS, mode, figure };
+  //   place is what HostMonitorDetail.parseAddress() gives: { tab, detail, rangeS, mode, figure },
+  //   and model and time where the Monitor is narrowed to them;
   //   onBack({ closes, keeps }): "Back", "Close" or Escape in a detail. The page answers with
   //   goTo(place). closes: every open detail is left at once, else one step. keeps: the tab,
-  //   the range and the choice of cards stay as they are now, as they could be changed beside
-  //   the detail; else they are those of the step before, and none of them could be.
+  //   the range and what it is narrowed to stay as they are now, as they could be changed beside
+  //   the detail or in it; else they are those of the step before, and none of them could be.
   function createHostMonitorView({
     root,
     fetchSummary,
@@ -336,6 +349,7 @@
     const details = resolveDetails();
     const reads = resolveReads();
     const serviceWords = resolveServices();
+    const filters = resolveFilters();
     const summaryRequest = createRequest();
     const historyRequest = createRequest();
     const runsRequest = createRequest();
@@ -387,12 +401,16 @@
       // What the history answers: its range (null: nothing yet) and its keys.
       historyRangeS: undefined,
       historyKeys: undefined,
+      // The chosen time that it answers, or null for the range up to now; and when that was
+      // asked for.
+      historyTime: undefined,
+      historyTimeAskedAtMs: undefined,
       historyFailed: undefined,
       historyAskedAtMs: undefined,
       // The lines of who uses the server and of its health that the last request asked
       // for; null: one that will have them all is still to be sent.
       laterLinesAsked: undefined,
-      // What was asked for and has no answer yet: { rangeS, keys }, with keys null while it
+      // What was asked for and has no answer yet: { rangeS, time, keys }, with keys null while it
       // waits for the runs that name the engines; null: nothing is on its way.
       historyComing: undefined,
       // All of this for each tab with charts that was left: what it had is drawn when it is
@@ -525,6 +543,10 @@
       // The menu that is open, or null (buildMenu).
       openedMenu: null,
       rangeS: undefined,
+      // The model by its full name (data.modelNameOf) and the stretch of time { fromS, toS } that
+      // the Monitor is narrowed to, or null. The card is a choice of mode.
+      model: undefined,
+      time: undefined,
       highlighted: undefined,
       // The step under the shared cursor, or null.
       cursor: undefined,
@@ -564,6 +586,7 @@
       details,
       reads,
       serviceWords,
+      filters,
       slot: resolveSlot(),
       // The line of the feature guide for what has this key there.
       tooltipOf: (key) => resolveGuide()?.describeAction?.(key) ?? "",
@@ -613,6 +636,8 @@
       view.history = null;
       view.historyRangeS = null;
       view.historyKeys = [];
+      view.historyTime = null;
+      view.historyTimeAskedAtMs = -Infinity;
       view.historyFailed = false;
       view.historyAskedAtMs = -Infinity;
       view.laterLinesAsked = null;
@@ -721,6 +746,8 @@
       view.figure = data.USUAL_FIGURE;
       view.openedMenu = null;
       view.rangeS = data.RANGES.find((range) => range.initial).seconds;
+      view.model = null;
+      view.time = null;
       view.highlighted = null;
       view.cursor = null;
       view.enlarged = null;
@@ -733,6 +760,13 @@
     const cards = () => [...view.seen.keys()].sort((a, b) => a - b);
     const groupsPanel = () => data.GROUP_PANELS[view.groupChoice];
     const hasCard = (mode) => typeof mode !== "number" || view.seen.has(mode);
+    // Does the history that is here answer this range and time, by default the chosen ones?
+    const historyIsOf = (rangeS = view.rangeS, time = view.time) => view.historyRangeS === rangeS && filters.sameTime(view.historyTime, time);
+    // The newest moment that the server has told of, in seconds; before that the page's own.
+    const nowOfServer = () => {
+      const told = [data.known(view.summary?.atMs) === null ? null : view.summary.atMs / 1000, data.known(view.runs?.toS)].filter((atS) => atS !== null);
+      return told.length > 0 ? Math.max(...told) : now() / 1000;
+    };
     // Does this detail stand in place of the tab's content? What the Monitor reads has wide
     // tables and does so at every width.
     const covers = (detail, wide = view.isWide) => detail !== null && (!wide || detail.kind === "reads");
@@ -898,7 +932,7 @@
       // them known first, one request brings the lines of all.
       if (askingRuns && namesEngines() && view.runsRangeS !== view.rangeS) {
         historyRequest.drop();
-        view.historyComing = { rangeS: view.rangeS, keys: null };
+        view.historyComing = { rangeS: view.rangeS, time: view.time, keys: null };
         view.drawWaiting();
         await askingRuns;
         if (!view.ui || turn !== view.historyTurn) return;
@@ -908,17 +942,24 @@
           return;
         }
       }
-      const askedRangeS = view.rangeS;
+      const [askedRangeS, askedTime] = [view.rangeS, view.time];
       const askedKeys = keysHere();
       if (askedKeys.length === 0) {
         answerNothing();
         return;
       }
       view.laterLinesAsked = laterLines();
-      view.historyComing = { rangeS: askedRangeS, keys: askedKeys };
-      const asking = historyRequest.send((signal) =>
-        data.chunk(askedKeys).map((keys) => fetchHistory(keys, askedRangeS, { signal })),
-      );
+      if (timeIsAnswered(askedKeys)) {
+        historyRequest.drop();
+        view.historyComing = null;
+        view.drawWaiting();
+        return;
+      }
+      const askedAtMs = now();
+      view.historyComing = { rangeS: askedRangeS, time: askedTime, keys: askedKeys };
+      const fetchPart = (keys, signal) =>
+        askedTime === null ? fetchHistory(keys, askedRangeS, { signal }) : fetchHistorySpan(keys, askedTime.fromS, askedTime.toS, { signal });
+      const asking = historyRequest.send((signal) => data.chunk(askedKeys).map((keys) => fetchPart(keys, signal)));
       view.drawWaiting();
       const answers = await asking;
       if (!answers || !view.ui) return;
@@ -928,12 +969,20 @@
       if (view.historyFailed) {
         // Asked again with the next summary, whatever the range.
         view.historyAskedAtMs = -Infinity;
-        if (view.history && view.historyRangeS !== askedRangeS) dropHistory();
+        if (view.history && !historyIsOf(askedRangeS, askedTime)) dropHistory();
         else view.drawWaiting();
         return;
       }
-      const newRange = view.historyRangeS !== null && view.historyRangeS !== askedRangeS;
-      view.history = data.mergeHistories(answers.map(({ body }) => body));
+      if (askedTime !== null && answers.some(({ body }) => details.ignoresSpans(body))) {
+        loseTime();
+        return;
+      }
+      const newRange = view.historyRangeS !== null && !historyIsOf(askedRangeS, askedTime);
+      const answer = data.mergeHistories(answers.map(({ body }) => body));
+      // Of a time of which nothing is kept there is no step: the chart still has its axis.
+      view.history = askedTime !== null && answer.t.length === 0 ? { ...rangeEnds(), stepS: answer.stepS } : answer;
+      view.historyTime = askedTime;
+      view.historyTimeAskedAtMs = askedAtMs;
       view.historyRangeS = askedRangeS;
       view.historyKeys = askedKeys;
       if (newRange) {
@@ -942,6 +991,24 @@
         view.ui.view.dataset.fade = view.ui.view.dataset.fade === "a" ? "b" : "a";
       }
       view.drawHistory();
+    }
+
+    // Is there nothing new to ask of the chosen time? One that is over does not change any more.
+    // One that an address names can end in the future: that is asked for again every minute.
+    function timeIsAnswered(keys) {
+      if (view.time === null || view.historyFailed || !view.isAnswered(keys)) return false;
+      return view.historyTimeAskedAtMs >= view.time.toS * 1000 || now() - view.historyTimeAskedAtMs < SPAN_EVERY_MS - TIMER_SLACK_MS;
+    }
+
+    // An older server answers the last hour instead of the chosen time, so none can be chosen
+    // there: the range of before is shown again.
+    function loseTime() {
+      view.spansIgnored = true;
+      takeTime(null);
+      dropHistory();
+      view.drawEvents();
+      tellPlace();
+      void askHistory();
     }
 
     // For another range at once; for the same one not faster than it changes.
@@ -1269,8 +1336,8 @@
     // turn of a long range.
     function drawNamedLines() {
       const keys = keysHere();
-      const { rangeS: comingRangeS, keys: coming } = view.historyComing ?? {};
-      if (comingRangeS === view.rangeS && (coming === null || keys.every((key) => coming.includes(key)))) return;
+      const { rangeS: comingRangeS, time, keys: coming } = view.historyComing ?? {};
+      if (comingRangeS === view.rangeS && filters.sameTime(time, view.time) && (coming === null || keys.every((key) => coming.includes(key)))) return;
       if (view.runsRangeS === view.rangeS && !view.isAnswered(keys)) void askHistory();
       else view.drawHistory();
     }
@@ -1393,10 +1460,11 @@
       }, runsHoldForMs() + 1);
     }
 
-    // The chosen range's two ends, without a line.
+    // The two ends of the chosen range or time, without a line.
     function rangeEnds() {
       const nowS = now() / 1000;
-      return { t: [nowS - view.rangeS, nowS], stepS: 0, series: [] };
+      const { fromS, toS } = view.time ?? { fromS: nowS - view.rangeS, toS: nowS };
+      return { t: [fromS, toS], stepS: 0, series: [] };
     }
 
     // Before another tab is shown: this one keeps what it has. An answer that is still on
@@ -1409,6 +1477,8 @@
         history: view.history,
         historyRangeS: view.historyRangeS,
         historyKeys: view.historyKeys,
+        historyTime: view.historyTime,
+        historyTimeAskedAtMs: view.historyTimeAskedAtMs,
         historyFailed: view.historyFailed,
         askedAtMs,
         laterLinesAsked: view.laterLinesAsked,
@@ -1426,6 +1496,8 @@
         history: view.history,
         historyRangeS: view.historyRangeS,
         historyKeys: view.historyKeys,
+        historyTime: view.historyTime,
+        historyTimeAskedAtMs: view.historyTimeAskedAtMs,
         historyFailed: view.historyFailed,
         askedAtMs: view.historyAskedAtMs,
         laterLinesAsked: view.laterLinesAsked,
@@ -1438,8 +1510,10 @@
       view.historyComing = null;
       view.historyFailed = false;
       view.historyKeys = [];
-      view.history = { ...rangeEnds(), stepS: data.tierFor(view.rangeS, intervalMs()).stepS };
+      view.history = { ...rangeEnds(), stepS: usualStepS() };
       view.historyRangeS = view.rangeS;
+      view.historyTime = view.time;
+      view.historyTimeAskedAtMs = now();
       view.drawHistory();
     }
 
@@ -1448,9 +1522,13 @@
     function dropHistory() {
       view.history = rangeEnds();
       view.historyRangeS = null;
+      view.historyTime = null;
       view.startAxes();
       view.drawHistory();
     }
+
+    // The step that the chosen range or time will be answered in.
+    const usualStepS = () => (view.time === null ? data.tierFor(view.rangeS, intervalMs()).stepS : data.spanStepS(view.time, nowOfServer()));
 
     // Half an interval of slack: a timer that fires a little early must not
     // cost the range a whole interval.
@@ -1600,13 +1678,16 @@
       return [el, others.el, all.el];
     }
 
+    // While a time is chosen none of them is what is shown.
+    const isShownRange = (seconds) => view.time === null && seconds === view.rangeS;
+
     function drawRanges() {
-      const entryOf = ({ label, seconds }) => ({ id: seconds, label, chosen: seconds === view.rangeS, choose: () => setRange(seconds) });
+      const entryOf = ({ label, seconds }) => ({ id: seconds, label, chosen: isShownRange(seconds), choose: () => setRange(seconds) });
       drawMenu(view.ui.otherRanges, data.RANGES.filter(({ seldom }) => seldom).map(entryOf), { resting: "Other" });
-      drawMenu(view.ui.allRanges, data.RANGES.map(entryOf));
-      OFTEN.forEach(({ seconds }, place) => markRadio(view.ui.rangeButtons[place], seconds === view.rangeS));
-      // With one of the menu chosen the group is still a stop of the Tab key.
-      if (OFTEN.every(({ seconds }) => seconds !== view.rangeS)) view.ui.rangeButtons[0].tabIndex = 0;
+      drawMenu(view.ui.allRanges, data.RANGES.map(entryOf), { resting: "Range" });
+      OFTEN.forEach(({ seconds }, place) => markRadio(view.ui.rangeButtons[place], isShownRange(seconds)));
+      // With none of them chosen the group is still a stop of the Tab key.
+      if (!OFTEN.some(({ seconds }) => isShownRange(seconds))) view.ui.rangeButtons[0].tabIndex = 0;
     }
 
     function buildControls() {
@@ -1615,7 +1696,7 @@
       view.ui.laneCards = view.buildCardsMenu("lane-cards");
       view.ui.resolution = element("span", "resolution");
       view.ui.time = element("span", "time", "Values now");
-      controls.append(view.ui.laneCards.el, ...buildRanges(), view.ui.resolution, view.ui.time);
+      controls.append(view.ui.laneCards.el, ...buildRanges(), view.buildFilterMenu(), view.ui.resolution, view.ui.time);
       return controls;
     }
 
@@ -1697,6 +1778,8 @@
         // figures they are for, its tables by group, its sentences, the runs of each
         // configuration by its key, and how many parts for an opened one were built.
         compared: null,
+        // Whether it is a filter that leaves none of the compared and of the earlier runs.
+        filteredOut: { compare: false, earlier: false },
         compareButtons: [],
         compareNames: [],
         comparedModels: new Map(),
@@ -1714,7 +1797,7 @@
       view.ui.view = element("div", "view");
       view.ui.bar = element("div", "bar");
       view.ui.controls = buildControls();
-      view.ui.bar.append(buildLine(), buildConfirm(), buildTabs(), view.ui.controls);
+      view.ui.bar.append(buildLine(), buildConfirm(), buildTabs(), view.ui.controls, view.buildChips());
       const parts = {
         overview: [buildEmpty("overview"), view.buildReserved("overview"), ...view.buildOverview()],
         // Who has reserved the cards is told also while there are no runs.
@@ -1818,6 +1901,7 @@
       view.ui.view.dataset.beside = String(isBeside());
       // The events are those of the range, so its control stays when they cover the content.
       view.ui.controls.hidden = isCovered && view.detail.kind !== "events";
+      view.placeChips();
       view.ui.laneCards.el.hidden = isCovered || view.ui.view.dataset.cards === "none" || view.tab !== "runs";
       view.ui.resolution.hidden = !asks().history;
       view.ui.time.hidden = !asks().history;
@@ -1850,7 +1934,7 @@
       const { now: running, lanes, look } = view.ui.overview;
       const parts = [
         ...view.ui.tabPanels.values(), view.ui.detail.el, ...view.ui.tabButtons.values(), view.ui.controls, view.ui.laneCards.el,
-        view.ui.lineCards, view.ui.lineServices, view.ui.lineLook, view.ui.lineMore,
+        view.ui.filterMenu.el, view.ui.chips.el, view.ui.lineCards, view.ui.lineServices, view.ui.lineLook, view.ui.lineMore,
         running.el, view.ui.lastRun, lanes.el, view.ui.overtime.el, look.el, view.ui.allConcerns,
       ];
       if (parts.some((part) => part.hidden && part.contains(held))) focusTab();
@@ -1926,7 +2010,7 @@
       if (noOvertime) view.leavePlace(view.ui.overtime.el);
       const serverEnlarged = isEnlarged(data.isServerPanel);
       const noHolders = view.enlarged !== null || !isThere(data.HOLDERS_PLACE);
-      const noEngineRuns = view.enlarged !== null || view.ui.engineRuns.rows.size === 0;
+      const noEngineRuns = view.enlarged !== null || !view.ui.engineRuns.tells;
       const noProduction = view.enlarged !== null || !tellsServices();
       // Before they are hidden: a browser may take the focus away with that.
       if (noHolders) view.leavePlace(view.ui.holders);
@@ -1936,10 +2020,11 @@
       view.ui.holders.hidden = noHolders;
       view.ui.engineRuns.el.hidden = noEngineRuns;
       view.ui.production.el.hidden = noProduction;
-      view.ui.compareToggle.hidden = view.ui.compared === null;
+      // With a filter that leaves none of them the lines stay, and say so.
+      view.ui.compareToggle.hidden = view.ui.compared === null && !view.ui.filteredOut.compare;
       view.ui.compareToggle.setAttribute("aria-expanded", String(view.compareOpen));
       view.ui.compare.hidden = view.ui.compareToggle.hidden || !view.compareOpen;
-      view.ui.runsToggle.hidden = view.ui.earlierRows.size === 0;
+      view.ui.runsToggle.hidden = view.ui.earlierRows.size === 0 && !view.ui.filteredOut.earlier;
       view.ui.runsToggle.setAttribute("aria-expanded", String(view.earlierOpen));
       view.ui.earlier.hidden = view.ui.runsToggle.hidden || !view.earlierOpen;
       // Nothing before the first answer: the server may not know the runs.
@@ -1967,7 +2052,7 @@
 
     // The chosen range: its button, or the menu that has it. A narrow window has one for all.
     function focusRange() {
-      const place = OFTEN.findIndex(({ seconds }) => seconds === view.rangeS);
+      const place = OFTEN.findIndex(({ seconds }) => isShownRange(seconds));
       const chosen = view.ui.rangeButtons[place] ?? view.ui.otherRanges.opener;
       chosen.focus({ preventScroll: true });
       if (doc.activeElement !== chosen) view.ui.allRanges.opener.focus({ preventScroll: true });
@@ -1979,9 +2064,10 @@
     // The value now in every panel's header and in the server's row.
     function drawValues() {
       for (const { panel, el, value } of view.ui.panels.values()) {
-        const text = data.valueNow(panel, view.summary, view.mode);
+        const text = data.valueNow(panel, view.summary, view.mode, view.filterNow());
         const why = whyHeld(panel);
-        write(value, text);
+        // Beside a line of a time that is over it says of when it is.
+        write(value, view.time === null || why ? text : `now ${text}`);
         value.title = why;
         el.setAttribute("aria-label", why || `${panel.title}, now ${text}`);
       }
@@ -1995,15 +2081,18 @@
     function drawControls() {
       view.drawChoices();
       drawRanges();
-      const answered = view.historyRangeS === view.rangeS;
-      const { stepS } = answered ? view.history : data.tierFor(view.rangeS, intervalMs());
+      view.drawFilters();
+      const stepS = historyIsOf() ? view.history.stepS : usualStepS();
       write(view.ui.resolution, data.resolutionText(stepS, intervalMs()));
     }
 
     // --------------------------------------------------- from place to place
 
     // What is shown, as the page writes it into its address.
-    const placeNow = () => ({ tab: view.tab, detail: view.detail && { ...view.detail }, rangeS: view.rangeS, mode: view.mode, figure: view.figure });
+    const placeNow = () => ({
+      tab: view.tab, detail: view.detail && { ...view.detail }, rangeS: view.rangeS, mode: view.mode, figure: view.figure,
+      ...(view.model !== null && { model: view.model }), ...(view.time !== null && { time: { ...view.time } }),
+    });
 
     // Tells the page what is really shown, which is no change that a person made.
     const tellPlace = () => onPlace?.(placeNow(), { added: false });
@@ -2072,12 +2161,54 @@
       view.eventRowsShown = EVENT_ROWS;
     }
 
+    // A range takes the place of a chosen time.
     function setRange(seconds) {
-      if (seconds === view.rangeS) return;
+      if (isShownRange(seconds)) return;
       byPerson(() => {
         takeRange(seconds);
+        if (view.time !== null) takeTime(null);
         void askHistory();
         view.drawEvents();
+      });
+    }
+
+    // null: no time but the range, up to now.
+    function takeTime(next) {
+      view.time = next;
+      view.runRowsShown = RUN_ROWS;
+      view.eventRowsShown = EVENT_ROWS;
+      view.startAxes();
+      drawValues();
+      view.drawHistory();
+    }
+
+    function setTime(next) {
+      if (filters.sameTime(next, view.time)) return;
+      byPerson(() => {
+        takeTime(next);
+        void askHistory();
+        view.drawEvents();
+      });
+    }
+
+    // Everything of one model is here already: nothing is asked for.
+    function takeModel(next) {
+      view.model = next;
+      view.startAxes();
+      drawValues();
+      view.drawHistory();
+    }
+
+    function setModel(next) {
+      if (next !== view.model) byPerson(() => takeModel(next));
+    }
+
+    // Takes every filter away.
+    function clearFilters() {
+      byPerson(() => {
+        setModel(null);
+        if (typeof view.mode === "number") setMode(data.USUAL_MODE);
+        setTime(null);
       });
     }
 
@@ -2259,9 +2390,10 @@
     const openReads = (el) => openDetail({ kind: "reads" }, el);
 
     // Out of a detail: the page knows the step before and answers with goTo().
-    // The range can be changed beside a detail, and over the events also where they cover the tab.
+    // The range can be changed beside a detail, and over the events also where they cover the tab;
+    // a run and a card have the filters that lead to them alone.
     function goBack() {
-      if (onBack) onBack({ closes: closesAtOnce(), keeps: isBeside() || view.detail?.kind === "events" });
+      if (onBack) onBack({ closes: closesAtOnce(), keeps: isBeside() || ["events", "run", "card"].includes(view.detail?.kind) });
       else byPerson(() => showPlace({ tab: view.tab }));
     }
 
@@ -2274,27 +2406,31 @@
     }
 
     // Shows the place that the page names; onPlace is called for it only when another one
-    // had to be taken. A tab, a range, a choice of cards or a figure that it does not name stays.
-    function goTo({ tab = view.tab, detail = null, rangeS = view.rangeS, mode = view.mode, figure = view.figure }, { focus = false } = {}) {
+    // had to be taken. A tab, a range, a choice of cards or a figure that it does not name stays;
+    // without a model or a time it is not narrowed to one.
+    function goTo({ tab = view.tab, detail = null, rangeS = view.rangeS, mode = view.mode, figure = view.figure, model = null, time = null }, { focus = false } = {}) {
       if (!view.ui) return;
       // Which cards and tabs there are is known with the first summary (takeSummary).
       const nextMode = view.summary === null || hasCard(mode) ? mode : data.USUAL_MODE;
       const nextTab = offered().includes(tab) ? tab : "overview";
       const lacks = { reads: () => view.noReads, service: () => view.noServices || (view.summary !== null && !tellsServices()) };
       const nextDetail = lacks[detail?.kind]?.() ? null : detail;
+      const nextTime = view.takesTime() ? time : null;
       untoldly(() => {
-        const [oldRangeS, oldMode, oldFigure] = [view.rangeS, view.mode, view.figure];
+        const [oldRangeS, oldMode, oldFigure, oldTime] = [view.rangeS, view.mode, view.figure, view.time];
         if (rangeS !== oldRangeS) takeRange(rangeS);
+        if (!filters.sameTime(nextTime, oldTime)) takeTime(nextTime);
+        if (model !== view.model) takeModel(model);
         if (nextMode !== oldMode) takeMode(nextMode);
         if (figure !== oldFigure) takeFigure(figure);
         const moved = showPlace({ tab: nextTab, detail: nextDetail }, { focus });
-        if (view.rangeS === oldRangeS && view.mode === oldMode && view.figure === oldFigure) return;
+        if (view.rangeS === oldRangeS && view.mode === oldMode && view.figure === oldFigure && filters.sameTime(view.time, oldTime)) return;
         drawControls();
         view.drawEvents();
         // Before the first summary there is nothing to ask for; it asks for the rest.
         if (!moved && view.summary !== null) void askHistory();
       });
-      if (nextMode !== mode || nextTab !== tab || nextDetail !== detail) tellPlace();
+      if (nextMode !== mode || nextTab !== tab || nextDetail !== detail || nextTime !== time) tellPlace();
     }
 
     // Which cards and tabs there are has changed. An address can name a card that is not
@@ -2332,7 +2468,7 @@
       // The first answer asks for the rest, and so does a page that is seen again.
       if (view.summary === null) return;
       // What the tab had when it was left is still what it needs, and not due yet.
-      const holds = asks().history && view.historyRangeS === view.rangeS && keysHere().join() === view.historyKeys.join() && !historyDue();
+      const holds = asks().history && historyIsOf() && keysHere().join() === view.historyKeys.join() && !historyDue();
       if (isHidden()) {
         if (!holds) view.historyAskedAtMs = -Infinity;
         return;
@@ -2502,6 +2638,7 @@
       listPoll.drop();
       servicePoll.drop();
       view.turnPress(null);
+      view.endDrag();
       if (!view.ui) return;
       closeMenu();
       view.endDetailCharts();
@@ -2591,7 +2728,7 @@
     share({
       cards, groupsPanel, offered, asks, isHere, panelsHere, keysNow, looksNow, askHistory, energyDue, askEnergy,
       isThere, isBeside, detailScroller, eventsHoldForMs, runsHoldForMs, runsTold, runsComing, oneRange, keepKeyboard, focusTab, drawEmpty,
-      drawEmpties, openPlace, drawPlaces, focusRange, drawValues, drawControls, setMode, setFigure, showTab,
+      drawEmpties, openPlace, drawPlaces, focusRange, drawValues, drawControls, setMode, setFigure, setModel, setTime, clearFilters, historyIsOf, nowOfServer, showTab,
       byPerson, nameOfDetail, askSpans, tellsReads, tellsRunReads, runReadsFor, askReadsWhenDue, askRunReads, openDetail,
       renameDetail, goBack, placeOf, resize, moment, passedSince, serverNow, tellsServices, askServiceNow: servicePoll.askNow,
     });

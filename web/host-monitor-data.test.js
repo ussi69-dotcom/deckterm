@@ -12,6 +12,7 @@ import {
   HEALTH_SERIES,
   HOLDERS_PLACE,
   NEVER_PAUSED,
+  NO_FILTER,
   PANELS,
   RANGES,
   SERVICES_PLACE,
@@ -36,6 +37,7 @@ import {
   enginePorts,
   engineRuns,
   eventRows,
+  eventsInTime,
   extraPanels,
   figureNamed,
   figureOf,
@@ -47,12 +49,15 @@ import {
   holderLine,
   holderRows,
   holderUsage,
+  isFiltered,
   isServerPanel,
+  knownFromText,
   unheldState,
   legendFor,
   limitsFor,
   mergeHistories,
   modelLooks,
+  modelNameOf,
   momentText,
   newestValue,
   panelForSeries,
@@ -65,6 +70,7 @@ import {
   runRows,
   sensorRows,
   shareOfRange,
+  spanStepS,
   stateLine,
   steadyFigures,
   tellsTokens,
@@ -1495,6 +1501,98 @@ describe("the segment nearest in time", () => {
   });
 });
 
+describe("what the Monitor is narrowed to", () => {
+  const MODEL = "vLLM · example-org/example-model-70b";
+  const other = run({ id: "c:two", model: "example-org/other", cards: [1], firstSeenS: at(14, 22), lastSeenS: at(14, 27, 50), endedAtS: at(14, 28) });
+  const TIME = { fromS: at(14, 20), toS: at(14, 25) };
+  const filterOf = (overrides = {}) => ({ ...NO_FILTER, ...overrides });
+  const band = (filter, { runs = [run(), other], cards = [0, 1], ...overrides } = {}) =>
+    runBand(answerOf(runs, overrides), { cards, rangeS: 900, filter: filterOf(filter) });
+  const ids = (filter, overrides = {}) =>
+    runRows(answerOf([run(), other], overrides), { rangeS: 900, filter: filterOf(filter) }).map(({ key }) => key.split("@")[0]);
+
+  test("a filter holds with any of the three; card 0 is one", () => {
+    expect(isFiltered(NO_FILTER)).toBe(false);
+    expect([{ model: MODEL }, { card: 0 }, { time: TIME }].map((one) => isFiltered(filterOf(one)))).toEqual([true, true, true]);
+  });
+
+  test("a model has the name of its engine and its own; without one of them there is none", () => {
+    expect([modelNameOf(run()), modelNameOf(run({ engine: null })), modelNameOf(run({ model: null })), modelNameOf(null)]).toEqual([MODEL, null, null, null]);
+  });
+
+  test("a model: the runs of others stay in the lanes as outlines and say so", () => {
+    const { lanes, nothing } = band({ model: MODEL });
+    expect(lanes[0].segments[0].faint).toBeUndefined();
+    expect(lanes[1].segments[0].faint).toBe(true);
+    expect(lanes[1].segments[0].text).toBe("vLLM · example-org/other on GPU 1. From 14:22:00 to 14:28:00, for 6 min. Not of the chosen model.");
+    expect(nothing).toBe(false);
+    const none = band({ model: "vLLM · example-org/nobody" });
+    expect([none.nothing, none.bare, none.empty]).toEqual([true, false, ""]);
+  });
+
+  test("a time: the lanes are of it, with what ran in it", () => {
+    const { lanes, fromText, toText } = band({ time: TIME });
+    expect([fromText, toText]).toEqual(["14:20:00", "14:25:00"]);
+    expect(lanes.map(({ segments }) => segments.map(({ left, width, before }) => [left, width, before]))).toEqual([[[0, 80, true]], [[40, 60, false]]]);
+    expect(lanes[0].segments[0].text).toEndWith("Began before this range.");
+    const quiet = band({ time: { fromS: at(14, 16), toS: at(14, 17) } });
+    expect([quiet.nothing, quiet.bare, quiet.empty]).toEqual([true, true, ""]);
+    // Without a run in the whole range it is no filter that leaves none.
+    const free = band({ time: TIME }, { runs: [] });
+    expect([free.nothing, free.empty]).toEqual([false, "No run in this range"]);
+  });
+
+  test("a time from before the answer: what is not told there is neither free nor nothing", () => {
+    const told = "Runs are known here only from 14:15:00 on: what was before is not told.";
+    const { lanes, note, nothing, unread } = band({ time: { fromS: at(14, 0), toS: at(14, 20) } }, { runs: [] });
+    expect(lanes.map((lane) => lane.unread)).toEqual([[{ left: 0, width: 75, text: told }], [{ left: 0, width: 75, text: told }]]);
+    expect([note, nothing, unread]).toEqual([told, false, true]);
+    expect(knownFromText(answerOf([]), { rangeS: 900, time: { fromS: FROM_S - 60, toS: TO_S } }, "Runs")).toBe("");
+    expect([knownFromText(null, { rangeS: 900, time: TIME }, "Runs"), knownFromText(answerOf([]), { rangeS: 900 }, "Runs")]).toEqual(["", ""]);
+  });
+
+  test("the list has the runs that pass all of them", () => {
+    expect(ids()).toEqual(["c:two", "c:one"]);
+    expect([ids({ model: MODEL }), ids({ card: 1 }), ids({ model: MODEL, card: 1 })]).toEqual([["c:one"], ["c:two"], []]);
+    expect([ids({ time: TIME }), ids({ time: { fromS: at(14, 25), toS: at(14, 29) } })]).toEqual([["c:two", "c:one"], ["c:two"]]);
+  });
+
+  test("a run known from its record alone has neither a model nor a card, but a time", () => {
+    const recorded = { recorded: [alone()] };
+    expect([ids({ model: MODEL }, recorded), ids({ card: 0 }, recorded)]).toEqual([["c:one"], ["c:one"]]);
+    expect(ids({ time: { fromS: at(14, 19), toS: at(14, 21) } }, recorded)).toContain("r:7b1e5a90c3d2");
+    expect(ids({ time: { fromS: at(14, 25), toS: at(14, 27) } }, recorded)).toEqual(["c:two"]);
+    expect(band({ card: 0 }, { cards: [0], ...recorded }).lanes.map(({ index }) => index)).toEqual([0]);
+  });
+
+  test("the rate of now is that of the engines that pass it", () => {
+    const list = [holder({ id: "c:one", cards: [{ index: 1 }] }), holder({ id: "c:two", model: "example-org/other", cards: [{ index: 2 }] })];
+    const s = summary({ holders: holders(...list), engines: [figures(), figures({ holderId: "c:two", port: 8001, tokensOutPerS: 90 })] });
+    const now = (filter) => valueNow(ENGINE_PANEL, s, "cards", filterOf(filter));
+    expect([now({ card: 2 }), now({ card: 5 })]).toEqual(["90 tokens/s", "n/a"]);
+    expect(now({ model: modelNameOf(list[1]) })).toBe("90 tokens/s");
+    // It is of now, whatever time is chosen.
+    expect(now({ time: TIME })).toBe(valueNow(ENGINE_PANEL, s, "cards"));
+  });
+
+  test("the events of a time: what held or happened in it, and the part of a stretch without a look", () => {
+    const answer = {
+      fromS: FROM_S, toS: TO_S, truncated: false,
+      concerns: [{ id: "over", beganAtS: at(14, 16), endedAtS: at(14, 18) }, { id: "holds", beganAtS: at(14, 19), endedAtS: null }, { id: "later", beganAtS: at(14, 26), endedAtS: null }],
+      happenings: [{ id: "in", atS: at(14, 21) }, { id: "out", atS: at(14, 27) }],
+      unknown: [{ fromS: at(14, 16), toS: at(14, 17) }, { fromS: at(14, 24), toS: at(14, 27) }],
+    };
+    const { concerns, happenings, unknown, holdersUnread, toS } = eventsInTime(answer, TIME);
+    expect([concerns, happenings].map((list) => list.map(({ id }) => id))).toEqual([["holds"], ["in"]]);
+    expect([unknown, holdersUnread, toS]).toEqual([[{ fromS: at(14, 24), toS: at(14, 25) }], undefined, TO_S]);
+    expect([eventsInTime(answer, null) === answer, eventsInTime(null, TIME)]).toEqual([true, null]);
+  });
+
+  test("the steps that a time is answered in: minutes for as long as the server keeps them", () => {
+    expect([spanStepS({ fromS: 0 }, 48 * 3600), spanStepS({ fromS: 0 }, 48 * 3600 + 1)]).toEqual([60, 900]);
+  });
+});
+
 describe("the rows of earlier runs", () => {
   const rows = (runs, options = {}) => runRows(answerOf(runs), { rangeS: 900, ...options });
 
@@ -1980,6 +2078,29 @@ describe("the engines' panel", () => {
       expect(shape(input([late, second]))).toEqual([["port 8000", [1, 2]], ["vLLM · a", [3, 4]], ["vLLM · example-model-70b", [7, 8, 9, 10, 11]]]);
     });
 
+    test("with a filter only what an engine of that model and on that card wrote, in the look it has without one", () => {
+      const left = (filter) => {
+        const { series } = input([first, second], { filter: { ...NO_FILTER, ...filter } });
+        return [shape({ series }), series.map(({ color }) => color)];
+      };
+      const [ofFirst, ofSecond] = [[[["vLLM · a", [1, 2, 3, 4]]], ["--chart-gpu-0"]], [[["vLLM · example-model-70b", [7, 8, 9, 10, 11]]], ["--chart-gpu-1"]]];
+      expect(left({ model: "vLLM · org/a" })).toEqual(ofFirst);
+      expect(left({ model: "vLLM · example-org/example-model-70b" })).toEqual(ofSecond);
+      expect([left({ card: 0 }), left({ card: 2 })]).toEqual([ofFirst, ofSecond]);
+      expect(left({ card: 0, model: "vLLM · example-org/example-model-70b" })).toEqual([[], []]);
+      const range = { rangeS: 900, fromS: FROM_S, toS: TO_S };
+      const rows = (filter) => engineRuns(answerOf([first, second]), { keys: [key], history: drawn, summary: s, ...range, filter: { ...NO_FILTER, ...filter } });
+      expect([rows({ card: 0 }).rows.map(({ who }) => who), rows({ card: 0 }).nothing]).toEqual([["vLLM · a"], false]);
+      expect([rows({ card: 7 }).rows, rows({ card: 7 }).nothing]).toEqual([[], true]);
+    });
+
+    test("in a chosen time the port is not that of who came to it later", () => {
+      const now = reading([figures()], [{ ...vllm, startedAtS: at(14, 23) }]);
+      const time = { fromS: at(14, 16), toS: at(14, 28) };
+      expect(shape(input([], { summary: now }))).toEqual([["vLLM · example-model-70b", [1, 2, 3, 4, 7, 8, 9, 10, 11]]]);
+      expect(shape(input([], { summary: now, filter: { ...NO_FILTER, time } }))).toEqual([["port 8000", [1, 2, 3, 4]], ["vLLM · example-model-70b", [7, 8, 9, 10, 11]]]);
+    });
+
     test("a row for each run whose engine was read, the newest first", () => {
       const range = { rangeS: 900, fromS: FROM_S, toS: TO_S };
       const told = (runs, more = {}) => engineRuns(answerOf(runs, more), { keys: [key], history: drawn, summary: s, ...range });
@@ -1993,7 +2114,7 @@ describe("the engines' panel", () => {
       expect(more).toBe(0);
       const many = Array.from({ length: 15 }, (_, i) => run({ id: `c:${i}`, enginePort: 8000 }));
       expect([told(many).rows.length, told(many).more]).toEqual([12, 3]);
-      expect(engineRuns(null, { keys: [], history: null, summary: null })).toEqual({ rows: [], more: 0, cut: false });
+      expect(engineRuns(null, { keys: [], history: null, summary: null })).toEqual({ rows: [], more: 0, cut: false, nothing: false, knownFrom: "" });
       expect(engineRuns(answerOf([first]), { keys: [key], history: null, summary: null, ...range }).rows[0]).toMatchObject({
         look: { token: "--chart-gpu-0", sample: "currentColor" }, highest: "n/a",
       });
@@ -4095,6 +4216,19 @@ describe("runs compared", () => {
       expect(configurations(compared)[1].title).toStartWith("variant a · vLLM · ");
       expect(compared.sentences.join(" ")).toContain("Runs are put together by label, engine, model, number of cards");
     });
+  });
+
+  test("only the runs that pass a filter are compared", () => {
+    const compared = (runs, filter) =>
+      configurations({ models: compareRuns(answerOf(runs, { fromS: DAY.fromS, toS: DAY.toS }), { range: DAY, filter: { ...NO_FILTER, ...filter } })?.models ?? [] });
+    const counts = (filter) => compared([trial(0), trial(1, {}, { model: "example-org/other" }), trial(2, {}, { cards: [2, 3] })], filter).map(({ runs }) => runs).sort();
+    expect(counts({})).toEqual(["1", "2"]);
+    expect(counts({ model: "vLLM · example-org/example-model-70b" })).toEqual(["2"]);
+    expect([counts({ card: 2 }), counts({ card: 7 })]).toEqual([["1"], []]);
+    expect(counts({ time: { fromS: BASE_S, toS: BASE_S + 10 * MIN } })).toEqual(["1"]);
+    // One of two parts of an engine is no run of its own because the other one is not chosen.
+    const part = (card) => trial(0, {}, { id: `p:${card}`, kind: "process", cards: [card] });
+    expect(compared([part(0), part(1)], { card: 1 })).toEqual([]);
   });
 
   describe("the parts of one engine", () => {

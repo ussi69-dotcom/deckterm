@@ -225,13 +225,12 @@
 
     // --------------------------------------------------------------- the lanes
 
-    // answer, range: as drawRuns() has them. All cards have a lane, whatever is chosen for the
-    // charts.
+    // answer, range: as drawRuns() has them, with the filter and the cards that have a lane.
     function drawOverviewLanes(answer, range) {
       const band = view.ui.overviewBand;
       const held = doc.activeElement;
       const inside = band.el.contains(held);
-      const told = range && data.runBand(answer, { ...range, cards: view.cards(), looks: view.looksNow() });
+      const told = range && data.runBand(answer, { ...range, looks: view.looksNow() });
       view.drawBand(band, told, { failed: view.runsFailure() });
       // The segment with the keyboard went, and none is left to take it.
       if (inside && (band.lanes.hidden || !band.el.contains(doc.activeElement))) view.focusTab();
@@ -244,8 +243,11 @@
       const note = element("span", "engine-runs-note");
       header.append(note);
       const { table, list } = buildTable("engine-runs", "engine-run-name", "Which model ran when", ENGINE_RUN_COLUMNS);
-      el.append(table);
-      view.ui.engineRuns = { el, list, note, rows: new Map() };
+      const none = element("p", "engine-runs-none");
+      none.hidden = true;
+      el.append(none, table);
+      // tells: whether there is a row, or that there is none is told.
+      view.ui.engineRuns = { el, list, note, none, table, tells: false, rows: new Map() };
       return el;
     }
 
@@ -263,11 +265,16 @@
 
     // range: the charts' own, as the runs of the tab Runs have it; null without an answer.
     function drawEngineRuns(range) {
-      const { list, note, rows } = view.ui.engineRuns;
+      const { list, note, none, table, rows } = view.ui.engineRuns;
       const answer = range && view.readsEngines ? view.shownRuns() : null;
       const keys = view.keysNow()[data.ENGINE_PANEL.series] ?? [];
       const told = data.engineRuns(answer, { ...range, keys, history: view.history, summary: view.summary, looks: view.looksNow() });
-      if (told.rows.length === 0) view.leavePlace(view.ui.engineRuns.el);
+      const { nothing, knownFrom } = told;
+      view.ui.engineRuns.tells = told.rows.length > 0 || nothing || knownFrom !== "";
+      if (!view.ui.engineRuns.tells) view.leavePlace(view.ui.engineRuns.el);
+      view.writeInstead(none, { nothing, text: knownFrom });
+      none.hidden = !nothing && knownFrom === "";
+      table.hidden = told.rows.length === 0;
       const drawn = arrange(list, rows, told.rows.map(({ key }) => key), buildEngineRun);
       told.rows.forEach((run, at) => {
         const row = drawn[at];

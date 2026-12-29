@@ -2063,6 +2063,7 @@ describe("where the Monitor is offered", () => {
       "host-chart.js",
       "host-monitor-data.js",
       "host-monitor-tabs.js",
+      "host-monitor-filters.js",
       "host-monitor-detail.js",
       "host-monitor-view-dom.js",
       "host-monitor-view-detail.js",

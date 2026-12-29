@@ -79,11 +79,12 @@
       view.ui.earlier.id = "host-monitor-earlier";
       view.ui.runsToggle.setAttribute("aria-controls", view.ui.earlier.id);
       const { table, list, heads } = buildTable("earlier", "earlier-cell", "Run history", RUN_COLUMNS);
-      Object.assign(view.ui, { earlierList: list, earlierHeads: heads });
+      Object.assign(view.ui, { earlierTable: table, earlierList: list, earlierHeads: heads, earlierNone: element("p", "earlier-none") });
+      view.ui.earlierNone.hidden = true;
       view.ui.moreRuns = button("more-runs", "Show more", showMoreRuns);
       view.ui.earlierNote = element("p", "earlier-note", data.RECORDED_CUT_TEXT);
       view.ui.earlierNote.hidden = true;
-      view.ui.earlier.append(table, view.ui.moreRuns, view.ui.earlierNote);
+      view.ui.earlier.append(view.ui.earlierNone, table, view.ui.moreRuns, view.ui.earlierNote);
       return [view.ui.runsToggle, view.ui.earlier];
     }
 
@@ -102,7 +103,9 @@
       view.ui.compareChoice = element("div", "compare-choice-row");
       view.ui.compareModels = element("div", "compare-models");
       view.ui.compareSentences = element("div", "compare-sentences");
-      view.ui.compare.append(view.ui.compareChoice, view.ui.compareModels, view.ui.compareSentences);
+      view.ui.compareNone = element("p", "compare-none");
+      view.ui.compareNone.hidden = true;
+      view.ui.compare.append(view.ui.compareNone, view.ui.compareChoice, view.ui.compareModels, view.ui.compareSentences);
       return [view.ui.compareToggle, view.ui.compare];
     }
 
@@ -178,6 +181,7 @@
       note.hidden = true;
       lanes.append(plot, edgeRow, note);
       el.append(message, lanes);
+      view.letDrag(plot, () => bandAxis(over));
       const band = {
         el, message, lanes, list, cursor, edges, note, press, opens, marks,
         // Says what the hatch is. It stands in the heading, which is not the band's.
@@ -214,6 +218,16 @@
       return el;
     }
 
+    // Where the time of a band lies on the page, for a time that is chosen by dragging over it.
+    // over: what lies over the lanes, beside their names.
+    function bandAxis(over) {
+      const answer = shownRuns();
+      if (!answer) return null;
+      const { fromS, toS } = view.time ?? runRange(answer);
+      const { left, width } = over.getBoundingClientRect();
+      return { left, width, fromS, toS };
+    }
+
     // Overview's is drawn first: the texts of the runs are those of Runs where both have one.
     const bands = () => [view.ui.overviewBand, view.ui.band];
 
@@ -227,9 +241,11 @@
 
     // The charts' own time, so that a moment has one place in both. The answer
     // may be a little newer: the last step of an average began earlier. old: the
-    // band goes on to the present, also where the charts have no step for it yet.
+    // band goes on to the present, also where the charts have no step for it yet. With a chosen
+    // time the charts have steps of that alone, and the lanes are drawn on it (data.runBand).
     function runRange(answer) {
-      const t = view.historyRangeS === view.runsRangeS ? view.history.t : [];
+      const ofRange = view.time === null && view.historyTime === null && view.historyRangeS === view.runsRangeS;
+      const t = ofRange ? view.history.t : [];
       const [fromS, chartsToS] = t.length > 1 ? [t[0], t.at(-1)] : [answer.fromS, answer.toS];
       const old = view.runsHoldForMs() < 0;
       const presentS = old ? answer.toS + (now() - view.runsAnsweredAtMs) / 1000 : answer.toS;
@@ -260,7 +276,8 @@
       const inCompare = [view.ui.compareToggle, view.ui.compare].some((part) => part.contains(held));
       const answer = shownRuns();
       const looks = view.looksNow();
-      const drawn = answer ? { ...runRange(answer), cards: typeof view.mode === "number" ? [view.mode] : view.cards() } : null;
+      const filter = view.filterNow();
+      const drawn = answer ? { ...runRange(answer), cards: filter.card === null ? view.cards() : [filter.card], filter } : null;
       const waiting = answer !== null && view.runsRangeS !== view.rangeS;
       view.ui.view.dataset.waitingRuns = String(waiting);
       // A tab without charts waits for the runs only.
@@ -268,13 +285,23 @@
       view.ui.runTexts.clear();
       view.drawOverviewLanes(answer, drawn);
       drawBand(view.ui.band, drawn && data.runBand(answer, { ...drawn, looks }));
-      drawEarlier(drawn ? data.runRows(answer, drawn) : [], {
+      const rows = drawn ? data.runRows(answer, drawn) : [];
+      const compared = drawn && data.compareRuns(answer, { figure: view.compareFigure, references, range: drawn, filter });
+      const isLess = drawn !== null && view.isNarrowed();
+      view.ui.filteredOut = {
+        earlier: isLess && rows.length === 0 && data.runRows(answer, { ...drawn, filter: data.NO_FILTER }).length > 0,
+        compare: isLess && !compared?.models.length && Boolean(data.compareRuns(answer, { references, range: drawn })?.models.length),
+      };
+      // Of a time before the answer it is not known whether there was a run.
+      const knownFrom = drawn ? data.knownFromText(answer, { rangeS: drawn.rangeS, time: filter.time }, "Runs") : "";
+      drawEarlier(rows, {
         truncated: answer?.truncated,
         recordedTruncated: answer?.recordedTruncated,
         usage: data.tellsUsage(answer),
         tokens: data.tellsTokens(answer),
+        knownFrom,
       });
-      drawCompare(drawn && data.compareRuns(answer, { figure: view.compareFigure, references, range: drawn }));
+      drawCompare(compared, { knownFrom });
       view.drawHolderUsage();
       view.drawEngineRuns(drawn);
       // Nothing says that the pointer or the focus left a run that is gone.
@@ -316,9 +343,11 @@
       const waiting = view.runsFailedRangeS === view.rangeS ? RUNS_FAILED_TEXT : "Loading";
       const instead = told ? told.empty : waiting;
       const message = instead || [failed, told.note].filter(Boolean).join(" ");
-      write(band.message, message);
-      band.message.hidden = message === "";
-      band.lanes.hidden = instead !== "";
+      const nothing = told !== null && told.nothing;
+      view.writeInstead(band.message, { nothing, text: message });
+      band.message.hidden = message === "" && !nothing;
+      // Runs of other models stay as outlines, and a stretch that was not read stays hatched.
+      band.lanes.hidden = instead !== "" || (nothing && told.bare);
       band.hatch.hidden = !told?.unread;
       if (!told) return;
       // The name of that lane is longer than a card's.
@@ -437,7 +466,7 @@
         });
         return { el, label };
       });
-      segments.forEach(({ key, left, width, row, state, before, label, text, token = null }, place) => {
+      segments.forEach(({ key, left, width, row, state, before, label, text, token = null, faint = false }, place) => {
         const { el, label: name } = entries[place];
         view.leadToRun(el, view.refOf(key));
         if (token !== null) el.style.color = `var(${token})`;
@@ -447,6 +476,7 @@
         el.style.top = `calc(${row} * (var(--run-row) + 2px))`;
         el.dataset.state = state;
         el.dataset.before = String(before);
+        el.dataset.faint = String(faint);
         write(name, label);
         el.title = text;
         el.setAttribute("aria-label", text);
@@ -488,8 +518,8 @@
 
     // truncated: older runs than these are not in the answer; recordedTruncated: the same
     // of those known from their record alone. usage, tokens: whether the answer says what
-    // a run used and what its engine wrote.
-    function drawEarlier(all, { truncated = false, recordedTruncated = false, usage = false, tokens = false }) {
+    // a run used and what its engine wrote. knownFrom: what data.knownFromText() says of them.
+    function drawEarlier(all, { truncated = false, recordedTruncated = false, usage = false, tokens = false, knownFrom = "" }) {
       write(view.ui.runsToggleText, `Run history (${all.length}${truncated || recordedTruncated ? "+" : ""})`);
       view.ui.earlierNote.hidden = !recordedTruncated;
       view.ui.earlierKeys = all.map(({ key }) => key);
@@ -523,10 +553,22 @@
       });
       view.ui.runsSentence = usage ? `${RUNS_SENTENCE} ${USAGE_SENTENCE}` : RUNS_SENTENCE;
       view.ui.moreRuns.hidden = all.length <= next.length;
+      view.ui.earlierTable.hidden = all.length === 0;
+      drawFilteredOut(view.ui.earlierNone, view.ui.filteredOut.earlier, knownFrom);
+    }
+
+    // In place of what the filter leaves nothing of.
+    function drawFilteredOut(el, isOut, knownFrom) {
+      view.writeInstead(el, { nothing: isOut && knownFrom === "", text: isOut ? knownFrom : "" });
+      el.hidden = !isOut;
     }
 
     // compared: what data.compareRuns() answers; null: there is nothing to compare.
-    function drawCompare(compared) {
+    function drawCompare(compared, { knownFrom }) {
+      const isOut = view.ui.filteredOut.compare;
+      drawFilteredOut(view.ui.compareNone, isOut, knownFrom);
+      for (const part of [view.ui.compareChoice, view.ui.compareModels, view.ui.compareSentences]) part.hidden = isOut;
+      if (isOut) write(view.ui.compareToggleText, "Compare configurations (0)");
       view.ui.compared = compared;
       const models = compared?.models ?? [];
       const all = models.flatMap(({ configurations }) => configurations);
@@ -706,7 +748,7 @@
     }
 
     // From the first tab to a run without a reference: as a press on its segment in the
-    // band, or, without one, at its row in the list. A choice of one card may hide its lane.
+    // band, or, without one, at its row in the list. A filter may have taken it out of both.
     function openRun(key) {
       view.byPerson(() => showRun(key));
     }
@@ -714,7 +756,7 @@
     function showRun(key) {
       view.showTab("runs");
       const segmentOf = () => [...view.ui.band.shown.values()].find(({ segments }) => segments.has(key))?.segments.get(key).el;
-      if (!segmentOf() && typeof view.mode === "number") view.setMode(data.USUAL_MODE);
+      if (!segmentOf() && !view.ui.earlierKeys.includes(key) && view.isNarrowed()) view.clearFilters();
       const segment = segmentOf();
       if (segment) {
         selectRun(segment, key);
@@ -766,10 +808,12 @@
 
     function drawRunCursor() {
       const answer = shownRuns();
-      const at = answer && view.historyRangeS === view.runsRangeS && view.cursor !== null ? view.history.t[view.cursor] : undefined;
+      // The charts and the lanes are of the same time.
+      const same = view.historyIsOf(view.runsRangeS);
+      const at = answer && same && view.cursor !== null ? view.history.t[view.cursor] : undefined;
       for (const { cursor } of bands()) {
         cursor.hidden = at === undefined;
-        if (at !== undefined) cursor.style.left = `${data.shareOfRange(at, runRange(answer))}%`;
+        if (at !== undefined) cursor.style.left = `${data.shareOfRange(at, view.time ?? runRange(answer))}%`;
       }
     }
 

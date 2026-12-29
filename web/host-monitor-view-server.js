@@ -93,9 +93,12 @@
       const legend = element("div", "legend");
       const apart = element("p", "energy-apart", apartText);
       apart.hidden = true;
-      el.append(header, row, note, legend, apart, element("p", "sentence", sentence));
+      // What of the filter does not hold here (drawFilters).
+      const narrowed = element("p", "energy-narrowed");
+      narrowed.hidden = true;
+      el.append(header, narrowed, row, note, legend, apart, element("p", "sentence", sentence));
       view.ui.energy = {
-        el, value, row, note, legend, apart,
+        el, value, row, note, legend, apart, narrowed,
         bars: new Map(),
         cards: new Map(),
         texts: new Map(),
@@ -159,7 +162,10 @@
       view.ui.serverPanels = element("div", "server-panels");
       view.ui.serverPanels.append(...data.PANELS.filter(data.isServerPanel).map(view.buildPanel));
       view.ui.extraPanels = element("div", "extra-panels");
-      view.ui.server.append(row, view.ui.serverPanels, view.ui.extraPanels);
+      // That a chosen model does not narrow them (drawFilters).
+      view.ui.serverNote = element("p", "server-note");
+      view.ui.serverNote.hidden = true;
+      view.ui.server.append(row, view.ui.serverNote, view.ui.serverPanels, view.ui.extraPanels);
       // In the page only while it says something (drawUnread).
       view.ui.unread = element("p", "unread host-monitor-sentence");
       return view.ui.server;
