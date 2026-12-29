@@ -4661,7 +4661,9 @@ body.touch-input-mode .xterm .composition-view.active {
   cursor: pointer;
 }
 
-/* The chosen one has a mark, so that no colour is needed to find it. */
+/* The chosen one has a mark, so that no colour is needed to find it. It is no part of the name
+   that is read out, which says by itself that it is chosen: the second content has an empty
+   text for it, and a browser that does not know that way of writing keeps the first. */
 .host-monitor-menu-item[role="menuitemradio"]::before {
   flex: 0 0 18px;
   content: "";
@@ -4669,6 +4671,7 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .host-monitor-menu-item[aria-checked="true"]::before {
   content: "✓";
+  content: "✓" / "";
 }
 
 .host-monitor-menu-item:hover {
