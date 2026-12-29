@@ -47,7 +47,7 @@
       // It takes the focus from a sentence that leads here.
       running.el.tabIndex = -1;
       running.el.insertBefore(view.ui.lastRun, running.list);
-      view.ui.overviewBand = view.buildBand({ label: "What ran on each card", press: openRunOf, opens: "lane", byModel: true });
+      view.ui.overviewBand = view.buildBand({ label: "What ran on each card", press: openRunOf, opens: "lane" });
       lanes.el.insertBefore(view.ui.overviewBand.hatch, lanes.none);
       lanes.none.hidden = true;
       lanes.el.append(view.ui.overviewBand.el);
