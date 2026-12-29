@@ -63,6 +63,7 @@
       const el = button("holder-open", "", () => view.openDetail({ kind: "card", index }, el));
       el.classList.toggle("host-monitor-holder-place", true);
       el.dataset.opens = `holder ${row.key} card ${index}`;
+      view.leadTo(el, { kind: "card", index });
       el.dataset.held = String(held);
       const head = cardName("holder-card", card);
       const note = element("span", "holder-place-note");

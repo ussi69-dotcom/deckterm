@@ -53,7 +53,26 @@ On a page that is not narrow, the cards, the lanes and the tokens are in view wi
 A press opens the thing at the side: a model or a segment its run, a card the card, a moment in a chart who was on each card then.
 It never filters by itself. The page narrows only by "Only this model / card / time" in that panel, by the menu Filter, or by dragging over
 a chart; each filter is a chip that can be taken away. What runs now and what needs a look are never filtered, so that a
-forgotten filter cannot hide a running model. Below 1100 px the panel takes the content's place, as today.
+forgotten filter cannot hide a running model. Below 1100 px the panel takes the content's place.
+
+## A detail at the side
+
+- While the Monitor is at least 1100 px wide, its scrollbar included, an open detail is a panel of 440 px on the right, at every tab. The
+  tab beside it goes on as without it: requests, cursor, marks, range, an enlarged chart. The charts are resized once. In a narrower
+  Monitor the detail covers the content, which then asks for nothing. The width decides at any time, and the detail stays open.
+- The tab and the panel follow the rules for a narrow window by the width that each has itself: the charts of a detail lie one
+  below the other, and the tab beside it can have one column of charts too.
+- The tab scrolls with the view as before, and the panel by itself; the bar on top stays over both.
+- **A press on another row** in the tab shows that one in the same panel and replaces the entry in the browser's history. A way that
+  leads on inside the panel, from a run to its card, adds one. The row, segment or head whose detail is open has a frame, a name is in
+  strong text, and both have `aria-current`. The open one pressed again leads to the beginning of its detail.
+- **The way out** is "Close" (an x), which leaves every detail at once, or "Back" while another detail is behind this one, one step. Both,
+  and Escape, keep the tab, the range and the choice of cards of now, and the entry that is reached gets them. The browser's own Back goes
+  to what the entry before says. The keyboard goes back to the row that was pressed last; when it is in the tab by then, it stays there.
+- **A press in the tab while another detail is behind** the open one replaces only the open one: "Back" still leads to the one behind.
+- **Another tab** keeps the detail beside it where it has rows of its kind: a run and a card on Overview, Measuring, Services and Cards, a
+  service on Services. On the others it closes. An address can still name any tab under a detail.
+- **What the Monitor reads** has wide tables and covers the content at every width. "Back" leads to the detail beside the tab again.
 
 ## A colour is a model
 
@@ -72,7 +91,8 @@ in the lanes, the chart and the table; cards are told apart by number and place.
 
 1. Overview gets the map of the cards, the lanes, the tokens and the power, with the range, which is 6 hours when the Monitor is opened.
    All tabs stay.
-2. The detail at the side of the content on a wide page. It ships alone: until now the tab under a detail was hidden and asked for nothing.
+2. The detail at the side of the content on a wide page. It ships alone: before it the tab under a detail was always hidden and asked for
+   nothing. The Monitor's window opens 960 px wide, so the panel is at the side once somebody makes it wider.
 3. Three tabs, the menus, plainer labels, old addresses.
 4. Filters, and a stretch of time chosen in a chart.
 5. The choice of figure at the charts (queue, time to first token, cache; busy, memory, temperature), and the panel of a moment.

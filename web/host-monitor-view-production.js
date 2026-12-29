@@ -51,6 +51,7 @@
       const row = buildRow("defined", "defined", LIST_COLUMNS, { focusable: false });
       row.open = button("lead", name, () => view.openDetail({ kind: "service", name }, row.open));
       row.open.dataset.opens = `service ${name}`;
+      view.leadTo(row.open, { kind: "service", name });
       row.name.append(row.open);
       row.sign = element("span", "defined-sign", WARNING_SIGN);
       row.sign.setAttribute("aria-hidden", "true");
@@ -81,6 +82,7 @@
         ...cards.map((card) => {
           const el = button("holder-open", "", () => view.openDetail({ kind: "card", index: card.index }, el));
           el.dataset.opens = `service ${name} card ${card.index}`;
+          view.leadTo(el, { kind: "card", index: card.index });
           el.title = `Details of ${card.label}`;
           el.append(cardName("holder-card", card));
           return el;

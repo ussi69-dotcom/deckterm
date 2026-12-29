@@ -4751,6 +4751,14 @@ body.touch-input-mode .xterm .composition-view.active {
   padding: var(--space-3);
 }
 
+/* The shown tab, which a detail can stand beside. */
+.host-monitor-tab-content {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+  min-width: 0;
+}
+
 /* The parts of one tab below each other. */
 .host-monitor-tabpanel {
   display: flex;
@@ -5231,7 +5239,7 @@ body.touch-input-mode .xterm .composition-view.active {
   line-height: 1.35;
 }
 
-/* One panel over the whole area. */
+/* One panel over the whole area of its tab. The charts of a detail beside it stay as they are. */
 .host-monitor-view[data-enlarged="true"] :is(.host-monitor-gpu-panels, .host-monitor-server-panels, .host-monitor-extra-panels) {
   grid-template-columns: minmax(0, 1fr);
 }
@@ -5240,16 +5248,16 @@ body.touch-input-mode .xterm .composition-view.active {
   display: none;
 }
 
-.host-monitor-view[data-enlarged="true"] .host-monitor-chart-frame {
+.host-monitor-view[data-enlarged="true"] .host-monitor-panel .host-monitor-chart-frame {
   height: 280px;
 }
 
-.host-monitor-view[data-enlarged="true"] .host-monitor-legend {
+.host-monitor-view[data-enlarged="true"] .host-monitor-panel .host-monitor-legend {
   grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
   font-size: var(--type-small-size);
 }
 
-.host-monitor-view[data-enlarged="true"] .host-monitor-legend-span {
+.host-monitor-view[data-enlarged="true"] .host-monitor-panel .host-monitor-legend-span {
   display: inline;
 }
 
@@ -7553,12 +7561,13 @@ body.touch-input-mode .xterm .composition-view.active {
 /* ===== end HOST MONITOR overview ===== */
 
 /* ===== HOST MONITOR: the detail of a run and of a card (web/host-monitor-view-detail.js) =====
-   A panel in place of the shown tab's content: "Back" with the heading, what the run or
-   the card is, then its sections below each other, those of a run in two columns from
-   1280 px. A section is a box as those of the tabs; its figures are a grid of names with
-   their values, its runs and holders a table with the same tracks in every row, and below
-   720 px a card for each. What the Monitor reads is such a panel too, with three tables.
-   Also the ways in: a name that is a button reads as text. */
+   A panel in place of the shown tab's content, or beside it where the view is wide enough:
+   the way out with the heading, what the run or the card is, then its sections below each
+   other, those of a run in two columns from 1280 px. A section is a box as those of the
+   tabs; its figures are a grid of names with their values, its runs and holders a table with
+   the same tracks in every row, and below 720 px a card for each. What the Monitor reads is
+   such a panel too, with three tables. Also the ways in: a name that is a button reads as
+   text. */
 .host-monitor-detail {
   display: flex;
   flex: 1 0 auto;
@@ -7576,6 +7585,7 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .host-monitor-detail-back,
+.host-monitor-detail-close,
 .host-monitor-detail-link,
 .host-monitor-detail-card,
 .host-monitor-tile-details,
@@ -7592,7 +7602,7 @@ body.touch-input-mode .xterm .composition-view.active {
   cursor: pointer;
 }
 
-:is(.host-monitor-detail-back, .host-monitor-detail-link, .host-monitor-detail-card, .host-monitor-tile-details, .host-monitor-run-details):hover {
+:is(.host-monitor-detail-back, .host-monitor-detail-close, .host-monitor-detail-link, .host-monitor-detail-card, .host-monitor-tile-details, .host-monitor-run-details):hover {
   background: var(--surface-3);
   color: var(--text);
 }
@@ -7603,6 +7613,14 @@ body.touch-input-mode .xterm .composition-view.active {
   gap: var(--space-1);
   align-items: center;
   padding-left: 6px;
+}
+
+.host-monitor-detail-close {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  margin-left: auto;
 }
 
 /* A label may be one long word. */
@@ -7672,9 +7690,11 @@ body.touch-input-mode .xterm .composition-view.active {
   white-space: nowrap;
 }
 
-/* The tab under the detail can still wait for its lines: these do not. */
+/* The tab under the detail or beside it can wait for its lines, and shows new ones: these do
+   not. */
 .host-monitor-view .host-monitor-detail .host-monitor-detail-chart .host-monitor-chart {
   opacity: 1;
+  animation: none;
 }
 
 /* An engine's line has a long name. */
@@ -7936,6 +7956,7 @@ body.touch-input-mode .xterm .composition-view.active {
 
   /* As high as a finger needs. */
   .host-monitor-detail-back,
+  .host-monitor-detail-close,
   .host-monitor-detail-link,
   .host-monitor-detail-card,
   .host-monitor-tile-details,
@@ -7951,6 +7972,58 @@ body.touch-input-mode .xterm .composition-view.active {
     min-height: 44px;
     font-size: var(--type-small-size);
   }
+}
+
+/* Beside the tab's content (data-beside, from the width BESIDE_FROM_PX in
+   web/host-monitor-view.js on). Each of the two is a container under the view's own name, so
+   that all the rules for a narrow view go by the width that it has itself. The tab still
+   scrolls with the view; the detail keeps its place below what stays on top, fills the rest of
+   the height and scrolls by itself. One pixel less, as both heights are rounded. */
+.host-monitor-view[data-beside="true"] .host-monitor-content {
+  flex-direction: row;
+  padding: 0;
+}
+
+.host-monitor-view[data-beside="true"] .host-monitor-tab-content {
+  container: host-monitor / inline-size;
+  flex: 1 1 0;
+  padding: var(--space-3);
+}
+
+.host-monitor-view[data-beside="true"] .host-monitor-detail {
+  container: host-monitor / inline-size;
+  position: sticky;
+  top: var(--host-monitor-top, 96px);
+  box-sizing: border-box;
+  flex: 0 0 440px;
+  align-self: flex-start;
+  height: calc(var(--host-monitor-height, 100vh) - var(--host-monitor-top, 96px) - 1px);
+  padding: var(--space-3);
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  border-left: 1px solid var(--border);
+}
+
+/* Nothing stays on top inside it. */
+.host-monitor-view[data-beside="true"] .host-monitor-detail > * {
+  --host-monitor-top: var(--space-3);
+}
+
+/* The way out keeps its corner beside a long title. */
+.host-monitor-view[data-beside="true"] .host-monitor-detail-head {
+  flex-wrap: nowrap;
+}
+
+/* What leads to the detail that is open beside it: a frame, and a name in strong text with a
+   thicker line, so that no colour is needed to find it. */
+:is(.host-monitor-overview-head, .host-monitor-overview-card, .host-monitor-overview-last, .host-monitor-run-segment, .host-monitor-run-details, .host-monitor-tile-details, .host-monitor-holder-open)[aria-current="true"] {
+  box-shadow: inset 0 0 0 2px var(--text);
+}
+
+:is(.host-monitor-lead, .host-monitor-compared-open)[aria-current="true"] {
+  font-weight: var(--weight-strong);
+  text-decoration-color: currentColor;
+  text-decoration-thickness: 2px;
 }
 /* ===== end HOST MONITOR details ===== */
 

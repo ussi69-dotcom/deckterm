@@ -33,10 +33,12 @@
 // first on Measuring (docs/plans/2026-12-26-host-monitor-slot-design.md): who has reserved
 // the cards. Nothing more is asked for; its words come from web/host-monitor-slot.js.
 //
-// A run and a card have a detail each (docs/plans/2026-12-24-host-monitor-details-design.md),
-// which takes the place of the tab's content. What is shown, with the range and the choice of
-// cards, is a place: the page keeps it in its address, tells it to open() or goTo(), and is
-// told by onPlace() when a person changed it here, or when it cannot be shown as it was named.
+// A run and a card have a detail each (docs/plans/2026-12-24-host-monitor-details-design.md).
+// Where the Monitor is wide enough it stands beside the tab's content, which goes on as without
+// it; else it covers the content, which then asks for nothing (covered()). What is shown, with
+// the range and the choice of cards, is a place: the page keeps it in its address, tells it to
+// open() or goTo(), and is told by onPlace() when a person changed it here, or when it cannot be
+// shown as it was named.
 // What the Monitor itself reads on the server is such a place too, of the kind "reads"
 // (docs/plans/2026-12-24-host-monitor-reads-design.md), and a run's detail has a section of
 // what was read meanwhile. Both are asked for only while they are open, and only from a server
@@ -88,6 +90,9 @@
   const REVEAL_MARGIN_PX = 12;
   // How long the panel a toolbar figure led to stays outlined.
   const CALLED_MS = 1600;
+  // From this width of the Monitor on, its scrollbar included, a detail has room beside the
+  // tab's content. The style sheet goes by data-beside, which follows from it.
+  const BESIDE_FROM_PX = 1100;
 
   const REFUSED_TEXT = "The Monitor is not available for this sign-in.";
   const OFF_TEXT = "The host monitor is off on this server.";
@@ -259,7 +264,8 @@
     return { send, drop, busy: () => current !== null };
   }
 
-  //   root: an empty element that gives the view its size;
+  //   root: an empty element that gives the view its size; its clientWidth says whether a
+  //   detail has room beside the tab's content. While that is not known it has none;
   //   fetchSummary({ signal }), fetchHistory(keys, rangeS, { signal }),
   //   postQuiet(quiet): answers as fetch() gives them;
   //   fetchHistorySpan(keys, fromS, toS, { signal }): the same for the history between two
@@ -284,13 +290,17 @@
   //   onState(line): the state line changed ({ kind, text, demo, error };
   //   kind "ended": this person or this server has no Monitor);
   //   onPlace(place, { added }): a person went to another place in the view: a tab, a
-  //   range, a choice of cards (added: false) or a detail that opens (added: true). Also
+  //   range, a choice of cards (added: false) or a detail that opens (added: true, but false
+  //   for one that takes the place of the one beside the tab's content). Also
   //   with added: false, and by nobody's doing, the place that is really shown: when a run
   //   turned out to have another reference, and when the place that was asked for names a
   //   card that is not here or a tab that is not offered (any more). The page writes that
   //   into its address in place of what is there, and does not answer it with goTo().
   //   place is what HostMonitorDetail.parseAddress() gives: { tab, detail, rangeS, mode };
-  //   onBack(): "Back" or Escape in a detail. The page answers with goTo(place).
+  //   onBack({ closes, keeps }): "Back", "Close" or Escape in a detail. The page answers with
+  //   goTo(place). closes: every open detail is left at once, else one step. keeps: the tab,
+  //   the range and the choice of cards stay as they are now, as they could be changed beside
+  //   the detail; else they are those of the step before, and none of them could be.
   function createHostMonitorView({
     root,
     fetchSummary,
@@ -400,9 +410,12 @@
       runsAskedRangeS: undefined,
       // When the newest answer came, and the timer for the moment it gets old.
       runsAnsweredAtMs: undefined,
-      // The detail in place of the tab's content: { kind: "run", ref }, { kind: "card",
-      // index }, { kind: "reads" } or null. And where the open details were opened from, the tab first: each
-      // { place, scrollTop, row }, by the names of nameOf() and the key of the pressed row.
+      // Whether a detail has room beside the tab's content (BESIDE_FROM_PX).
+      isWide: false,
+      // The open detail, beside the tab's content or in its place: { kind: "run", ref },
+      // { kind: "card", index }, { kind: "service", name }, { kind: "reads" } or null. And where
+      // the open details were opened from, the tab first: each { place, scrollTop, row }, by the
+      // names of nameOf() and the key of the pressed row.
       detail: undefined,
       trail: undefined,
       // What is still to be restored in the open detail, { scrollTop, row } as in trail, while
@@ -638,6 +651,7 @@
     }
 
     function reset() {
+      view.isWide = false;
       view.detail = null;
       view.trail = [];
       view.unrestored = null;
@@ -711,15 +725,27 @@
     const cards = () => [...view.seen.keys()].sort((a, b) => a - b);
     const groupsPanel = () => data.GROUP_PANELS[view.groupChoice];
     const hasCard = (mode) => typeof mode !== "number" || view.seen.has(mode);
+    // Does this detail stand in place of the tab's content? What the Monitor reads has wide
+    // tables and does so at every width.
+    const covers = (detail, wide = view.isWide) => detail !== null && (!wide || detail.kind === "reads");
+    // Whether the open one does: the tab's content is hidden then, shows nothing and asks for
+    // nothing. And whether it stands beside the content instead, which goes on as without it.
+    const covered = () => covers(view.detail);
+    const isBeside = () => view.detail !== null && !covered();
+    // What scrolls the open detail.
+    const detailScroller = () => (isBeside() ? view.ui.detail.el : view.ui.view);
     // The tabs there are now, what is asked for what is shown, and whether a part is
-    // shown. The tab under a detail shows nothing and asks for nothing; what the Monitor
-    // reads is asked for by itself (readsDue).
+    // shown. What the Monitor reads is asked for by itself (readsDue).
     const offered = () => tabs.tabsFor(offeredBy(), { tellsRuns: !view.noRuns });
     // Services that this page cannot ask for are none.
     const offeredBy = () => (view.noServices && view.summary?.services !== undefined ? { ...view.summary, services: undefined } : view.summary);
-    const asks = () =>
-      view.detail === null ? tabs.asksOf(view.tab) : { history: false, runs: view.detail.kind !== "reads", events: view.detail.kind === "card", energy: false };
-    const isHere = (series) => view.detail === null && tabs.tabOf(series) === view.tab;
+    const asks = () => {
+      const ofTab = tabs.asksOf(covered() ? null : view.tab);
+      if (view.detail === null) return ofTab;
+      const { kind } = view.detail;
+      return { ...ofTab, runs: ofTab.runs || kind !== "reads", events: ofTab.events || kind === "card" };
+    };
+    const isHere = (series) => !covered() && tabs.tabOf(series) === view.tab;
     const panelsHere = () => [...view.ui.panels.values()].filter(({ panel }) => isHere(panel.series));
     const keysNow = () =>
       data.keysFor({
@@ -1030,7 +1056,7 @@
     // While the host pauses the Server tab names what is not read, of which a server can have
     // parts switched off. One answer is enough for that: it stays so until the server starts anew.
     const lacksReads = () =>
-      view.readsKnown === null && view.detail === null && view.tab === "server" && data.hostPauses(view.summary) && tellsReads() && !isHidden();
+      view.readsKnown === null && !covered() && view.tab === "server" && data.hostPauses(view.summary) && tellsReads() && !isHidden();
     function readsDue() {
       if (!(showsReads() || lacksReads()) || readsRequest.busy()) return false;
       return view.readsNow === null || now() - view.readsNow.askedAtMs >= READS_EVERY_MS - TIMER_SLACK_MS;
@@ -1385,9 +1411,9 @@
     }
 
     // What the shown tab had when it was left; a tab without charts has nothing, and
-    // neither has a detail.
+    // neither has one that a detail covers.
     function takeHistory() {
-      if (view.detail !== null) return;
+      if (covered()) return;
       const kept = view.keptHistories.get(view.tab);
       if (!kept) return;
       ({
@@ -1700,7 +1726,10 @@
       };
       for (const [id, panel] of view.ui.tabPanels) panel.append(...parts[id]);
       const content = element("div", "content");
-      content.append(...view.ui.tabPanels.values(), view.buildDetail());
+      // The shown tab's part of it: what a detail stands beside.
+      view.ui.tabContent = element("div", "tab-content");
+      view.ui.tabContent.append(...view.ui.tabPanels.values());
+      content.append(view.ui.tabContent, view.buildDetail());
       view.ui.view.append(view.ui.bar, content);
       drawTabs();
       view.ui.view.addEventListener("keydown", onKeydown);
@@ -1780,18 +1809,21 @@
     }
 
     // Which tabs there are, which of them is shown, and what the bar has for it. A detail
-    // takes the place of the chosen tab's panel and of the controls.
+    // that covers the chosen tab's panel takes the place of the controls too.
     function drawTabs() {
       const ids = offered();
+      const isCovered = covered();
       for (const [id, el] of view.ui.tabButtons) {
         el.hidden = !ids.includes(id);
         el.setAttribute("aria-selected", String(id === view.tab));
         el.tabIndex = id === view.tab ? 0 : -1;
       }
-      for (const [id, el] of view.ui.tabPanels) el.hidden = id !== view.tab || view.detail !== null;
+      for (const [id, el] of view.ui.tabPanels) el.hidden = id !== view.tab || isCovered;
+      view.ui.tabContent.hidden = isCovered;
       view.ui.detail.el.hidden = view.detail === null;
       view.ui.view.dataset.tab = view.tab;
-      view.ui.controls.hidden = view.detail !== null;
+      view.ui.view.dataset.beside = String(isBeside());
+      view.ui.controls.hidden = isCovered;
       view.ui.mode.hidden = view.ui.view.dataset.cards === "none" || !MODE_TABS.includes(view.tab);
       view.ui.resolution.hidden = !asks().history;
       view.ui.time.hidden = !asks().history;
@@ -1867,9 +1899,13 @@
     // How much of the view what stays on top covers: the line, the tabs and the controls.
     const topHeight = () => view.ui.bar.offsetHeight;
 
-    // Tells the style sheet the height it cannot know: where what is scrolled to must end.
+    // Tells the style sheet the heights it cannot know: where what is scrolled to must end,
+    // and that of the whole view, below whose top a detail beside the content fills the rest.
     function measureTop() {
-      if (view.ui) view.ui.view.style.setProperty("--host-monitor-top", `${topHeight()}px`);
+      if (!view.ui) return;
+      const { style, clientHeight } = view.ui.view;
+      style.setProperty("--host-monitor-top", `${topHeight()}px`);
+      style.setProperty("--host-monitor-height", `${clientHeight}px`);
     }
 
     // From a sentence to the part it is about, and the keyboard with it: to the
@@ -2038,73 +2074,117 @@
     }
 
     // What the Monitor reads is one place, without a reference or a position.
-    const nameOf = (tab, detail) => (detail === null ? tab : `${detail.kind} ${detail.ref ?? detail.index ?? detail.name ?? ""}`);
+    const nameOfDetail = ({ kind, ref, index, name }) => `${kind} ${ref ?? index ?? name ?? ""}`;
+    const nameOf = (tab, detail) => (detail === null ? tab : nameOfDetail(detail));
 
     // Shows one tab or detail in place of the other, with what it needs: at once what is
-    // due, and nothing for the one that is left. Says whether it did.
+    // due, and nothing for the one that is left. What stays in view goes on as it is: the tab's
+    // content while a detail opens or closes beside it, and that detail while the tab beside it
+    // changes. Says whether the tab's content was filled anew, or covered.
     //   pressed: the row that opens the detail; without it the way can lead back.
     //   focus: a detail that opens takes the keyboard from wherever it is on the page.
-    function showPlace({ tab, detail = null }, { pressed = null, focus = false } = {}) {
+    //   instead: the detail takes the place of the one beside the content, also on the way back.
+    //   wide: whether a detail has room beside the content from now on.
+    function showPlace({ tab, detail = null }, { pressed = null, focus = false, instead = false, wide = view.isWide } = {}) {
       const [from, to] = [nameOf(view.tab, view.detail), nameOf(tab, detail)];
-      if (from === to) {
+      const turns = from !== to;
+      const [wasCovered, wasBeside, willCover] = [covered(), isBeside(), covers(detail, wide)];
+      const contentStays = tab === view.tab && !wasCovered && !willCover;
+      if (!turns && wasCovered && willCover) {
         if (tab !== view.tab) changeUnder(tab);
         return false;
       }
+      if (!turns && contentStays) return false;
       const held = doc.activeElement;
       const nowhere = !held || held === doc.body;
       const inDetail = view.ui.detail.el.contains(held);
       const closes = view.detail !== null && detail === null;
       const ofCard = view.detail?.kind === "card";
       // Of a tab with an enlarged chart the place that it had without it.
-      const { scrollTop } = view.enlarged === null ? view.ui.view : view.ui;
-      leavePointers();
-      keepHistory();
-      const origin = takeOrigin(to, { tab, detail, back: pressed === null });
-      // A detail that is left before it was whole hands on what it had still to restore.
-      const left = view.unrestored ?? { scrollTop, row: view.rowOf(pressed ?? held) };
-      if (!origin && detail !== null && tab === view.tab) view.trail.push({ place: from, ...left });
-      view.unrestored = null;
-      view.tab = tab;
-      view.detail = detail;
-      dropOne();
-      dropSpans();
-      dropReads();
-      servicePoll.drop();
-      listPoll.rest();
-      // A look that is open is lost; an action under way is told where it was pressed.
-      view.turnPress(detail?.kind === "service" ? detail.name : null);
-      view.endDetailCharts();
-      if (ofCard && !asks().events) dropEvents();
-      takeHistory();
-      view.calledSeries = null;
-      view.calledTop = null;
-      if (view.enlarged !== null) view.setEnlarged(null, { focus: false });
+      const { scrollTop: viewTop } = view.enlarged === null ? view.ui.view : view.ui;
+      const scrollTop = wasBeside ? view.ui.detail.el.scrollTop : viewTop;
+      if (!contentStays) {
+        leavePointers();
+        keepHistory();
+      }
+      // Once a detail covers the content, the way out of it leads to where that was scrolled to.
+      if (wasBeside && willCover && tab === view.tab) wayToTab().scrollTop = viewTop;
+      let origin = null;
+      if (turns) {
+        origin = takeOrigin(to, { tab, detail, back: pressed === null });
+        // A detail that is left before it was whole hands on what it had still to restore. What
+        // is held beside it is none of its rows.
+        const left = view.unrestored ?? { scrollTop, row: view.rowOf(pressed ?? (wasBeside && !inDetail ? null : held)) };
+        if (!origin && detail !== null && tab === view.tab && !instead) view.trail.push({ place: from, ...left });
+        view.unrestored = null;
+      } else if (tab !== view.tab) {
+        // The details behind the open one stay, and lead back to it over the new tab.
+        view.trail = view.trail.filter(({ place }) => place !== view.tab);
+      }
+      Object.assign(view, { tab, detail, isWide: wide });
+      if (turns) {
+        dropOne();
+        dropSpans();
+        dropReads();
+        servicePoll.drop();
+        // A look that is open is lost; an action under way is told where it was pressed.
+        view.turnPress(detail?.kind === "service" ? detail.name : null);
+        view.endDetailCharts();
+        if (ofCard && !asks().events) dropEvents();
+      }
+      if (!contentStays) {
+        listPoll.rest();
+        takeHistory();
+        view.calledSeries = null;
+        view.calledTop = null;
+        if (view.enlarged !== null) view.setEnlarged(null, { focus: false });
+      }
       drawTabs();
       drawEmpties();
-      if (detail !== null) {
+      view.drawWayOut(closesAtOnce());
+      if (turns && detail !== null) {
         view.resetDetail();
         view.drawDetail();
       }
       // The way back to a detail whose run is not here yet: drawDetail restores the rest.
       const early = origin !== null && detail !== null && !view.detailIsWhole();
       if (early) view.unrestored = { scrollTop: origin.scrollTop, row: nowhere || inDetail ? origin.row : null };
-      view.ui.view.scrollTop = early ? 0 : (origin?.scrollTop ?? 0);
-      if (detail !== null && !origin) {
+      if (!contentStays && !willCover) view.ui.view.scrollTop = (detail === null ? origin : wayFromTab())?.scrollTop ?? 0;
+      if (detail !== null) detailScroller().scrollTop = !turns ? scrollTop : early ? 0 : (origin?.scrollTop ?? 0);
+      if (turns && detail !== null && !origin) {
         // What was held in another detail is not in the page any more.
         if (pressed || focus || nowhere || inDetail || view.ui.view.contains(held)) view.focusDetail();
       } else if (closes || origin) {
-        // Who is in the bar, or not in the Monitor at all, stays there.
+        // Who is in the bar, in the tab beside the detail, or not in the Monitor at all, stays there.
         if ((nowhere || inDetail) && !view.focusRow(origin?.row ?? null)) (detail === null ? focusTab : view.focusDetail)();
       } else keepKeyboard(held);
       revealTab();
       measureTop();
-      // Built or left while hidden, a chart has no width.
-      for (const { chart } of panelsHere()) chart.resize();
-      fillTab();
+      // Built or left while hidden, a chart has no width; beside a detail it has another one.
+      if (!contentStays || wasBeside !== isBeside()) {
+        for (const { chart } of panelsHere()) chart.resize();
+      }
+      if (!contentStays) fillTab();
+      if (isBeside()) fillDetail();
       askReadsWhenDue();
       askServicesWhenDue();
-      return true;
+      view.markLeads();
+      return !contentStays;
     }
+
+    // Where the tab was left for the first of the open details, or undefined: an address
+    // opened that one, or the tab has changed beside it.
+    const wayFromTab = () => view.trail.find(({ place }) => place === view.tab);
+
+    // The same, and made where there is none.
+    function wayToTab() {
+      if (!wayFromTab()) view.trail.unshift({ place: view.tab, scrollTop: 0, row: null });
+      return wayFromTab();
+    }
+
+    // Beside the tab's content a detail with no other one behind it is closed, and not left for
+    // the step before.
+    const closesAtOnce = () => isBeside() && view.trail.every(({ place }) => place === view.tab);
 
     // Where the detail that is left was opened from, when the way leads back there; the
     // details that were opened after it are forgotten. A detail that is opened anew is
@@ -2133,18 +2213,20 @@
       revealTab();
     }
 
-    // A person goes to a tab, out of a detail too.
+    // A person goes to a tab, out of a detail too. One beside the tab's content stays where the
+    // next tab has rows of its kind.
     function show(tab) {
-      byPerson(() => showPlace({ tab }));
+      const stays = isBeside() && (tab === view.tab || tabs.keepsDetail(tab, view.detail.kind));
+      byPerson(() => showPlace({ tab, detail: stays ? view.detail : null }));
     }
 
     function showTab(id) {
       if (view.ui && offered().includes(id)) show(id);
     }
 
-    // The chosen tab leads out of a detail as "Back" does.
+    // The chosen tab leads out of a detail that covers it as "Back" does.
     function pressTab(id) {
-      if (view.detail !== null && id === view.tab) {
+      if (covered() && id === view.tab) {
         goBack();
         return;
       }
@@ -2152,31 +2234,34 @@
       focusTab();
     }
 
-    // el: the row or button that leads there.
+    // el: the row or button that leads there; while that detail is open already, to its
+    // beginning. Pressed in the tab beside an open one, the detail takes that one's place, and
+    // closing it gives the keyboard to el.
     function openDetail(detail, el) {
-      byPerson(() => showPlace({ tab: view.tab, detail }, { pressed: el }), { added: true });
-    }
-
-    // From el to what the Monitor reads; while that is shown already, to its beginning.
-    function openReads(el) {
-      if (view.detail?.kind !== "reads") {
-        openDetail({ kind: "reads" }, el);
+      const instead = isBeside() && !covers(detail) && !view.ui.detail.el.contains(el);
+      if (instead && closesAtOnce()) wayToTab().row = view.rowOf(el);
+      if (view.detail !== null && nameOf(view.tab, view.detail) === nameOf(view.tab, detail)) {
+        detailScroller().scrollTop = 0;
+        view.focusDetail();
         return;
       }
-      view.ui.view.scrollTop = 0;
-      view.focusDetail();
+      byPerson(() => showPlace({ tab: view.tab, detail }, { pressed: el, instead }), { added: !instead });
     }
+
+    // From el to what the Monitor reads.
+    const openReads = (el) => openDetail({ kind: "reads" }, el);
 
     // Out of a detail: the page knows the step before and answers with goTo().
     function goBack() {
-      if (onBack) onBack();
-      else show(view.tab);
+      if (onBack) onBack({ closes: closesAtOnce(), keeps: isBeside() });
+      else byPerson(() => showPlace({ tab: view.tab }));
     }
 
     // The detail's run has another reference than the one it was asked for with.
     function renameDetail(ref) {
       view.detail = { kind: "run", ref };
       view.oneAskedRef = ref;
+      view.markLeads();
       tellPlace();
     }
 
@@ -2250,6 +2335,19 @@
       }
       if (energyDue()) void askEnergy();
       if (runsDue()) void askRuns();
+    }
+
+    // The same for a detail beside the tab's content, which goes on asking for its own alone.
+    function fillDetail() {
+      if (view.summary === null) return;
+      if (isHidden()) {
+        // What asks for the history asks for these too.
+        view.historyAskedAtMs = -Infinity;
+        return;
+      }
+      if (eventsDue()) void askEvents();
+      if (runsDue()) void askRuns();
+      if (oneDue()) void askOne();
     }
 
     // Nothing says that the pointer left a part that is hidden now, a chart as little as a
@@ -2425,6 +2523,7 @@
           const first = home ?? place?.tab;
           if (offered().includes(first)) view.tab = first;
           build();
+          fitWidth();
           drawModes();
           drawReading();
           view.drawWaiting();
@@ -2436,8 +2535,8 @@
         showTab(home);
         if (series) focusSeries(series);
       });
-      // The page takes it that this tab is shown now.
-      if (home && !offered().includes(home)) tellPlace();
+      // The page takes it that this tab is shown now, without a detail.
+      if (home && (!offered().includes(home) || view.detail !== null)) tellPlace();
     }
 
     // The page is seen again: asks at once for what a tick would ask for.
@@ -2450,6 +2549,22 @@
       root.replaceChildren();
     }
 
+    // Whether a detail has room beside the tab's content; an open one stays open when that
+    // changes. A width that is not known, as that of a page that is not shown, changes nothing.
+    function fitWidth() {
+      const { clientWidth } = root;
+      if (!(clientWidth > 0)) return;
+      const wide = clientWidth >= BESIDE_FROM_PX;
+      if (view.detail !== null) showPlace({ tab: view.tab, detail: view.detail }, { wide });
+      view.isWide = wide;
+    }
+
+    // The page's word that the Monitor has another size.
+    function fit() {
+      if (view.ui) fitWidth();
+      resize();
+    }
+
     function resize() {
       if (view.ui) revealTab();
       measureTop();
@@ -2460,13 +2575,13 @@
     // Those of this file that the parts call.
     share({
       cards, groupsPanel, offered, asks, isHere, panelsHere, keysNow, looksNow, askHistory, energyDue, askEnergy,
-      eventsHoldForMs, runsHoldForMs, runsTold, runsComing, oneRange, keepKeyboard, focusTab, drawEmpty,
+      isBeside, detailScroller, eventsHoldForMs, runsHoldForMs, runsTold, runsComing, oneRange, keepKeyboard, focusTab, drawEmpty,
       drawEmpties, openPlace, drawPlaces, focusRange, drawValues, drawControls, setMode, showTab,
-      byPerson, askSpans, tellsReads, tellsRunReads, runReadsFor, askReadsWhenDue, askRunReads, openDetail,
+      byPerson, nameOfDetail, askSpans, tellsReads, tellsRunReads, runReadsFor, askReadsWhenDue, askRunReads, openDetail,
       renameDetail, goBack, placeOf, resize, moment, passedSince, serverNow, tellsServices, askServiceNow: servicePoll.askNow,
     });
 
-    return { open, close, resize, focusSeries, goTo: (place) => goTo(place), showTab, wake };
+    return { open, close, resize: fit, focusSeries, goTo: (place) => goTo(place), showTab, wake };
   }
 
   const HostMonitorView = { createHostMonitorView };
