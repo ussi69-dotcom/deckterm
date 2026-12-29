@@ -1406,7 +1406,7 @@ test.describe("the Monitor", () => {
       await expect(surface(page).locator(".host-monitor-holders")).toBeHidden();
     });
 
-    test("the runs stand on a lane per card, and the ended ones in a list behind a line", async ({ page }) => {
+    test("the runs stand on a lane per card, and the ended ones in a list that its line closes", async ({ page }) => {
       runs = exampleRuns;
       await open(page);
       await figure(page, "gpus.util").click();
@@ -1438,9 +1438,12 @@ test.describe("the Monitor", () => {
       expect(share(second.x)).toBeLessThan(0.47);
       expect(share(second.x + second.width)).toBeGreaterThan(0.99);
 
-      // The list is closed until its line is pressed.
+      // The list is open until its line is pressed.
       const line = band.getByRole("button", { name: "Run history (2)" });
       const table = surface(page).getByRole("table", { name: "Run history" });
+      await expect(line).toHaveAttribute("aria-expanded", "true");
+      await expect(table).toBeVisible();
+      await line.click();
       await expect(line).toHaveAttribute("aria-expanded", "false");
       await expect(table).toBeHidden();
       await line.click();
@@ -1493,6 +1496,9 @@ test.describe("the Monitor", () => {
         band.locator(".host-monitor-run-track").nth(card).locator(".host-monitor-run-segment").nth(place);
       await expect(band.locator(".host-monitor-run-segment")).toHaveCount(5);
       await expect(band.locator('.host-monitor-run-segment[tabindex="0"]')).toHaveCount(1);
+      await band.locator(".host-monitor-runs-toggle").click();
+      // Nothing under the pointer once the list is open again.
+      await page.mouse.move(0, 0);
       await segment(0).focus();
       await page.keyboard.press("ArrowDown");
       await expect(segment(1)).toBeFocused();
@@ -1539,7 +1545,6 @@ test.describe("the Monitor", () => {
       await showTab(page, "Runs");
       const band = surface(page).locator(".host-monitor-runs");
       await expect(band.locator(".host-monitor-run-text")).toContainText("runs that share a card are each told the whole card's.");
-      await band.locator(".host-monitor-runs-toggle").click();
       const table = surface(page).getByRole("table", { name: "Run history" });
       await expect(table.getByRole("columnheader")).toHaveText([
         "Run", "Model", "Cards", "Started", "Ended", "Duration", "Most memory", "Busy", "Energy",
@@ -1700,7 +1705,6 @@ test.describe("the Monitor", () => {
       test("the list of runs shows a run's label, and its title all its record says", async ({ page }) => {
         runs = exampleRecorded();
         await openComparison(page);
-        await surface(page).getByRole("button", { name: "Run history (5)" }).click();
         const rows = surface(page).locator(".host-monitor-earlier-run");
         await expect(rows.locator('[data-part="who"]')).toHaveText(["16-02 · vLLM", "32-02 · vLLM", "16-01 · vLLM", "32-01 · vLLM", "warm-up · vLLM"]);
         await expect(rows.first()).toHaveAttribute("title", /Its own record: 16-02; batch-size 16 \(reference\); it counts; tokens per s 404, first token s 0\.4\./);
@@ -1785,7 +1789,6 @@ test.describe("the Monitor", () => {
         const answered = exampleMissed();
         runs = (rangeS) => ({ ...answered(rangeS), recordedTruncated: true });
         await openComparison(page, "Compare configurations (4)");
-        await surface(page).getByRole("button", { name: "Run history (8+)" }).click();
         const CUT = "Not every run known from its record only is shown: choose a shorter range.";
         const note = surface(page).locator(".host-monitor-earlier-note");
         await expect(note).toHaveText(CUT);
@@ -1806,7 +1809,6 @@ test.describe("the Monitor", () => {
         await expect(compare(page).getByRole("columnheader", { name: "Steady part" })).toBeVisible();
         await expect(compare(page).getByRole("columnheader", { name: "Label" })).toHaveCount(0);
         await expect(compare(page)).toContainText("Other flags, environment variables, the engine's version and the load are not seen");
-        await surface(page).getByRole("button", { name: "Run history (10)" }).click();
         await expect(surface(page).locator('.host-monitor-earlier-run [data-part="who"]').first()).toHaveText("vLLM");
       });
 
@@ -1863,7 +1865,6 @@ test.describe("the Monitor", () => {
       await open(page);
       await figure(page, "gpus.util").click();
       await showTab(page, "Runs");
-      await surface(page).locator(".host-monitor-runs-toggle").click();
       const table = surface(page).getByRole("table", { name: "Run history" });
       await expect(table.getByRole("columnheader")).toHaveCount(7);
       await expect(surface(page).locator(".host-monitor-run-text")).not.toContainText("whole card's");
@@ -1955,7 +1956,6 @@ test.describe("the Monitor", () => {
           const before = summaries;
           await expect.poll(() => summaries).toBeGreaterThan(before + 3);
           await showTab(page, "Runs");
-          await surface(page).locator(".host-monitor-runs-toggle").click();
           const table = surface(page).getByRole("table", { name: "Run history" });
           await expect(table.getByRole("columnheader", { name: "Tokens/s" })).toHaveCount(0);
           await showTab(page, "Overview");
@@ -1979,7 +1979,6 @@ test.describe("the Monitor", () => {
         await open(page);
         await figure(page, "gpus.util").click();
         await showTab(page, "Runs");
-        await surface(page).locator(".host-monitor-runs-toggle").click();
         const table = surface(page).getByRole("table", { name: "Run history" });
         await expect(table.getByRole("columnheader").last()).toHaveText("Tokens/s");
         const rows = surface(page).locator(".host-monitor-earlier-run");
@@ -3665,7 +3664,6 @@ test.describe("the Monitor", () => {
       await open(page);
       await openMonitor(page);
       await showTab(page, "Runs");
-      await surface(page).locator(".host-monitor-runs-toggle").click();
       const models = surface(page).locator('.host-monitor-earlier-run [data-part="model"]');
       await expect(models).toHaveText(["example-org/example-model-70b", "example-org/example-model-70b"]);
 
@@ -3808,10 +3806,7 @@ test.describe("the Monitor", () => {
           under: "Runs",
           title: RUN_TITLE,
           address: { monitor: "run", run: refFor("c:first") },
-          go: async (page) => {
-            await showTab(page, "Runs");
-            await surface(page).getByRole("button", { name: "Run history (2)" }).click();
-          },
+          go: (page) => showTab(page, "Runs"),
           row: (page) => earlierRuns(page).first().getByRole("button", { name: "vLLM", exact: true }),
         },
         {
@@ -3877,7 +3872,6 @@ test.describe("the Monitor", () => {
         await openMonitor(page);
         await showTab(page, "Runs");
         await chooseRange(page, "6 h");
-        await surface(page).getByRole("button", { name: "Run history (8)" }).click();
         await expect(earlierRuns(page)).toHaveCount(8);
 
         const inOrder = ["Result", "Valid or not, and why", "What was varied", "Against the reference", "Its cards", "Over its time"];
@@ -3973,7 +3967,6 @@ test.describe("the Monitor", () => {
         await showTab(page, "Runs");
         await chooseRange(page, "6 h");
         await surface(page).getByRole("button", { name: "Compare configurations (2)" }).click();
-        await surface(page).getByRole("button", { name: "Run history (10)" }).click();
         await expect(earlierRuns(page)).toHaveCount(10);
         const row = earlierRuns(page).last().getByRole("button");
         await scrollToEnd(page);
@@ -4096,7 +4089,6 @@ test.describe("the Monitor", () => {
         await expect(surface(page).getByRole("radio", { name: "1 h", exact: true })).toBeChecked();
         expect(addressOf(page)).toEqual(onTab);
 
-        await surface(page).getByRole("button", { name: "Run history (2)" }).click();
         await earlierRuns(page).first().getByRole("button").click();
         const onDetail = { example: "1", monitor: "run", run: refFor("c:first"), from: "runs", range: "3600" };
         await expectDetail(page, "Runs", RUN_TITLE, onDetail);
@@ -4928,7 +4920,6 @@ test.describe("the Monitor", () => {
       await showTab(page, "Runs");
       const lanes = tabPanel(page, "Runs").locator(".host-monitor-run-track");
       await expect(lanes).toHaveCount(4);
-      await surface(page).locator(".host-monitor-runs-toggle").tap();
       await expect(surface(page).locator(".host-monitor-earlier-run").first()).toBeVisible();
       const inner = await tabPanel(page, "Runs")
         .locator(".host-monitor-earlier-run, .host-monitor-run-track")
@@ -5133,7 +5124,6 @@ test.describe("the Monitor", () => {
       await expect(cards).toHaveCount(2);
       await cards.nth(1).getByRole("button").tap();
       await expect(compare.locator('.host-monitor-compared-run [data-part="label"]')).toHaveCount(3);
-      await surface(page).getByRole("button", { name: "Run history (5)" }).tap();
       const right = await surface(page)
         .locator(
           ".host-monitor-compare-choice, .host-monitor-compare-model-name, .host-monitor-compare-row > *, .host-monitor-compared-run > *, .host-monitor-compare-sentence, .host-monitor-earlier-run > *",
