@@ -1552,7 +1552,7 @@ describe("what a run used", () => {
   test("the figures of a row, each with its unit, and all of them in its text", () => {
     expect(row(usage())).toMatchObject({ busy: "87%", energy: "192 Wh", power: "640 W", hottest: "78 °C", covered: "" });
     expect(row(usage()).text).toEndWith(
-      "for 6 min. Its cards: busy 87% on average, 192 Wh, mean power 640 W, hottest 78 °C.",
+      "for 6 min. Its cards: busy 87% on average, 192 Wh, average power 640 W, hottest 78 °C.",
     );
   });
 
@@ -1568,14 +1568,14 @@ describe("what a run used", () => {
     expect(row(null).text).toEndWith("for 6 min. Its cards: n/a.");
     const none = usage({ utilPercent: null, powerW: null, energyWh: null, hottestC: null, coveredS: 0 });
     expect(row(none)).toMatchObject({ ...nothing, covered: "none of 18 min" });
-    expect(row(none).text).toContain("Its cards: busy n/a, energy n/a, mean power n/a, hottest n/a.");
+    expect(row(none).text).toContain("Its cards: busy n/a, energy n/a, average power n/a, hottest n/a.");
     expect(row(usage({ utilPercent: 0 })).busy).toBe("0%");
   });
 
   test("less than nine tenths covered: at least that much, and how much the figures cover", () => {
     const partly = row(usage({ coveredS: 540, lengthS: 780 }));
     expect(partly).toMatchObject({ busy: "87%", energy: "at least 192 Wh", covered: "9 of 13 min" });
-    expect(partly.text).toEndWith("at least 192 Wh, mean power 640 W, hottest 78 °C. Figures for 9 of 13 min.");
+    expect(partly.text).toEndWith("at least 192 Wh, average power 640 W, hottest 78 °C. Figures for 9 of 13 min.");
     const covered = (coveredS, lengthS) => row(usage({ coveredS, lengthS })).covered;
     expect(covered(900, 1000)).toBe("");
     expect(covered(899, 1000)).toBe("14 of 16 min");
@@ -1649,7 +1649,7 @@ describe("what a holder has used so far", () => {
     expect(used.get("c:one")).toEqual({
       busy: "87%",
       energy: "192 Wh",
-      text: "Its cards so far: busy 87% on average, 192 Wh, mean power 640 W, hottest 78 °C.",
+      text: "Its cards so far: busy 87% on average, 192 Wh, average power 640 W, hottest 78 °C.",
     });
     // A holder newer than the answer.
     expect(used.get("p:two")).toEqual({ busy: "n/a", energy: "n/a", text: "" });
@@ -2974,15 +2974,15 @@ describe("what needs a look", () => {
   const watching = (concerns, overrides = {}) => summary({ watch: { atMs: AT_S * 1000, concerns }, ...overrides });
 
   test("the line for none, one and several; the oldest first, as the server has them", () => {
-    expect(watchLine(watching([]))).toEqual({ text: "Nothing needs a look", items: [] });
+    expect(watchLine(watching([]))).toEqual({ text: "No alerts", items: [] });
     const gone = concern("card-gone", { card: 1 }, null, { beganAtS: AT_S - 180 });
     expect(watchLine(watching([gone]))).toEqual({
-      text: "1 thing needs a look",
+      text: "1 alert",
       items: [{ id: "card-gone", text: "GPU 1 is gone · for 3 min", panel: CARDS_PLACE }],
     });
     const silent = concern("reader-silent", {}, null, { beganAtS: AT_S - 40 });
     expect(watchLine(watching([gone, silent]))).toMatchObject({
-      text: "2 things need a look",
+      text: "2 alerts",
       items: [{}, { text: "The cards' reader is silent · for 40 s" }],
     });
   });
@@ -3089,7 +3089,7 @@ describe("what needs a look", () => {
 
     test("on top it leads to the part with the services, and says for how long", () => {
       expect(watchLine(watching([down("instance", "host-restarted")]))).toEqual({
-        text: "1 thing needs a look",
+        text: "1 alert",
         items: [{ id: "service-down", text: `${ANEW} · for 4 min`, panel: SERVICES_PLACE }],
       });
     });
@@ -3219,11 +3219,11 @@ describe("what needs a look", () => {
     test("every kind in the words of the past, with the reason, and no length that would stand still", () => {
       for (const [paused, clause, began] of CLAUSES) {
         const { text, items } = watchLine(held(paused, concerns));
-        expect(text).toBe(`13 things needed a look ${began}`);
+        expect(text).toBe(`13 alerts ${began}`);
         expect(items.map((item) => item.text)).toEqual(OPEN.map(([, , , past]) => `${past} · ${clause}`));
         expect(items[0]).toMatchObject({ id: "card-hot", panel: CARDS_PLACE });
       }
-      expect(watchLine(held(PRESENT, concerns.slice(0, 1))).text).toBe("1 thing needed a look when the host paused");
+      expect(watchLine(held(PRESENT, concerns.slice(0, 1))).text).toBe("1 alert when the host paused");
     });
 
     test("none is no line, and never that nothing needs a look", () => {
@@ -3246,7 +3246,7 @@ describe("what needs a look", () => {
       const goingOn = (paused, open) => ({ ...held(paused, open), host: summary().host, volumes: undefined, health: undefined });
       for (const paused of [bySwitch, undefined]) {
         expect(rows(goingOn(paused, concerns))[0]).toEqual(["GPU 2 is hot: 87 °C, 3 °C under where it slows down", "still"]);
-        expect(watchLine(goingOn(paused, [concerns[1]]))).toMatchObject({ text: "1 thing needs a look", items: [{ text: "GPU 1 is gone · for 4 min" }] });
+        expect(watchLine(goingOn(paused, [concerns[1]]))).toMatchObject({ text: "1 alert", items: [{ text: "GPU 1 is gone · for 4 min" }] });
       }
     });
 
@@ -3260,7 +3260,7 @@ describe("what needs a look", () => {
 
       test("until the first sample every kind stays in the words of the past, and is not called still open", () => {
         const { text, items } = watchLine(after());
-        expect(text).toBe("13 things needed a look when last read");
+        expect(text).toBe("13 alerts when last read");
         expect(items.map((item) => item.text)).toEqual(OPEN.map(([, , , past]) => `${past} · not read again yet`));
         const over = concern("card-gone", { card: 0 }, null, { id: "over", beganAtS: AT_S - 3000, endedAtS: AT_S - 2960 });
         const events = { fromS: AT_S - 3600, toS: AT_S, happenings: [], truncated: false, unknown: [], concerns: [over, concerns[4]] };
@@ -3283,11 +3283,11 @@ describe("what needs a look", () => {
         const [full, low] = [concerns[4], concerns[5]];
         const count = (open, overrides) => watchLine(after({ host: summary().host, watch: { atMs: AT_S * 1000, concerns: open }, ...overrides })).text;
         const volumes = { atMs: AT_S * 1000, list: [] };
-        expect(count([full])).toBe("1 thing needed a look when last read");
-        expect(count([full, low])).toBe("2 things needed a look when last read");
-        expect(count([low])).toBe("1 thing needs a look");
-        expect(count([full, low], { volumes })).toBe("2 things need a look");
-        expect(count(concerns)).toBe("13 things needed a look when last read");
+        expect(count([full])).toBe("1 alert when last read");
+        expect(count([full, low])).toBe("2 alerts when last read");
+        expect(count([low])).toBe("1 alert");
+        expect(count([full, low], { volumes })).toBe("2 alerts");
+        expect(count(concerns)).toBe("13 alerts when last read");
       });
 
       test("its own read decides, also before the first sample of the server", () => {
@@ -3331,7 +3331,7 @@ describe("what needs a look", () => {
 
       test("without the setting, and with an older server, nothing of this is said", () => {
         for (const paused of [undefined, pausedAs({ file: "none", fileSinceMs: null })]) {
-          expect(watchLine(after({}, paused)).text).toBe("13 things need a look");
+          expect(watchLine(after({}, paused)).text).toBe("13 alerts");
           expect(textOf(after({}, paused), "volume-full")).toBe("/data is full: up to 93 % · for 4 min");
         }
       });
@@ -3387,7 +3387,7 @@ describe("what needs a look", () => {
 
   test("a run that was already going when the holders were read again", () => {
     const [row] = eventRows(answer({ happenings: [{ id: "e", kind: "run-began", atS: AT_S - 900, unseen: true, run: run() }] }), { rangeS: 3600 });
-    expect(row.what).toBe("A run was already going: vLLM · example-model on GPU 0, GPU 1 (it began while the holders were not read)");
+    expect(row.what).toBe("A run was already going: vLLM · example-model on GPU 0, GPU 1 (it began while the processes on the cards were not read)");
   });
 
   test("the time in which only the holders were not read has a sentence of its own", () => {
@@ -3395,14 +3395,14 @@ describe("what needs a look", () => {
     const stretch = (from, to) => ({ fromS: AT_S - from, toS: AT_S - to });
     const pause = answer({ holdersUnread: [stretch(2000, 1400)] });
     expect(unwatchedText(pause, { rangeS: 3600 })).toBe(
-      `Who held the cards was not read from ${at(2000)} to ${at(1400)}: runs that began or ended then are told later or not at all.`,
+      `The processes on the cards were not read from ${at(2000)} to ${at(1400)}: runs that began or ended then are told later or not at all.`,
     );
-    expect(unwatchedMark(pause, { rangeS: 3600 })).toBe("holders not read all the time");
+    expect(unwatchedMark(pause, { rangeS: 3600 })).toBe("processes not read all the time");
     // Where nothing was watched the holders were not read either: that is said once.
     const both = answer({ unknown: [stretch(3600, 2000)], holdersUnread: [stretch(3600, 1970), stretch(900, 600)] });
     expect(unwatchedText(both, { rangeS: 3600 })).toBe(
       `Nothing was watched from ${at(3600)} to ${at(2000)}: what happened then is not known. ` +
-        `Who held the cards was not read from ${at(900)} to ${at(600)}: runs that began or ended then are told later or not at all.`,
+        `The processes on the cards were not read from ${at(900)} to ${at(600)}: runs that began or ended then are told later or not at all.`,
     );
     expect(unwatchedMark(both, { rangeS: 3600 })).toBe("not watched all the time");
     expect(unwatchedMark(answer({ holdersUnread: [] }), { rangeS: 3600 })).toBe("");
@@ -3999,12 +3999,12 @@ describe("runs compared", () => {
       expect(compare([going])).toBeNull();
       expect(compare([trial(0, {}, { engine: null }), trial(1, {}, { model: null }), going])).toBeNull();
       // One that has only begun is none yet.
-      expect(compare([trial(0), { ...going, ...other }]).line).toBe("Runs compared (1 configuration)");
+      expect(compare([trial(0), { ...going, ...other }]).line).toBe("Compare configurations (1)");
     });
 
     test("the line says how many configurations there are", () => {
-      expect(compare([trial(0), trial(1)]).line).toBe("Runs compared (1 configuration)");
-      expect(compare([trial(0), trial(1, {}, other)]).line).toBe("Runs compared (2 configurations)");
+      expect(compare([trial(0), trial(1)]).line).toBe("Compare configurations (1)");
+      expect(compare([trial(0), trial(1, {}, other)]).line).toBe("Compare configurations (2)");
     });
   });
 
@@ -4109,7 +4109,7 @@ describe("runs compared", () => {
 
     test("with nothing else to compare the line stays and says why", () => {
       const compared = compare([process(0, 0), process(0, 1)]);
-      expect([compared.line, compared.models]).toEqual(["Runs compared (0 configurations)", []]);
+      expect([compared.line, compared.models]).toEqual(["Compare configurations (0)", []]);
       expect(compared.sentences).toContain(LEFT_OUT);
     });
 
@@ -4137,7 +4137,7 @@ describe("runs compared", () => {
       const compared = compare([trial(0, tokens(1840)), trial(1)]);
       expect(compared.figure).toBe("tokens");
       expect(compared.choices.map(({ label }) => label)).toEqual([
-        "Tokens per second", "Tokens per Wh", "Mean power", "Busy", "Hottest",
+        "Tokens per second", "Tokens per Wh", "Average power", "Busy", "Hottest",
       ]);
       expect(compared.sentences.join(" ")).not.toContain("engines' own figures");
     });
@@ -4429,7 +4429,7 @@ describe("runs compared", () => {
       expect(told(trial(0, tokens(1840, { coveredS: 300 })))).toEqual({
         figures: [
           { name: "tokens", label: "Tokens per second", text: "1,840/s" },
-          { name: "power", label: "Mean power", text: "1,000 W, read for 5 of 9 min" },
+          { name: "power", label: "Average power", text: "1,000 W, read for 5 of 9 min" },
           { name: "busy", label: "Busy", text: "90%, read for 5 of 9 min" },
           { name: "hottest", label: "Hottest", text: "70 °C, read for 5 of 9 min" },
         ],
@@ -4509,7 +4509,7 @@ describe("runs compared", () => {
           recorded(3, "16", 1000, {}, { model: "example-org/other" }),
           recorded(4, "32", 1100),
         ]);
-        expect(compared.line).toBe("Runs compared (5 configurations)");
+        expect(compared.line).toBe("Compare configurations (5)");
         expect(compared.models.map((group) => [group.model, group.axis, group.configurations.length])).toEqual([
           [model, null, 1], [model, "batch-size", 2], [model, "queue-depth", 1], ["example-org/other", "batch-size", 1],
         ]);
@@ -4625,7 +4625,7 @@ describe("runs compared", () => {
           { name: FIGURE, label: "tokens per s (run record)" },
           { name: "record:first_token_s", label: "first token s (run record)" },
           { name: "record:wait_s", label: "wait s (run record)" },
-          { name: "power", label: "Mean power" },
+          { name: "power", label: "Average power" },
           { name: "busy", label: "Busy" },
           { name: "hottest", label: "Hottest" },
         ]);
@@ -4635,7 +4635,7 @@ describe("runs compared", () => {
 
       test("a number whose name is that of another figure is a choice of its own", () => {
         const compared = comparing([recorded(0, "16", 1000, { numbers: [{ name: "power", value: 5 }] })]);
-        expect(compared.choices.slice(0, 2)).toEqual([{ name: "record:power", label: "power (run record)" }, { name: "power", label: "Mean power" }]);
+        expect(compared.choices.slice(0, 2)).toEqual([{ name: "record:power", label: "power (run record)" }, { name: "power", label: "Average power" }]);
         expect(configurations(compared)[0].middle).toBe("5");
       });
 
@@ -4947,7 +4947,7 @@ describe("runs compared", () => {
       const compared = together([], [missed(0, "16", 1000), missed(1, "8", 900, { reference: true }), missed(2, "16", 1020)]);
       expect(table(compared)).toEqual([[null, "batch-size", [["Recorded only · 8", "1"], ["Recorded only · 16", "2"]]]]);
       expect(compared.choices).toEqual([{ name: RATE, label: "tokens per s (run record)" }]);
-      expect(compared.line).toBe("Runs compared (2 configurations)");
+      expect(compared.line).toBe("Compare configurations (2)");
       expect(configurations(compared)[0].isReference).toBe(true);
       // A figure chosen earlier that these runs do not have gives way.
       expect(together([], [missed(0, "16", 1000)], { figure: "busy" }).figure).toBe(RATE);

@@ -135,7 +135,8 @@ fixture folders.
   load chips. Design: this file, "The strip".
   - It is what says whether the Monitor is offered.
 - **The Monitor**: `host-monitor-view.js` (the core), eleven part files `host-monitor-view-<part>.js`
-  (`dom`, `charts`, `slot`, one per tab, `detail` and `production`) and `host-monitor-data.js`. A window on desktop, a
+  (`dom` with the one menu, `charts`, `slot`, `overview`, `cards`, `measuring` for Runs, `server`, `services` for
+  the processes on the cards, `production`, `detail` and `events`) and `host-monitor-data.js`. A window on desktop, a
   sheet on phones. Design:
   [2026-12-22-host-monitor-view-design.md](2026-12-22-host-monitor-view-design.md).
   - The core and the part files are joined through two objects: `view` for the state and for every
@@ -143,33 +144,35 @@ fixture folders.
     `view.fn()`, and a new shared function is put on `view` by its part.
   - The view exists only while its surface is open.
   - The panels of the engines, the disks and the network, and the part "Who uses the server" with
-    its switch and table, are there only while the summary has their fields. So are the sentences of
-    what needs a look (the first in the line on top, all of them on Events). The list of events is
-    there only where the server has the route.
+    its switch and table, are there only while the summary has their fields. So are the alerts (the
+    first in the line on top, three on Overview, all of them in the detail "Events"). The event history
+    is there only where the server has the route.
 - **The charts**: `host-chart.js`. The only code that talks to uPlot, which comes through the asset
   build. Design: [2026-12-22-host-monitor-view-design.md](2026-12-22-host-monitor-view-design.md),
   "Reuse".
 - **The tabs, the line on top and the Overview**: `host-monitor-tabs.js`,
-  `host-monitor-overview.js`, both pure. Six tabs, each of which asks the server only for what it
-  shows. Design: [2026-12-24-host-monitor-tabs-design.md](2026-12-24-host-monitor-tabs-design.md).
-  (The view was split into one file per tab after that design.)
+  `host-monitor-overview.js`, both pure. Three tabs (Overview, Runs, Server), each of which asks the
+  server only for what it shows. Design:
+  [2026-12-29-host-monitor-one-screen-design.md](2026-12-29-host-monitor-one-screen-design.md), with
+  every place that moved, the old addresses and the names; the line on top and what each tab asks for
+  are in [2026-12-24-host-monitor-tabs-design.md](2026-12-24-host-monitor-tabs-design.md).
 - **The panel "Energy"**: `energyEdges` and `energyPanel` in `host-monitor-data.js`. Plain bars per
   hour or day between edges made by the browser's clock. Design:
   [2026-12-23-host-monitor-energy-design.md](2026-12-23-host-monitor-energy-design.md).
 - **The detail of a run and of a card**: `host-monitor-detail.js` (pure),
-  `host-monitor-view-detail.js`. A panel in place of the tab's content, at an address of its own;
-  only `app.js` touches the browser's history. Design:
+  `host-monitor-view-detail.js`. A panel beside the tab, or in its place in a narrow Monitor, at an
+  address of its own; only `app.js` touches the browser's history. Design:
   [2026-12-24-host-monitor-details-design.md](2026-12-24-host-monitor-details-design.md).
   - The pure file has every word of both details.
-- **The place "What the Monitor reads"**: `host-monitor-reads.js` (pure). Also a run's section on what
-  was read meanwhile. Design:
+- **The place "Data sources"**, what the Monitor reads: `host-monitor-reads.js` (pure). Also a
+  run's section on what was read meanwhile. Design:
   [2026-12-24-host-monitor-reads-design.md](2026-12-24-host-monitor-reads-design.md).
   - Every word of them is there, and no sentence may claim more than the answer knows.
 - **The part "Reserved"**: `host-monitor-slot.js` (pure), `host-monitor-view-slot.js`. First on
-  Overview and on Measuring, with the same words. Design:
+  Overview and on Runs, with the same words. Design:
   [2026-12-26-host-monitor-slot-design.md](2026-12-26-host-monitor-slot-design.md).
 - **The defined services**: `host-services.js` (pure), `host-monitor-view-production.js`. The list on
-  the tab Services, a service's detail and the way from a button to the result. Design:
+  Overview, a service's detail and the way from a button to the result. Design:
   [2026-12-25-host-monitor-services-design.md](2026-12-25-host-monitor-services-design.md).
 
 ## What it reuses

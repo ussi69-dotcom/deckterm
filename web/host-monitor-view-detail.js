@@ -25,7 +25,7 @@
     ["duration", "Duration"],
   ];
   const HOLDER_COLUMNS = [
-    ["who", "Holder"],
+    ["who", "Process"],
     ["model", "Model"],
     ["memory", "Memory on this card"],
     ["running", "Running"],

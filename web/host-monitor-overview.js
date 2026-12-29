@@ -25,7 +25,7 @@
   const HEADINGS = {
     now: "Running now",
     lanes: "What ran on the cards",
-    look: "Needs a look",
+    look: "Alerts",
     server: "This server",
   };
   const MOST_CONCERNS = 3;
@@ -190,7 +190,7 @@
     const heads = headsNow(summary, answer, cards, { rangeS, told, looks });
     const all = { columns: cards.length, rows: Math.max(0, ...heads.map(({ row }) => row + 1)), parts: partsNow(heads, cards), text: "", last: null };
     if (summary.holders === undefined) return all;
-    if (!knowsHolders(summary, { missedPolls })) return { ...all, text: "Who holds the cards is not known now" };
+    if (!knowsHolders(summary, { missedPolls })) return { ...all, text: "Which processes are on the cards is not known now" };
     return heads.length > 0 ? all : { ...all, text: "No run is going on", last: lastRun(answer, { rangeS }) };
   }
 
@@ -229,11 +229,9 @@
     const own = (line?.items ?? []).flatMap(({ panel }, place) => (isOfServer(panel) ? [summary.watch.concerns[place]] : []));
     const count = own.length;
     const when = data.neededWhen(summary, own);
-    if (count > 0 && when !== null) {
-      return { state: "look", text: `${count === 1 ? "1 thing" : `${count} things`} on the server needed a look ${when}` };
-    }
     if (count > 0) {
-      return { state: "look", text: count === 1 ? "1 thing on the server needs a look" : `${count} things on the server need a look` };
+      const text = `${count} ${count === 1 ? "alert" : "alerts"} on the server`;
+      return { state: "look", text: when === null ? text : `${text} ${when}` };
     }
     if (held !== null) return { state: "unread", text: `The server is not read ${held.during}` };
     if (summary && summary.health === undefined) return { state: "unread", text: "The server's health is not read here" };

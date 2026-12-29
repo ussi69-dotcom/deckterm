@@ -559,8 +559,8 @@ describe("while the pause file holds", () => {
   });
 
   test("how many things needed a look: in the past, and never that nothing does", () => {
-    expect([1, 2].map((count) => lookText(count, PRESENT))).toEqual(["1 thing needed a look when the host paused", "2 things needed a look when the host paused"]);
-    for (const held of [UNCHECKED, FIRST_LOOK]) expect(lookText(2, held)).toBe("2 things needed a look when reading paused");
+    expect([1, 2].map((count) => lookText(count, PRESENT))).toEqual(["1 alert when the host paused", "2 alerts when the host paused"]);
+    for (const held of [UNCHECKED, FIRST_LOOK]) expect(lookText(2, held)).toBe("2 alerts when reading paused");
     for (const held of [PRESENT, UNCHECKED, FIRST_LOOK]) {
       expect(lookText(0, held)).toBe("");
       expect([lookCount({ ...held, watch: { concerns: [] } }), lookCount({ ...held, watch: null }), lookCount({ ...held, watch: { concerns: [{}] } })]).toEqual([null, null, 1]);
@@ -569,7 +569,7 @@ describe("while the pause file holds", () => {
 
   test("without it, and with an older server, the count reads as before", () => {
     for (const summary of [undefined, ...NOT_HELD]) {
-      expect([0, 1, 2].map((count) => lookText(count, summary))).toEqual(["Nothing needs a look", "1 thing needs a look", "2 things need a look"]);
+      expect([0, 1, 2].map((count) => lookText(count, summary))).toEqual(["No alerts", "1 alert", "2 alerts"]);
     }
     expect(lookCount({ watch: { concerns: [] } })).toBe(0);
     expect(lookCount({ watch: { concerns: [] } }, { missedPolls: 1 })).toBeNull();
@@ -580,25 +580,25 @@ describe("while the pause file holds", () => {
     const gone = { ...paused({ file: "absent", fileSinceMs: null, cardsStopped: false }), host: NOTHING };
     expect(awaitsSample(gone)).toBe(true);
     const open = (count) => ({ ...gone, watch: { concerns: Array(count).fill({ kind: "memory-low" }) } });
-    expect([0, 1, 2].map((count) => lookText(count, open(count)))).toEqual(["", "1 thing needed a look when last read", "2 things needed a look when last read"]);
+    expect([0, 1, 2].map((count) => lookText(count, open(count)))).toEqual(["", "1 alert when last read", "2 alerts when last read"]);
     expect([lookCount({ ...gone, watch: { concerns: [] } }), lookCount({ ...gone, watch: { concerns: [{}] } })]).toEqual([null, 1]);
     // The first sample has the memory; the processor's share comes with the second one.
     const sampled = { ...gone, host: { ...NOTHING, memoryUsedBytes: 1, memoryTotalBytes: 2 } };
-    expect([awaitsSample(sampled), lookText(1, { ...open(1), ...sampled }), lookCount({ ...sampled, watch: { concerns: [] } })]).toEqual([false, "1 thing needs a look", 0]);
+    expect([awaitsSample(sampled), lookText(1, { ...open(1), ...sampled }), lookCount({ ...sampled, watch: { concerns: [] } })]).toEqual([false, "1 alert", 0]);
     // A filesystem has a read of its own, which comes later or earlier than that sample.
     const full = { watch: { concerns: [{ kind: "volume-full" }] } };
-    expect(lookText(1, { ...sampled, ...full, volumes: null })).toBe("1 thing needed a look when last read");
-    expect(lookText(1, { ...gone, ...full, volumes: { atMs: 1, list: [] } })).toBe("1 thing needs a look");
+    expect(lookText(1, { ...sampled, ...full, volumes: null })).toBe("1 alert when last read");
+    expect(lookText(1, { ...gone, ...full, volumes: { atMs: 1, list: [] } })).toBe("1 alert");
     // So have the services of the host: the field is there all the time, and its time only with a new list.
     const down = { watch: { concerns: [{ kind: "service-down" }] } };
     const services = (atMs) => ({ services: { state: atMs === null ? "not-asked-yet" : "ok", atMs, defined: null, ready: null, needLook: null } });
-    expect(lookText(1, { ...sampled, ...down, ...services(null) })).toBe("1 thing needed a look when last read");
-    expect(lookText(1, { ...gone, ...down, ...services(1) })).toBe("1 thing needs a look");
+    expect(lookText(1, { ...sampled, ...down, ...services(null) })).toBe("1 alert when last read");
+    expect(lookText(1, { ...gone, ...down, ...services(1) })).toBe("1 alert");
     // A server without that part never says it: then the first sample decides, as for a kind that is not known.
-    expect([gone, sampled].map((summary) => lookText(1, { ...summary, ...down }))).toEqual(["1 thing needed a look when last read", "1 thing needs a look"]);
+    expect([gone, sampled].map((summary) => lookText(1, { ...summary, ...down }))).toEqual(["1 alert when last read", "1 alert"]);
     // Without the setting nothing is different, whatever the server knows of itself.
     for (const summary of [{ host: NOTHING }, { ...paused({ file: "none", fileSinceMs: null }), host: NOTHING }]) {
-      expect([awaitsSample(summary), lookText(1, summary), lookCount({ ...summary, watch: { concerns: [] } })]).toEqual([false, "1 thing needs a look", 0]);
+      expect([awaitsSample(summary), lookText(1, summary), lookCount({ ...summary, watch: { concerns: [] } })]).toEqual([false, "1 alert", 0]);
     }
   });
 });

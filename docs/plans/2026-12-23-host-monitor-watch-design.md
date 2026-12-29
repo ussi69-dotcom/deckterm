@@ -1,5 +1,8 @@
 # Host monitor, slice 9: what needs a look: design
 
+Since 29 December 2026 what needs a look is called "Alerts", and all of them stand with the event history in a
+detail at the side: see [one screen](2026-12-29-host-monitor-one-screen-design.md).
+
 Date: 23 December 2026. Builds on the sampler ([2026-12-22-host-monitor-design.md](2026-12-22-host-monitor-design.md)),
 the record of runs ([2026-12-22-host-monitor-runs-design.md](2026-12-22-host-monitor-runs-design.md)), the engines' own
 figures ([2026-12-22-host-monitor-engines-design.md](2026-12-22-host-monitor-engines-design.md)) and the server's disks

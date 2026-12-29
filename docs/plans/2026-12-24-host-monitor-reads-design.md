@@ -1,5 +1,8 @@
 # Host monitor, slice 18: what the Monitor reads, and a pause from the host: design
 
+Since 29 December 2026 the place is called "Data sources", and its button is in the menu "More" of the line on top:
+see [one screen](2026-12-29-host-monitor-one-screen-design.md).
+
 Date: 24 December 2026. Builds on [the host monitor](2026-12-22-host-monitor-design.md), on [the
 details](2026-12-24-host-monitor-details-design.md), whose way of opening a place it uses, and on the designs of the
 holders, engines, disks, groups, health and run records, all named `host-monitor` in this folder.

@@ -15,11 +15,11 @@
     ["who", "Model"],
     ["cards", "Cards"],
     ["when", "When"],
-    ["from", "From"],
-    ["to", "To"],
+    ["from", "Started"],
+    ["to", "Ended"],
     ["length", "Duration"],
-    ["mean", "Mean"],
-    ["highest", "Highest"],
+    ["mean", "Average"],
+    ["highest", "Peak"],
   ];
 
   function overviewPart(view, kit) {
@@ -289,8 +289,8 @@
 
     // --------------------------------------------------------- what needs a look
 
-    function drawOverviewLook(part, { known, items, more, why = "What needs a look is not known now" }) {
-      writeNone(part, known ? (items.length === 0 ? "Nothing needs a look" : "") : why);
+    function drawOverviewLook(part, { known, items, more, why = "Whether there are alerts is not known now" }) {
+      writeNone(part, known ? (items.length === 0 ? "No alerts" : "") : why);
       const rows = arrange(part.list, part.rows, items.map(({ id }) => id), () => {
         const row = { panel: null, text: element("span", "overview-text") };
         row.el = button("overview-concern", "", () => view.openConcern(row.panel, row.el));

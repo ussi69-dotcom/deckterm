@@ -309,7 +309,7 @@
 
   // --------------------------------------------------- the place in the page
 
-  const TITLE = "What the Monitor reads";
+  const TITLE = "Data sources";
   const READ_COLUMNS = [
     ["what", "What"],
     ["often", "How often"],
@@ -1050,7 +1050,7 @@
   const countsPastEnd = (answer, span) => !span.going && !isEmpty(answer) && answer.toS > wholeRows(span, answer).toS;
 
   function runReads(run, times, { answer: newest = null, asked = null, failed = false, nowS = null, intervalMs = null, example = false } = {}) {
-    const link = { text: "What the Monitor reads now", tab: null, detail: { kind: "reads" } };
+    const link = { text: "Data sources now", tab: null, detail: { kind: "reads" } };
     const build = (content) => section("reads", "What the Monitor read meanwhile", { ...content, link });
     const span = spanOf(run, times, nowS);
     if (span === null) return { ask: null, section: build({ empty: NO_TIMES }) };

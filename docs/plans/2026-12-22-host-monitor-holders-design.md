@@ -1,5 +1,8 @@
 # Host monitor, slice 3: who holds the cards: design
 
+Since 29 December 2026 the table "Holders" is "Processes on the cards" on the tab Server, and a card's holder is
+the head over it on Overview: see [one screen](2026-12-29-host-monitor-one-screen-design.md).
+
 Date: 22 December 2026. Builds on [2026-12-22-host-monitor-design.md](2026-12-22-host-monitor-design.md)
 (the sampler and the toolbar's GPU group) and on
 [2026-12-22-host-monitor-view-design.md](2026-12-22-host-monitor-view-design.md) (the Monitor with its
