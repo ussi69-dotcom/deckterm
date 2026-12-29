@@ -127,7 +127,8 @@
 
     // Writes into el what stands in place of a part, or beside it: text, and before it, where it is
     // the filter that leaves nothing, just that with the way to take every filter away.
-    function writeInstead(el, { nothing = false, text = "" }) {
+    // told: how this part says it, always the same for one el.
+    function writeInstead(el, { nothing = false, text = "", told = filters.NOTHING_TEXT }) {
       const [first] = el.children;
       const isThere = Boolean(first?.classList.contains("host-monitor-nothing"));
       if (!nothing) {
@@ -138,7 +139,7 @@
       }
       if (!isThere) {
         const own = element("span", "nothing");
-        own.append(element("span", "nothing-text", filters.NOTHING_TEXT), button("nothing-clear", filters.CLEAR_TEXT, clearAll));
+        own.append(element("span", "nothing-text", told), button("nothing-clear", filters.CLEAR_TEXT, clearAll));
         el.replaceChildren(own, element("span", "nothing-more"));
       }
       write(el.children[1], text);

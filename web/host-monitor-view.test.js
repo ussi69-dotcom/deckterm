@@ -1286,6 +1286,7 @@ describe("runs over time", () => {
   const message = ({ one }) => (one("runs-message").hidden ? "" : one("runs-message").textContent);
   // The words of a part that a filter leaves nothing of, with the button behind them.
   const NOTHING_LEFT = "Nothing matches the filterClear all";
+  const NONE_ENDED_LEFT = "No ended run matches the filterClear all";
 
   describe("asking for them", () => {
     test("together with the history, for the same range, and not more often than every 15 seconds", async () => {
@@ -1550,7 +1551,7 @@ describe("runs over time", () => {
       await page.pick("lane-cards", "GPU 0");
       expect([message(page), page.one("run-lanes").hidden]).toEqual([NOTHING_LEFT, true]);
       // The list has the runs of the card, and stays to say that there is none.
-      expect([toggle(page), page.one("earlier-none").textContent, page.one("earlier-table").hidden]).toEqual(["Run history (0)", NOTHING_LEFT, true]);
+      expect([toggle(page), page.one("earlier-none").textContent, page.one("earlier-table").hidden]).toEqual(["Run history (0)", NONE_ENDED_LEFT, true]);
       await page.pick("lane-cards", "All cards");
       expect(names()).toEqual(["●GPU 0", "■GPU 1"]);
       expect(message(page)).toBe("");
@@ -8521,6 +8522,7 @@ describe("the details", () => {
     // The time of the second one in whole minutes.
     const TIME = { fromS: NOW_S - 840, toS: NOW_S - 540 };
     const NOTHING_LEFT = "Nothing matches the filterClear all";
+    const NONE_ENDED_LEFT = "No ended run matches the filterClear all";
     const spanReply = (keys, fromS, toS) => {
       const steps = range((toS - fromS) / 60, (i) => i);
       const figures = { avg: 3, max: 5, coveredS: toS - fromS };
@@ -8637,7 +8639,7 @@ describe("the details", () => {
         expect([faint(page), colours(), page.one("runs-message").hidden]).toEqual([["false", "true"], before, true]);
         expect(page.all("run-segment")[1].title).toEndWith(" Not of the chosen model.");
         // The only one that ended is of the other model.
-        expect([page.one("runs-toggle-text").textContent, page.one("earlier-none").textContent]).toEqual(["Run history (0)", NOTHING_LEFT]);
+        expect([page.one("runs-toggle-text").textContent, page.one("earlier-none").textContent]).toEqual(["Run history (0)", NONE_ENDED_LEFT]);
         await page.pick("filter-menu", "other-model");
         expect([faint(page), page.one("runs-toggle-text").textContent]).toEqual([["true", "false"], "Run history (1)"]);
       });
@@ -8693,7 +8695,7 @@ describe("the details", () => {
         // The last step stands in the legend with its moment, and the header has the value of now.
         expect(page.panel("gpus.power").find("host-monitor-legend-value").map((el) => el.textContent)).toEqual(["5 W"]);
         expect(page.one("time").textContent).toMatch(/^\d\d:\d\d to \d\d:\d\d$/);
-        expect(page.panel("gpus.power").find("host-monitor-panel-value")[0].textContent).toStartWith("now ");
+        expect(page.panel("gpus.power").find("host-monitor-panel-value")[0].textContent).toMatch(/^now [^A-Z]/);
         // It is over, so nothing of it changes; the rest goes on by the range.
         const { history, runs, summary } = await asking(page, () => page.advance(60_000));
         expect([history, runs > 0, summary > 0, page.state.askedSpans.length]).toEqual([0, true, true, 1]);

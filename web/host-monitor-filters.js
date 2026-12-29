@@ -19,6 +19,8 @@
   const { known } = data;
 
   const NOTHING_TEXT = "Nothing matches the filter";
+  // In the list of ended runs: one that goes on may match and stand on the lanes above it.
+  const NONE_ENDED_TEXT = "No ended run matches the filter";
   const CLEAR_TEXT = "Clear all";
   const MINUTE_S = 60;
   // As the server takes a span of its history.
@@ -140,7 +142,7 @@
   }
 
   const HostMonitorFilters = {
-    CLEAR_TEXT, NOTHING_TEXT, chips, isTimeOfRun, modelIn, modelsOf, notes, sameTime, shortName, timeBetween, timeIn, timeName, timeNamed,
+    CLEAR_TEXT, NONE_ENDED_TEXT, NOTHING_TEXT, chips, isTimeOfRun, modelIn, modelsOf, notes, sameTime, shortName, timeBetween, timeIn, timeName, timeNamed,
     timeOfRun, timeText,
   };
 
