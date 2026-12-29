@@ -3,6 +3,10 @@ import type { Database } from "bun:sqlite";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import {
+  expectedVersionsHold,
+  settingsVersions as standInVersions,
+} from "../../tests/settings-versions";
 import { E2E_RUN_ACTOR_PREFIX, type DeckTermActor } from "./foundation-actors";
 import {
   createInvitedUser,
@@ -373,6 +377,31 @@ test("a write whose expected list version is stale writes none of its keys, for 
       writeSettings(db, owner, { "dock.height": 3 }, new Date(), { "palette.savedCommands": version }),
     ).toEqual({ ok: true });
     expect(readSettings(db, owner)["dock.height"]).toBe(3);
+  }
+});
+
+test("the browser tests' stand-in gives the versions of the route and refuses the same writes", async () => {
+  const db = await freshDb();
+  const owner = { kind: "login" as const, loginKey: "nobody@example.com" };
+  const settings = {
+    "palette.savedCommands": [{ name: "a", command: "x" }],
+    "dock.height": 3,
+  };
+  expect(standInVersions({})).toEqual({});
+  expect(writeSettings(db, owner, settings)).toEqual({ ok: true });
+  const versions = settingsVersions(readSettingsRows(db, owner));
+  expect(Object.keys(versions)).toEqual(["palette.savedCommands"]);
+  expect(standInVersions(settings)).toEqual(versions);
+  for (const expected of [
+    {},
+    versions,
+    { "palette.savedCommands": null },
+    { "palette.savedCommands": "older" },
+    { "workspace.recentFolders": null },
+    { "workspace.recentFolders": "older" },
+  ] as Array<Record<string, string | null>>) {
+    const written = writeSettings(db, owner, {}, new Date(), expected);
+    expect([expected, expectedVersionsHold(settings, expected)]).toEqual([expected, written.ok]);
   }
 });
 

@@ -16,6 +16,7 @@ import {
   E2E_RUN_ACTOR_PREFIX,
   E2E_RUN_COOKIE_NAME,
 } from "../backend/services/foundation-actors";
+import { expectedVersionsHold, settingsVersions } from "./settings-versions";
 
 const DEFAULT_APP_URL = process.env.PW_BASE_URL || "http://localhost:4174";
 const TERMINAL_CREATE_RATE_LIMIT_WINDOW_MS = 60_000;
@@ -181,7 +182,8 @@ async function trackTerminalResponse(
 
 // The server says in every answer whose settings they are, and the page
 // saves nothing before it knows (web/settings-store.js): the stand-in names
-// one owner for the whole context.
+// one owner for the whole context. It also sends the versions of the lists, and
+// refuses a write that expects an older one, as the server does.
 const VIRTUAL_SETTINGS_OWNER = "e2e-context";
 
 async function installVirtualSettings(
@@ -189,7 +191,11 @@ async function installVirtualSettings(
   state: ServerGuardState,
 ) {
   const settings: Record<string, unknown> = {};
-  const answer = () => ({ settings, owner: VIRTUAL_SETTINGS_OWNER });
+  const answer = () => ({
+    settings,
+    owner: VIRTUAL_SETTINGS_OWNER,
+    versions: settingsVersions(settings),
+  });
   await context.route(
     (url) => url.pathname === "/api/settings",
     async (route) => {
@@ -202,6 +208,7 @@ async function installVirtualSettings(
         if (method === "PUT") {
           const body = (route.request().postDataJSON() ?? {}) as {
             settings?: unknown;
+            expect?: Record<string, string | null>;
           };
           if (
             !body.settings ||
@@ -211,6 +218,16 @@ async function installVirtualSettings(
             await route.fulfill({
               status: 400,
               json: { error: "settings object required" },
+            });
+            return;
+          }
+          if (!expectedVersionsHold(settings, body.expect)) {
+            await route.fulfill({
+              status: 409,
+              json: {
+                error: "The settings changed since this page read them; nothing was saved",
+                reason: "settings_changed",
+              },
             });
             return;
           }

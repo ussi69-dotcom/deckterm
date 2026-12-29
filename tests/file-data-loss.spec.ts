@@ -21,6 +21,7 @@
 import { test, expect, type Page, type BrowserContext, type APIRequestContext } from "@playwright/test";
 import { mkdir } from "node:fs/promises";
 import path from "node:path";
+import { settingsVersions } from "./settings-versions";
 
 const BASE_URL = process.env.PW_BASE_URL || "http://localhost:4174";
 const OUTPUT = process.env.DECKTERM_QA_SCREENSHOTS || "";
@@ -39,7 +40,7 @@ test.beforeAll(() => {
 // before it knows whose settings these are.
 async function keepSettingsInContext(context: BrowserContext) {
   const settings: Record<string, unknown> = {};
-  const answer = () => ({ settings, owner: "e2e-context" });
+  const answer = () => ({ settings, owner: "e2e-context", versions: settingsVersions(settings) });
   await context.route(
     (url) => url.pathname === "/api/settings",
     async (route) => {

@@ -107,6 +107,7 @@
 import { test, expect, type Page, type BrowserContext } from "@playwright/test";
 import { mkdir, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { settingsVersions } from "./settings-versions";
 
 const OUTPUT = process.env.DECKTERM_QA_SCREENSHOTS || "";
 const BASE_URL = process.env.PW_BASE_URL || "http://localhost:4174";
@@ -260,7 +261,7 @@ async function fixServerStats(context: BrowserContext) {
 // answer names the owner, as the server's does.
 async function keepSettingsInContext(context: BrowserContext) {
   const settings: Record<string, unknown> = {};
-  const answer = () => ({ settings, owner: "e2e-context" });
+  const answer = () => ({ settings, owner: "e2e-context", versions: settingsVersions(settings) });
   await context.route(
     (url) => url.pathname === "/api/settings",
     async (route) => {
