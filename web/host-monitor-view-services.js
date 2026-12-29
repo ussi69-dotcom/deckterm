@@ -11,7 +11,7 @@
   const TITLE = "Processes on the cards";
   // The columns of the holders' table: the part of a row and its header.
   const HOLDER_COLUMNS = [
-    ["who", "Holder"],
+    ["who", "Process"],
     ["model", "Model"],
     ["cards", "Cards"],
     ["memory", "Memory"],
@@ -19,7 +19,7 @@
     ["container", "Container"],
     ["running", "Running"],
     ["busy", "Busy"],
-    ["energy", "Energy so far"],
+    ["energy", "Energy used"],
     ["settings", "Settings"],
     // A line under the row, only for a holder whose engine is read.
     ["engine", "Engine"],
@@ -97,7 +97,7 @@
     function noneText(rows) {
       if (rows.length > 0) return "";
       if (view.summary?.provider === "none") return "This server has no cards, so nothing holds one.";
-      return tabs.knowsHolders(view.summary, { missedPolls: view.missed }) ? "No process is listed on the cards" : "Who holds the cards is not known now";
+      return tabs.knowsHolders(view.summary, { missedPolls: view.missed }) ? "No process is listed on the cards" : "Which processes are on the cards is not known now";
     }
 
     function drawHolders() {

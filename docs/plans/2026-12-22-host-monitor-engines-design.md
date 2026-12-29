@@ -229,4 +229,4 @@ nothing of the models. Where several engines had a port in the range, each now h
 - Then every line of the panel has a colour of its own, whichever card it was on: models follow each other on the same cards.
 - Below the chart stands a row for each run whose engine was read, the newest first: the sample of its line, the model, its
   cards, a bar for its time in the range, from when to when, how long, the mean over the whole run and the highest step in the
-  range. At most twelve; the rest is under Measuring. Pointing at a row lifts its line in the chart, its name opens the run.
+  range. At most twelve; the rest is under Runs. Pointing at a row lifts its line in the chart, its name opens the run.

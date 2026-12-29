@@ -49,7 +49,7 @@ describe("what the Monitor reads", () => {
   const row = (kind, overrides) => readsDetail(answer({}, { [kind]: overrides })).sections.flatMap(({ rows }) => rows).find(({ key }) => key === kind);
 
   test("before an answer, after a failure, and for a server that does not tell", () => {
-    const NONE = { title: "What the Monitor reads", lines: [], facts: [], sections: [] };
+    const NONE = { title: "Data sources", lines: [], facts: [], sections: [] };
     expect(readsDetail(null)).toEqual({ state: "loading", text: "Loading", ...NONE });
     expect(readsDetail(null, { failed: true })).toEqual({ state: "failed", text: "The counts could not be read. Trying again.", ...NONE });
     expect(readsDetail(null, { told: false, failed: true })).toEqual({ state: "not-told", text: "This server does not tell what the Monitor reads.", ...NONE });
@@ -57,7 +57,7 @@ describe("what the Monitor reads", () => {
 
   test("the title and the sections in their order", () => {
     const told = readsDetail(answer());
-    expect([told.state, told.text, told.title, told.facts]).toEqual(["shown", "", "What the Monitor reads", []]);
+    expect([told.state, told.text, told.title, told.facts]).toEqual(["shown", "", "Data sources", []]);
     expect(told.sections.map(({ id, heading }) => [id, heading])).toEqual([
       ["reader", "The card reader"], ["driver", "Asks the cards' driver"], ["engines", "Asks the engines"], ["files", "Reads files of the server"],
       ["pauses", "Pauses"], ["not-counted", "Not counted here"],
@@ -852,7 +852,7 @@ describe("what the Monitor read during one run", () => {
     const cases = [told(run()), told(run(), { failed: true }), told(run(), { answer: window() }), told(recorded({ startedAtS: null }))];
     for (const { section } of cases) {
       expect([section.id, section.heading, section.rows]).toEqual(["reads", "What the Monitor read meanwhile", []]);
-      expect(section.link).toEqual({ text: "What the Monitor reads now", tab: null, detail: { kind: "reads" } });
+      expect(section.link).toEqual({ text: "Data sources now", tab: null, detail: { kind: "reads" } });
     }
   });
 

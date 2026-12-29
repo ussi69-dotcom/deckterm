@@ -488,7 +488,7 @@ const cardNotes = (page) => page.all("overview-note").map((el) => el.textContent
 // A menu's button, and an entry by its label: undefined while the menu has none like that.
 const menuButton = (page, menu) => page.one(menu).find("host-monitor-menu-button")[0];
 const entryIn = (page, menu, label) => page.one(menu).find("host-monitor-menu-item").find((el) => el.textContent === label);
-const readsEntry = (page) => entryIn(page, "more", "What is read");
+const readsEntry = (page) => entryIn(page, "more", "Data sources");
 // The switch for the reader: "Resume" on the line while it is paused, else in the menu "More".
 const switchOf = (page) => (page.one("resume").hidden ? entryIn(page, "more", "Pause GPU sampling") : page.one("resume"));
 const switchText = (page) => {
@@ -1038,7 +1038,7 @@ describe("who holds the cards", () => {
     expect(lines(page)).toEqual([vllm, vllm, "held by python · demo.", "free."]);
     expect([page.one("holders").hidden, page.one("holders-title").textContent, noneOf(page)]).toEqual([false, "Processes on the cards", null]);
     expect(page.all("holder-head").filter(({ hidden }) => !hidden).map((el) => el.textContent)).toEqual([
-      "Holder", "Model", "Cards", "Memory", "Account", "Container", "Running", "Settings",
+      "Process", "Model", "Cards", "Memory", "Account", "Container", "Running", "Settings",
     ]);
     expect(rowsOf(page).map(cells)).toEqual([
       ["vLLM", "example-org/example-model-70b", "●GPU 0■GPU 12 of 4", "81 GiB", "root", "3f2a9c1d7b4e", "12 min", "port8000"],
@@ -1058,7 +1058,7 @@ describe("who holds the cards", () => {
 
   test("not known: n/a for the cards; nobody: free; the part says which of the two it is", async () => {
     for (const [summaryReply, text, none] of [
-      [notKnown, "held by n/a.", "Who holds the cards is not known now"],
+      [notKnown, "held by n/a.", "Which processes are on the cards is not known now"],
       [held(), "free.", "No process is listed on the cards"],
     ]) {
       const page = onServer({ summaries: [summaryReply] });
@@ -1175,7 +1175,7 @@ describe("who holds the cards", () => {
     await page.click(switchOf(page));
     await page.click(page.one("confirm-pause"));
     expect(lines(page)).toEqual(Array(4).fill("held by n/a."));
-    expect([rowsOf(page), noneOf(page)]).toEqual([[], "Who holds the cards is not known now"]);
+    expect([rowsOf(page), noneOf(page)]).toEqual([[], "Which processes are on the cards is not known now"]);
   });
 
   test("a pause on a server that does not send the field adds no line", async () => {
@@ -1537,7 +1537,7 @@ describe("runs over time", () => {
       expect(names()).toEqual(["●GPU 0", "■GPU 1"]);
       expect(message(page)).toBe("");
       // The list is about the range, whatever the lanes show.
-      expect(toggle(page)).toBe("Earlier runs (1)");
+      expect(toggle(page)).toBe("Run history (1)");
     });
 
     test("no run: one line in place of the lanes, and no list", async () => {
@@ -1575,7 +1575,7 @@ describe("runs over time", () => {
       await page.open();
       expect(message(page)).toBe("Not every run of this range is shown: choose a shorter range.");
       expect(page.one("run-lanes").hidden).toBe(false);
-      expect(toggle(page)).toBe("Earlier runs (1+)");
+      expect(toggle(page)).toBe("Run history (1+)");
     });
 
     test("a cut answer never says that there was no run", async () => {
@@ -1907,7 +1907,7 @@ describe("runs over time", () => {
     test("behind a line with their count, closed until it is pressed, open for as long as the Monitor is", async () => {
       const page = withRuns((rangeS) => runsReply(rangeS, rangeS === 300 ? [runOf()] : [ended(), ended({ id: "c:new" }), runOf()]));
       await page.open();
-      expect([toggle(page), listOpen(page)]).toEqual(["Earlier runs (2)", false]);
+      expect([toggle(page), listOpen(page)]).toEqual(["Run history (2)", false]);
       const line = page.one("runs-toggle");
       expect([line.tagName, line.getAttribute("aria-controls")]).toEqual(["button", page.one("earlier").id]);
       await openList(page);
@@ -1918,7 +1918,7 @@ describe("runs over time", () => {
       await page.click(page.rangeButton("5 min"));
       expect([toggle(page), page.one("earlier").hidden]).toEqual([null, true]);
       await page.click(page.rangeButton("1 h"));
-      expect([toggle(page), listOpen(page)]).toEqual(["Earlier runs (2)", true]);
+      expect([toggle(page), listOpen(page)]).toEqual(["Run history (2)", true]);
       await openList(page);
       expect(listOpen(page)).toBe(false);
     });
@@ -2028,7 +2028,7 @@ describe("runs over time", () => {
           ["87%", "192 Wh", "640 W", "78 °C", ""],
           ["n/a", "n/a", "n/a", "n/a", ""],
         ]);
-        expect(rows[0].title).toMatch(/mean power 640 W, hottest 78 °C\. Figures for 9 of 13 min\.$/);
+        expect(rows[0].title).toMatch(/average power 640 W, hottest 78 °C\. Figures for 9 of 13 min\.$/);
         // A card on a phone says only what there is to say.
         expect(rows.map((row) => part(row, "covered").hidden)).toEqual([false, true, true]);
       });
@@ -2047,7 +2047,7 @@ describe("runs over time", () => {
         await page.open();
         const line = page.one("run-text");
         expect(line.textContent).toEndWith(
-          "Busy and energy are the cards' figures over a run's time: holders that share a card are each told the whole card's.",
+          "Busy and energy are the cards' figures over a run's time: runs that share a card are each told the whole card's.",
         );
         const [first, second] = segments(page, 1);
         first.fire("mouseenter");
@@ -2070,13 +2070,13 @@ describe("runs over time", () => {
         const summaries = [reply(200, answer({ holders: { atMs: START_MS, list: [holding("c:one"), holding("c:zero")] } }))];
         const heads = (page) => page.all("holder-head").filter(({ hidden }) => !hidden).map((el) => el.textContent);
         const used = (page) => page.all("holder").map((row) => ["busy", "energy"].map((name) => part(row, name).textContent));
-        const plain = ["Holder", "Model", "Cards", "Memory", "Account", "Container", "Running", "Settings"];
+        const plain = ["Process", "Model", "Cards", "Memory", "Account", "Container", "Running", "Settings"];
 
         test("beside the running time, for the holder whose run is still going", async () => {
           let count = 0;
           const page = withRuns((rangeS) => runsReply(rangeS, [runOf({ usage: usage({ energyWh: 1500 + 100 * count++ }) })]), { summaries });
           await page.open();
-          expect(heads(page)).toEqual([...plain.slice(0, 7), "Busy", "Energy so far", "Settings"]);
+          expect(heads(page)).toEqual([...plain.slice(0, 7), "Busy", "Energy used", "Settings"]);
           expect(page.one("holders").dataset.usage).toBe("true");
           expect(used(page)).toEqual([["87%", "1.50 kWh"], ["n/a", "n/a"]]);
           expect(part(page.all("holder")[0], "energy").title).toMatch(/^Its cards so far: busy 87% on average, 1\.50 kWh, mean/);
@@ -2270,7 +2270,7 @@ describe("runs over time", () => {
       expect(stretch.title).toStartWith(ONLY);
       expect(stretch.getAttribute("aria-label")).toBe(stretch.title);
       await page.click(stretch);
-      expect([toggle(page), listOpen(page)]).toEqual(["Earlier runs (2)", true]);
+      expect([toggle(page), listOpen(page)]).toEqual(["Run history (2)", true]);
       expect(lit(rowsOf(page))).toEqual([true, false]);
       expect(page.one("run-text").textContent).toBe(stretch.title);
     });
@@ -2327,13 +2327,13 @@ describe("runs over time", () => {
       await page.open();
       expect(message(page)).toBe("The Monitor saw no run in this range");
       expect(page.one("run-lanes").hidden).toBe(true);
-      expect(toggle(page)).toBe("Earlier runs (1)");
+      expect(toggle(page)).toBe("Run history (1)");
     });
 
     test("more than were answered: one line under the list", async () => {
       const page = withMissed([ended()], [missed()], { recordedTruncated: true });
       await page.open();
-      expect(toggle(page)).toBe("Earlier runs (2+)");
+      expect(toggle(page)).toBe("Run history (2+)");
       expect(note(page)).toBe("Not every run known from its record only is shown: choose a shorter range.");
       expect(page.one("earlier").children.at(-1)).toBe(page.one("earlier-note"));
       expect(message(page)).toBe("");
@@ -2384,7 +2384,7 @@ describe("runs over time", () => {
       await page.open();
       await openList(page);
       expect(page.all("run-lane")).toHaveLength(2);
-      expect([toggle(page), note(page)]).toEqual(["Earlier runs (1)", ""]);
+      expect([toggle(page), note(page)]).toEqual(["Run history (1)", ""]);
       expect(shownHeads(page)).not.toContain("Run record");
       expect(cell(rowsOf(page)[0], "source").hidden).toBe(true);
     });
@@ -2454,10 +2454,10 @@ describe("runs over time", () => {
         expect(names).toEqual(["runs-header", "run-band", "compare-toggle", "compare", "runs-toggle", "earlier"]);
         const toggle = page.one("compare-toggle");
         const seen = () => [line(page), toggle.getAttribute("aria-expanded"), page.one("compare").hidden];
-        expect(seen()).toEqual(["Runs compared (2 configurations)", "false", true]);
+        expect(seen()).toEqual(["Compare configurations (2)", "false", true]);
         expect([toggle.tagName, toggle.getAttribute("aria-controls")]).toEqual(["button", page.one("compare").id]);
         await page.click(toggle);
-        expect(seen()).toEqual(["Runs compared (2 configurations)", "true", false]);
+        expect(seen()).toEqual(["Compare configurations (2)", "true", false]);
         await page.advance(15_000);
         expect(seen()[2]).toBe(false);
         await page.click(toggle);
@@ -2480,13 +2480,13 @@ describe("runs over time", () => {
         await page.click(page.rangeButton("5 min"));
         expect([line(page), page.one("compare").hidden]).toEqual([null, true]);
         await page.click(page.rangeButton("1 h"));
-        expect([line(page), page.one("compare").hidden, detail(page).length]).toEqual(["Runs compared (2 configurations)", false, 1]);
+        expect([line(page), page.one("compare").hidden, detail(page).length]).toEqual(["Compare configurations (2)", false, 1]);
       });
 
       test("a request that fails leaves the last answer of the range", async () => {
         const page = await opened((rangeS, count) => (count === 1 ? runsReply(rangeS, MIXED) : reply(500, {})));
         await page.advance(30_000);
-        expect([line(page), names(page).length]).toEqual(["Runs compared (2 configurations)", 2]);
+        expect([line(page), names(page).length]).toEqual(["Compare configurations (2)", 2]);
       });
     });
 
@@ -2495,8 +2495,8 @@ describe("runs over time", () => {
         const page = await opened([...MIXED, trial(5, 900, { model: "example-org/other" })]);
         const tables = page.all("compare-table");
         expect(tables.map((el) => [el.getAttribute("role"), el.getAttribute("aria-label")])).toEqual([
-          ["table", "Runs compared, example-org/example-model-70b"],
-          ["table", "Runs compared, example-org/other"],
+          ["table", "Compare configurations, example-org/example-model-70b"],
+          ["table", "Compare configurations, example-org/other"],
         ]);
         expect(page.all("compare-model-name").map((el) => el.textContent)).toEqual(["example-org/example-model-70b", "example-org/other"]);
       });
@@ -2504,7 +2504,7 @@ describe("runs over time", () => {
       test("a row per configuration, in words", async () => {
         const page = await opened(MIXED);
         expect(page.all("compare-cell").slice(0, 6).map((el) => el.textContent)).toEqual([
-          "Configuration", "Runs", "Middle", "Lowest to highest", "Spread", "Against the reference",
+          "Configuration", "Runs", "Median", "Lowest–highest", "Spread", "Against the reference",
         ]);
         expect(row(page, 0)).toEqual([REFERENCE, "3", "1,010 W", "1,000 to 1,020 W", "2.0 %", "reference"]);
         expect(row(page, 1)).toEqual([VARIANT, "2", "1,110 W", "1,100 to 1,120 W", "1.8 %", "+9.9 %, too few runs to say more"]);
@@ -2561,7 +2561,7 @@ describe("runs over time", () => {
       test("tokens first where there are any; the arrow keys go through them", async () => {
         const page = await opened(both);
         expect(choices(page)).toEqual([
-          ["Tokens per second", "true"], ["Tokens per Wh", "false"], ["Mean power", "false"], ["Busy", "false"], ["Hottest", "false"],
+          ["Tokens per second", "true"], ["Tokens per Wh", "false"], ["Average power", "false"], ["Busy", "false"], ["Hottest", "false"],
         ]);
         expect(page.one("compare-choices").getAttribute("role")).toBe("radiogroup");
         expect(row(page, 0)[2]).toBe("1,802/s");
@@ -2582,7 +2582,7 @@ describe("runs over time", () => {
         await choose(page, "Tokens per Wh");
         page.all("compare-choice")[1].focus();
         await page.advance(15_000);
-        expect(choices(page)).toEqual([["Mean power", "true"], ["Busy", "false"], ["Hottest", "false"]]);
+        expect(choices(page)).toEqual([["Average power", "true"], ["Busy", "false"], ["Hottest", "false"]]);
         expect(page.doc.activeElement).toBe(page.all("compare-choice")[0]);
       });
 
@@ -2600,7 +2600,7 @@ describe("runs over time", () => {
           const unchosen = await growing();
           unchosen.all("compare-choice")[0].focus();
           await unchosen.advance(15_000);
-          expect(choices(unchosen).slice(0, 3)).toEqual([["Tokens per second", "true"], ["Tokens per Wh", "false"], ["Mean power", "false"]]);
+          expect(choices(unchosen).slice(0, 3)).toEqual([["Tokens per second", "true"], ["Tokens per Wh", "false"], ["Average power", "false"]]);
           expect(unchosen.doc.activeElement).toBe(unchosen.all("compare-choice")[2]);
         });
 
@@ -2619,7 +2619,7 @@ describe("runs over time", () => {
           const page = await opened((rangeS, count) => runsReply(rangeS, count === 1 ? before : parts));
           page.all("compare-choice")[0].focus();
           await page.advance(15_000);
-          expect([line(page), page.one("compare-choice-row").hidden]).toEqual(["Runs compared (0 configurations)", true]);
+          expect([line(page), page.one("compare-choice-row").hidden]).toEqual(["Compare configurations (0)", true]);
           expect(page.doc.activeElement).toBe(page.one("compare-toggle"));
         }
       });
@@ -2643,7 +2643,7 @@ describe("runs over time", () => {
         expect(part(rows[0], "steady").textContent).toStartWith("9 of 13 min, ");
         // The column of the labels is there only when a run has a record of its own.
         const heads = shown.find("host-monitor-compared-cell").filter(({ hidden }) => !hidden);
-        expect(heads.map((el) => el.textContent)).toEqual(["Started", "Cards", "Mean power", "Steady part", "Remarks"]);
+        expect(heads.map((el) => el.textContent)).toEqual(["Started", "Cards", "Average power", "Steady part", "Remarks"]);
         expect(rows.map((el) => part(el, "label").hidden)).toEqual([true, true]);
         await page.click(first);
         expect(detail(page).map((el) => el.getAttribute("aria-label"))).toEqual([REFERENCE]);
@@ -2736,7 +2736,7 @@ describe("runs over time", () => {
         const model = "example-org/example-model-70b";
         expect(headings(page)).toEqual([model, `${model} · batch-size`]);
         expect(page.all("compare-table").map((el) => el.getAttribute("aria-label"))).toEqual([
-          `Runs compared, ${model}`, `Runs compared, ${model} · batch-size`,
+          `Compare configurations, ${model}`, `Compare configurations, ${model} · batch-size`,
         ]);
         expect(names(page).map((el) => el.textContent)).toEqual([REFERENCE, VARIANT, EIGHT, SIXTEEN]);
         expect(choices(page)[0]).toEqual(["tokens per s (run record)", "true"]);
@@ -2746,7 +2746,7 @@ describe("runs over time", () => {
 
       test("each group has a reference of its own, which stays while the page does", async () => {
         const page = await openedWith([...plain, ...SERIES]);
-        await choose(page, "Mean power");
+        await choose(page, "Average power");
         for (const place of [1, 3]) {
           await page.click(names(page)[place]);
           await page.click(detail(page)[0].find("host-monitor-compared-reference")[0]);
@@ -2757,7 +2757,7 @@ describe("runs over time", () => {
         expect(names(page)[2].textContent).toBe(EIGHT);
         page.view.close();
         await page.open();
-        await choose(page, "Mean power");
+        await choose(page, "Average power");
         expect(references()).toEqual([false, true, false, true]);
       });
 
@@ -2766,7 +2766,7 @@ describe("runs over time", () => {
         const runs = [trial(0, 1000, { model: NAME }), trial(1, 1100, { ...variant, model: NAME }), ...SERIES.map((one) => ({ ...one, model: "m" }))];
         const page = await openedWith(runs);
         expect(headings(page)).toEqual([NAME, "m · batch-size"]);
-        await choose(page, "Mean power");
+        await choose(page, "Average power");
         await page.click(names(page)[1]);
         await page.click(detail(page)[0].find("host-monitor-compared-reference")[0]);
         expect([0, 1, 2, 3].map((place) => row(page, place)[5] === "reference")).toEqual([false, true, true, false]);
@@ -2831,7 +2831,7 @@ describe("runs over time", () => {
         const page = await opened((rangeS, count) => (count === 1 ? runsReply(rangeS, plain) : withRecords(rangeS, [...plain, ...SERIES])));
         page.all("compare-choice")[1].focus();
         await page.advance(15_000);
-        expect(choices(page)).toEqual([["tokens per s (run record)", "true"], ["Mean power", "false"], ["Busy", "false"], ["Hottest", "false"]]);
+        expect(choices(page)).toEqual([["tokens per s (run record)", "true"], ["Average power", "false"], ["Busy", "false"], ["Hottest", "false"]]);
         expect(page.doc.activeElement).toBe(page.all("compare-choice")[2]);
       });
 
@@ -2839,7 +2839,7 @@ describe("runs over time", () => {
         const page = await opened((rangeS, count) => (count === 1 ? withRecords(rangeS, SERIES) : runsReply(rangeS, plain)));
         page.all("compare-choice")[0].focus();
         await page.advance(15_000);
-        expect(choices(page)[0]).toEqual(["Mean power", "true"]);
+        expect(choices(page)[0]).toEqual(["Average power", "true"]);
         expect(page.doc.activeElement).toBe(page.all("compare-choice")[0]);
       });
 
@@ -5240,14 +5240,14 @@ describe("what needs a look", () => {
     await page.open();
     expect(page.one("look").hidden).toBe(false);
     expect(page.one("look").dataset.clear).toBe("true");
-    expect(page.one("look-line").textContent).toBe("✓Nothing needs a look");
+    expect(page.one("look-line").textContent).toBe("✓No alerts");
     expect(page.one("look-list").hidden).toBe(true);
     await page.advance(5000);
-    expect(page.one("look-text").textContent).toBe("1 thing needs a look");
+    expect(page.one("look-text").textContent).toBe("1 alert");
     expect(page.one("look").dataset.clear).toBe("false");
     expect(sentences(page)).toEqual(["GPU 1 is gone · for 30 s"]);
     await page.advance(5000);
-    expect(page.one("look-text").textContent).toBe("2 things need a look");
+    expect(page.one("look-text").textContent).toBe("2 alerts");
     expect(sentences(page)[0]).toBe("GPU 1 is hot: 51 °C, 39 °C under where it slows down · for 4 min");
   });
 
@@ -5368,7 +5368,7 @@ describe("what needs a look", () => {
         }),
     });
     await page.open();
-    expect(toggle(page)).toBe("Events (4)");
+    expect(toggle(page)).toBe("Event history (4)");
     const open = () => [page.one("events-toggle").getAttribute("aria-expanded"), page.one("events-box").hidden];
     expect(open()).toEqual(["true", false]);
     await page.click(page.one("events-toggle"));
@@ -5391,7 +5391,7 @@ describe("what needs a look", () => {
   test("ten rows, then ten more with every press", async () => {
     const page = onEvents({ events: (rangeS) => eventsReply(rangeS, { happenings: range(25, began), truncated: true }) });
     await page.open();
-    expect(toggle(page)).toBe("Events (25+)");
+    expect(toggle(page)).toBe("Event history (25+)");
     expect(rows(page)).toHaveLength(10);
     await page.click(page.one("more-events"));
     expect(rows(page)).toHaveLength(20);
@@ -5405,7 +5405,7 @@ describe("what needs a look", () => {
   test("no event, and a time nobody watched is not told as one in which nothing happened", async () => {
     const page = onEvents({ events: (rangeS) => eventsReply(rangeS, { unknown: [{ fromS: NOW_S - 600, toS: NOW_S - 300 }] }) });
     await page.open();
-    expect(toggle(page)).toBe("Events (0) · not watched all the time");
+    expect(toggle(page)).toBe("Event history (0) · not watched all the time");
     expect(page.one("events-message").textContent).toMatch(/^No event in this range\. Nothing was watched from .* to .*: what happened then is not known\.$/);
   });
 
@@ -5438,7 +5438,7 @@ describe("what needs a look", () => {
   test("an answer that cannot be read says so and is asked for again after 15 seconds", async () => {
     const page = onEvents({ events: (rangeS, count) => (count === 1 ? reply(500, {}) : eventsReply(rangeS)) });
     await page.open();
-    expect(toggle(page)).toBe("Events");
+    expect(toggle(page)).toBe("Event history");
     expect(page.one("events-message").textContent).toBe("The events could not be read. Trying again.");
     await page.advance(15_000);
     expect(page.state.askedEvents.length).toBe(2);
@@ -5484,10 +5484,10 @@ describe("what needs a look", () => {
     await page.advance(40_000);
     expect(rows(page)).toHaveLength(1);
     await page.advance(10_000);
-    expect(toggle(page)).toBe("Events · not known");
+    expect(toggle(page)).toBe("Event history · not known");
     expect(rows(page)).toHaveLength(0);
     expect(page.one("events-table").hidden).toBe(true);
-    expect(page.one("events-message").textContent).toBe("The events could not be read. Trying again. What happened is not known now.");
+    expect(page.one("events-message").textContent).toBe("The events could not be read. Trying again. The event history is not known now.");
   });
 
   test("a refusal ends the Monitor; a chart that is enlarged beside the events leaves them there", async () => {
@@ -6173,18 +6173,18 @@ describe("the tabs", () => {
     const waiting = { summaries: [new Promise(() => {})] };
     expect([await ofTab(waiting, "overview"), await ofTab(waiting, "runs"), await ofEvents(waiting)]).toEqual(Array(3).fill("Loading"));
     const summary = (overrides) => ({ summaries: [reply(200, full(overrides))] });
-    expect(await ofHolders(summary({ holders: null }))).toBe("Who holds the cards is not known now");
+    expect(await ofHolders(summary({ holders: null }))).toBe("Which processes are on the cards is not known now");
     const nobody = { atMs: START_MS, list: [] };
     expect(await ofHolders(summary({ holders: nobody }))).toBe("No process is listed on the cards");
     // A list that is old says nothing of now.
     for (const old of [{ stale: true }, { quiet: true, quietState: "on" }]) {
-      expect(await ofHolders(summary({ holders: nobody, ...old }))).toBe("Who holds the cards is not known now");
+      expect(await ofHolders(summary({ holders: nobody, ...old }))).toBe("Which processes are on the cards is not known now");
     }
     // Cards that are not in the reading now may come back.
     const unseen = { gpus: [], holders: null };
     expect(await ofTab(summary(unseen), "runs")).toBe("Runs are read with the cards, and no card is known here");
     expect(await ofTab(summary(unseen), "overview")).toBe("No card has reported yet");
-    expect(await ofHolders(summary(unseen))).toBe("Who holds the cards is not known now");
+    expect(await ofHolders(summary(unseen))).toBe("Which processes are on the cards is not known now");
     // A server without cards is no fault that passes, whatever else its answer says.
     for (const also of [{}, { stale: true }, { quiet: true, quietState: "on" }]) {
       const bare = { provider: "none", ...unseen, ...also };
@@ -6193,7 +6193,7 @@ describe("the tabs", () => {
     }
     // One that does not tell who holds the cards has nothing to say of it.
     expect(await ofHolders(summary({ provider: "none", gpus: [], holders: undefined }))).toBeNull();
-    expect(await ofEvents({ ...summary({ watch: undefined }), events: null })).toBe("This server does not tell what happened");
+    expect(await ofEvents({ ...summary({ watch: undefined }), events: null })).toBe("This server sends no event history");
     expect([await ofTab({}, "overview"), await ofTab({}, "runs"), await ofHolders({}), await ofEvents({})]).toEqual(Array(4).fill(null));
   });
 
@@ -6215,14 +6215,14 @@ describe("the tabs", () => {
         expect([id, visible(line)]).toEqual([id, true]);
       }
       expect([textOf(part(page, "cards")), textOf(part(page, "look")), part(page, "more").hidden]).toEqual([
-        "1 of 2 cards held: vLLM · example-model", "✓Nothing needs a look", true,
+        "1 of 2 cards in use: vLLM · example-model", "✓No alerts", true,
       ]);
       expect(part(page, "cards").title).toBe("vLLM · example-org/example-model on GPU 0");
     });
 
     test("who has the cards leads to the map that says who has each of them, whatever is known of it", async () => {
       const nobody = { gpus: [card(0, { memoryUsedBytes: 0 })], holders: { atMs: START_MS, list: [] } };
-      for (const [own, words] of [[{}, "1 of 2 cards held: vLLM · example-model"], [nobody, "Cards free"], [{ holders: null }, "Who has the cards is not known"]]) {
+      for (const [own, words] of [[{}, "1 of 2 cards in use: vLLM · example-model"], [nobody, "Cards free"], [{ holders: null }, "Which cards are in use is not known"]]) {
         const page = telling({ summaries: [reply(200, full(own))] });
         await page.open({ tab: "runs" });
         expect(textOf(part(page, "cards"))).toBe(words);
@@ -6464,7 +6464,7 @@ describe("the tabs", () => {
     });
 
     describe("while it is not known who holds the cards", () => {
-      const NOT_KNOWN = "Who holds the cards is not known now";
+      const NOT_KNOWN = "Which processes are on the cards is not known now";
       const unheld = (overrides = {}) => reply(200, full({ ...nobody, ...overrides }));
       const resting = reply(200, paused({ holders: null, engines: null, health, watch: watch() }));
       const month = async (...summaries) => {
@@ -6701,10 +6701,10 @@ describe("the tabs", () => {
     test("nothing needs a look only when the server says so", async () => {
       const page = telling();
       await page.open();
-      expect([saying(page, "look"), visible(page.one("overview-all"))]).toEqual([["Nothing needs a look"], false]);
+      expect([saying(page, "look"), visible(page.one("overview-all"))]).toEqual([["No alerts"], false]);
       const older = telling({ summaries: [reply(200, answer())] });
       await older.open();
-      expect(saying(older, "look")).toEqual(["What needs a look is not known now"]);
+      expect(saying(older, "look")).toEqual(["Whether there are alerts is not known now"]);
     });
 
     test("one sentence about the server, which leads to its tab", async () => {
@@ -6811,7 +6811,7 @@ describe("the tabs", () => {
       expect([part(page, "overview") === el, el.find("host-monitor-reserved-job")[0] === job, page.doc.activeElement === tabButton(page, "overview")]).toEqual([true, true, true]);
       expect([el.getAttribute("role"), el.getAttribute("aria-live")]).toEqual([null, null]);
       // It is nothing that needs a look.
-      expect(page.one("overview-look").find("host-monitor-overview-none")[0].textContent).toBe("Nothing needs a look");
+      expect(page.one("overview-look").find("host-monitor-overview-none")[0].textContent).toBe("No alerts");
     });
   });
 });
@@ -7631,7 +7631,7 @@ describe("the details", () => {
       expect(page.state.askedSpans).toEqual([[keysOf(1), NOW_S - 540, NOW_S + 60]]);
       const facts = inSection(page, "time", "detail-fact").map((el) => [el.dataset.fact, el.find("host-monitor-detail-text")[0].textContent]);
       expect(facts.map(([id]) => id)).toEqual(["busy", "mem", "power", "temp"]);
-      expect(facts[0][1]).toBe("mean 15%, highest 25%");
+      expect(facts[0][1]).toBe("average 15%, peak 25%");
       expect(drawnIn(page).map(({ inputs }) => inputs.at(-1).series.map(({ key }) => key))).toEqual(keysOf(1).map((key) => [key]));
     });
   });
@@ -8494,7 +8494,7 @@ describe("the details", () => {
   });
 
   describe("what the Monitor reads", () => {
-    const TITLE = "What the Monitor reads";
+    const TITLE = "Data sources";
     const READS = place({ detail: { kind: "reads" } });
     const SECTIONS = ["reader", "driver", "engines", "files", "pauses", "not-counted"];
     const KINDS = [
@@ -8824,7 +8824,7 @@ describe("the details", () => {
           const page = withReads({ summaries: [told({ mayQuiet })] });
           await page.open();
           const way = menuButton(page, "more");
-          expect(page.one("more").find("host-monitor-menu-item").map((el) => el.textContent)).toEqual(["What is read", ...(mayQuiet ? ["Pause GPU sampling"] : [])]);
+          expect(page.one("more").find("host-monitor-menu-item").map((el) => el.textContent)).toEqual(["Data sources", ...(mayQuiet ? ["Pause GPU sampling"] : [])]);
           expect(readsEntry(page).title).toBe(describeAction("monitor-reads"));
           for (const tab of ["overview", "runs", "server"]) {
             await goTo(page, place({ tab }));
@@ -8872,7 +8872,7 @@ describe("the details", () => {
         await page.open();
         await page.click(switchOf(page));
         const way = page.one("confirm-reads");
-        expect([visible(way), way.tagName, way.textContent]).toEqual([true, "button", "What is read"]);
+        expect([visible(way), way.tagName, way.textContent]).toEqual([true, "button", "Data sources"]);
         way.focus();
         await page.click(way);
         expect([title(page), focusOn(page), page.one("confirm").hidden, page.state.quiet]).toEqual([TITLE, "detail-title", false, []]);
@@ -9092,7 +9092,7 @@ describe("the details", () => {
         await page.open();
         await page.click(page.all("overview-head")[0]);
         const [link] = inSection(page, "reads", "detail-link");
-        expect([visible(link), link.textContent]).toEqual([true, "What the Monitor reads now"]);
+        expect([visible(link), link.textContent]).toEqual([true, "Data sources now"]);
         page.one("view").scrollTop = 300;
         link.focus();
         await page.click(link);
@@ -9337,10 +9337,10 @@ describe("the details", () => {
             await page.open();
             const [concern] = page.all("overview-concern");
             expect([concern.find("host-monitor-overview-text")[0].textContent, concern.getAttribute("aria-label")]).toEqual([sentence, `${sentence}. Opens Server.`]);
-            expect([server(), none("look"), none("now")]).toEqual([`1 thing on the server needed a look ${began}`, [], ["Who holds the cards is not known now"]]);
+            expect([server(), none("look"), none("now")]).toEqual([`1 alert on the server ${began}`, [], ["Which processes are on the cards is not known now"]]);
             expect([visible(page.one("line-look")), page.one("line-text").textContent]).toEqual([true, sentence]);
             await goTo(page, place({ detail: { kind: "events" } }));
-            expect([page.one("look-text").textContent, page.all("look-item").map((el) => el.textContent)]).toEqual([`1 thing needed a look ${began}`, [sentence]]);
+            expect([page.one("look-text").textContent, page.all("look-item").map((el) => el.textContent)]).toEqual([`1 alert ${began}`, [sentence]]);
             await goTo(page, place());
 
             await nextSummary(page);

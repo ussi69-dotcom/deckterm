@@ -94,7 +94,7 @@
     const gpus = cardsOf(summary);
     if (gpus.length === 0 || summary.holders === undefined) return null;
     if (!knowsHolders(summary, { missedPolls })) {
-      return { text: "Who has the cards is not known", title: "" };
+      return { text: "Which cards are in use is not known", title: "" };
     }
     // In the order of their first card, whatever the order of the answer.
     const holders = data.holderRows(summary.holders).map(({ id, cards }) => {
@@ -117,8 +117,8 @@
     }
     const most = holders.reduce((first, holder) => (holder.held.length > first.held.length ? holder : first));
     const more = holders.length > 1 ? ` +${holders.length - 1}` : "";
-    const rest = unlisted > 0 ? ` · ${unlisted} with no process listed` : "";
-    return { text: `${held.size} of ${gpus.length} cards held: ${most.short}${more}${rest}`, title };
+    const rest = unlisted > 0 ? ` · ${unlisted} more with no process listed` : "";
+    return { text: `${held.size} of ${gpus.length} cards in use: ${most.short}${more}${rest}`, title };
   }
 
   // The first thing that needs a look, the place it leads to, and how many more there
