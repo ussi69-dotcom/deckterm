@@ -62,7 +62,7 @@
 
   function measuringPart(view, kit) {
     const {
-      now, doc, data, references, RUN_ROWS, REVEAL_MARGIN_PX, RUNS_SENTENCE, USAGE_PARTS, element,
+      now, doc, data, filters, references, RUN_ROWS, REVEAL_MARGIN_PX, RUNS_SENTENCE, USAGE_PARTS, element,
       button, icon, cardName, arrange, write, buildRadios, markRadio, buildSection, buildTable,
       buildRow,
     } = kit;
@@ -554,12 +554,12 @@
       view.ui.runsSentence = usage ? `${RUNS_SENTENCE} ${USAGE_SENTENCE}` : RUNS_SENTENCE;
       view.ui.moreRuns.hidden = all.length <= next.length;
       view.ui.earlierTable.hidden = all.length === 0;
-      drawFilteredOut(view.ui.earlierNone, view.ui.filteredOut.earlier, knownFrom);
+      drawFilteredOut(view.ui.earlierNone, view.ui.filteredOut.earlier, knownFrom, filters.NONE_ENDED_TEXT);
     }
 
     // In place of what the filter leaves nothing of.
-    function drawFilteredOut(el, isOut, knownFrom) {
-      view.writeInstead(el, { nothing: isOut && knownFrom === "", text: isOut ? knownFrom : "" });
+    function drawFilteredOut(el, isOut, knownFrom, told) {
+      view.writeInstead(el, { nothing: isOut && knownFrom === "", text: isOut ? knownFrom : "", told });
       el.hidden = !isOut;
     }
 

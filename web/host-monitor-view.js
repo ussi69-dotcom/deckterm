@@ -2067,7 +2067,7 @@
         const text = data.valueNow(panel, view.summary, view.mode, view.filterNow());
         const why = whyHeld(panel);
         // Beside a line of a time that is over it says of when it is.
-        write(value, view.time === null || why ? text : `now ${text}`);
+        write(value, view.time === null || why ? text : `now ${text.replace(/^[A-Z](?=[a-z])/, (first) => first.toLowerCase())}`);
         value.title = why;
         el.setAttribute("aria-label", why || `${panel.title}, now ${text}`);
       }
