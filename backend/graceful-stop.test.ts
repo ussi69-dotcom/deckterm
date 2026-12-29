@@ -392,7 +392,10 @@ test("the switches for the engines, for who uses the server, for its health and 
     ],
   ] as const) {
     const h = await startChild({ tmux: false, graceMs: 1000, tellMonitor: true, settings });
-    expect(h.output()).toContain(`[monitor] ${JSON.stringify(made)}\n`);
+    // The server answers before it makes the monitor, so the line may come a moment later.
+    const line = `[monitor] ${JSON.stringify(made)}\n`;
+    for (let i = 0; i < 100 && !h.output().includes(line); i++) await Bun.sleep(50);
+    expect(h.output()).toContain(line);
     h.child.kill("SIGTERM");
     expect(await exitWithin(h.child, 5000)).toBe(0);
   }
