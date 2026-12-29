@@ -1268,7 +1268,7 @@ describe("runs over time", () => {
     expect(one("runs-toggle").getAttribute("aria-expanded")).toBe(String(!one("earlier").hidden));
     return !one("earlier").hidden;
   };
-  const openList = (page) => page.click(page.one("runs-toggle"));
+  const closeList = (page) => page.click(page.one("runs-toggle"));
   const message = ({ one }) => (one("runs-message").hidden ? "" : one("runs-message").textContent);
 
   describe("asking for them", () => {
@@ -1786,7 +1786,6 @@ describe("runs over time", () => {
         const many = manyEnded(12);
         const page = changing(many.slice(0, 10), many);
         await page.open();
-        await openList(page);
         const last = rowsOf(page)[9];
         last.focus();
         await page.advance(15_000);
@@ -1803,7 +1802,6 @@ describe("runs over time", () => {
       test("the run of the focused row goes: to the line above it", async () => {
         const page = changing(list, list.slice(1));
         await page.open();
-        await openList(page);
         // "a" is the last but one to have ended.
         const row = rowsOf(page).find((el) => el.title.includes("GPU 0") && el === rowsOf(page)[4]);
         row.focus();
@@ -1816,7 +1814,6 @@ describe("runs over time", () => {
         for (const part of ["run-segment", "runs-toggle", "earlier-run"]) {
           const page = withRuns((rangeS, count) => (count === 1 ? runsReply(rangeS, [running, ended()]) : reply(404, {})), four);
           await page.open();
-          await openList(page);
           page.one(part).focus();
           await page.advance(15_000);
           expect(page.one("runs").hidden).toBe(true);
@@ -1904,28 +1901,36 @@ describe("runs over time", () => {
   });
 
   describe("earlier runs", () => {
-    test("behind a line with their count, closed until it is pressed, open for as long as the Monitor is", async () => {
+    test("behind a line with their count, open until it is pressed, and closed for as long as the Monitor is open", async () => {
       const page = withRuns((rangeS) => runsReply(rangeS, rangeS === 300 ? [runOf()] : [ended(), ended({ id: "c:new" }), runOf()]));
       await page.open();
-      expect([toggle(page), listOpen(page)]).toEqual(["Run history (2)", false]);
+      expect([toggle(page), listOpen(page)]).toEqual(["Run history (2)", true]);
       const line = page.one("runs-toggle");
       expect([line.tagName, line.getAttribute("aria-controls")]).toEqual(["button", page.one("earlier").id]);
-      await openList(page);
-      expect(listOpen(page)).toBe(true);
       await page.advance(15_000);
       expect(listOpen(page)).toBe(true);
+      await closeList(page);
+      expect(listOpen(page)).toBe(false);
+      await page.advance(15_000);
+      expect(listOpen(page)).toBe(false);
       // A range without an ended run has no line, and does not forget the choice.
       await page.click(page.rangeButton("5 min"));
       expect([toggle(page), page.one("earlier").hidden]).toEqual([null, true]);
       await page.click(page.rangeButton("1 h"));
-      expect([toggle(page), listOpen(page)]).toEqual(["Run history (2)", true]);
-      await openList(page);
-      expect(listOpen(page)).toBe(false);
+      expect([toggle(page), listOpen(page)]).toEqual(["Run history (2)", false]);
+      await page.click(line);
+      expect(listOpen(page)).toBe(true);
+      // Opened anew it starts as before.
+      await closeList(page);
+      page.view.close();
+      await page.open();
+      expect(listOpen(page)).toBe(true);
     });
 
     test("selecting an ended run in the band opens them at its row", async () => {
       const page = withRuns([...manyEnded(25), runOf()]);
       await page.open();
+      await closeList(page);
       const view = page.one("view");
       view.scrollTop = 100;
       view.rect = { top: 0, bottom: 600 };
@@ -1987,6 +1992,7 @@ describe("runs over time", () => {
     test("selecting a run that is still held opens nothing", async () => {
       const page = withRuns([ended(), runOf()]);
       await page.open();
+      await closeList(page);
       await page.click(segments(page, 0)[0]);
       expect(listOpen(page)).toBe(false);
     });
@@ -2269,6 +2275,7 @@ describe("runs over time", () => {
       expect([stretch.dataset.state, stretch.textContent, stretch.style.width]).toEqual(["recorded", "16-02", "33.333%"]);
       expect(stretch.title).toStartWith(ONLY);
       expect(stretch.getAttribute("aria-label")).toBe(stretch.title);
+      await closeList(page);
       await page.click(stretch);
       expect([toggle(page), listOpen(page)]).toEqual(["Run history (2)", true]);
       expect(lit(rowsOf(page))).toEqual([true, false]);
@@ -2310,7 +2317,6 @@ describe("runs over time", () => {
       const usage = { utilPercent: 87, powerW: 640, energyWh: 48, hottestC: 78, coveredS: 270, lengthS: 270 };
       const page = withMissed([ended({ usage })], [missed()]);
       await page.open();
-      await openList(page);
       expect(shownHeads(page)).toContain("Run record");
       const [own, seen] = rowsOf(page);
       expect(["who", "model", "cards", "memory", "busy", "energy"].map((name) => cell(own, name).textContent)).toEqual(["16-02", "n/a", "n/a", "n/a", "n/a", "n/a"]);
@@ -2364,6 +2370,7 @@ describe("runs over time", () => {
         "16-02", "n/a", "1,840", "n/a", "from the record only: no run the Monitor recorded belongs to it",
       ]);
       expect(page.all("compare-sentence").map((el) => el.textContent).join(" ")).toContain("2 of 2 compared runs are known from their records only");
+      await closeList(page);
       await page.click(page.all("compared-open")[0]);
       expect(listOpen(page)).toBe(true);
     });
@@ -2372,7 +2379,6 @@ describe("runs over time", () => {
       const MARKUP = "<b>bold</b>";
       const page = withMissed([], [missed({}, { label: MARKUP, axis: MARKUP, value: MARKUP, marks: [MARKUP] })]);
       await page.open();
-      await openList(page);
       const [own] = rowsOf(page);
       expect([cell(own, "who").textContent, cell(own, "who").children.length]).toEqual([MARKUP, 0]);
       expect([cell(own, "source").textContent.includes(MARKUP), cell(own, "source").children.length]).toEqual([true, 0]);
@@ -2382,7 +2388,6 @@ describe("runs over time", () => {
     test("a server without the fields: no lane, no line, no column of them", async () => {
       const page = withRuns([ended()]);
       await page.open();
-      await openList(page);
       expect(page.all("run-lane")).toHaveLength(2);
       expect([toggle(page), note(page)]).toEqual(["Run history (1)", ""]);
       expect(shownHeads(page)).not.toContain("Run record");
@@ -2777,7 +2782,6 @@ describe("runs over time", () => {
         for (const nameOf of [(page) => names(page)[1], (page) => names(page)[0]]) {
           const page = await opened((rangeS, count) => withRecords(rangeS, count === 1 ? [SERIES[0], warm] : [SERIES[0], warm, recorded(4, "8", 900, { reference: true })]));
           expect(names(page).map((el) => el.textContent)).toEqual([SIXTEEN, EIGHT]);
-          await openList(page);
           const name = nameOf(page);
           name.focus();
           // As in a browser, where a moved element loses the focus on its way.
@@ -2848,7 +2852,6 @@ describe("runs over time", () => {
         const words = { label: MARKUP, axis: MARKUP, value: MARKUP, marks: [MARKUP] };
         const page = await openedWith([recorded(2, "16", 1000, words), recorded(3, "16", 1000, { ...words, kind: MARKUP })]);
         await page.click(names(page)[0]);
-        await openList(page);
         const [first, second] = detail(page)[0].find("host-monitor-compared-run");
         const label = part(first, "label");
         expect([label.textContent, label.children.length]).toEqual([MARKUP, 0]);
@@ -2868,7 +2871,6 @@ describe("runs over time", () => {
       const day = async () => {
         const page = await opened(MIXED);
         await page.click(page.rangeButton(DAY));
-        await openList(page);
         return page;
       };
 
@@ -2937,6 +2939,7 @@ describe("runs over time", () => {
         await page.click(names(page)[1]);
         page.one("view").rect = { top: 0, bottom: 600 };
         const [button] = runButtons(page);
+        await closeList(page);
         expect(listOpen(page)).toBe(false);
         await page.click(button);
         expect(listOpen(page)).toBe(true);
@@ -6641,9 +6644,9 @@ describe("the tabs", () => {
       // The newest first.
       expect(page.all("engine-run").map(samples)).toEqual([[LATE], [EARLY]]);
       expect([samples(rows(page, "head")[0]), inside(rows(page, "card")[0], "fill").style.background]).toEqual([[LATE], LATE]);
-      // The band on Runs keeps the colours of the cards.
-      expect(page.all("run-segment").map((el) => el.style.color)).toEqual([undefined, undefined, undefined]);
-      expect(page.all("run-track")[1].style.color).toBe("var(--chart-gpu-1)");
+      // The same on the band under Runs, whose lanes have the marks of their cards without the cards' colours.
+      expect(page.all("run-segment").map((el) => el.style.color)).toEqual([EARLY, LATE, EARLY]);
+      expect(page.all("run-card").map((el) => [el.textContent, inside(el, "mark").style.color])).toEqual([["●GPU 0", "var(--secondary)"], ["■GPU 1", "var(--secondary)"]]);
     });
 
     test("it asks for the engines' lines and for what is chosen of the cards in one request", async () => {
@@ -7641,7 +7644,6 @@ describe("the details", () => {
     test("the tab keeps its scroll place and its open list, and the pressed row gets the keyboard", async () => {
       const page = telling();
       await page.open({ tab: "runs" });
-      await page.click(page.one("runs-toggle"));
       const view = page.one("view");
       view.scrollTop = 240;
       await page.click(lead(page.one("earlier-run")));
@@ -7657,7 +7659,6 @@ describe("the details", () => {
     test("without the row the chosen tab gets it", async () => {
       const page = telling({ runs: (rangeS, count) => runsReply(rangeS, count === 1 ? BOTH : [BOTH[0]]), run: () => oneReply([BOTH[1]]) });
       await page.open({ tab: "runs" });
-      await page.click(page.one("runs-toggle"));
       await page.click(lead(page.one("earlier-run")));
       await page.advance(15_000);
       await goTo(page, place({ tab: "runs" }));
@@ -7966,7 +7967,6 @@ describe("the details", () => {
     test("a mark comes with a row that is drawn later, too", async () => {
       const page = wide();
       await page.open({ place: ofRun(OTHER, { tab: "runs" }) });
-      await page.click(page.one("runs-toggle"));
       const [row] = page.all("earlier-run");
       expect([lead(row).dataset.leads, isMarked(lead(row))]).toEqual([`run ${OTHER}`, true]);
     });
@@ -8208,7 +8208,6 @@ describe("the details", () => {
     test("Runs, an earlier run: its name has the row's stop of the Tab key", async () => {
       const page = telling();
       await page.open({ tab: "runs" });
-      await page.click(page.one("runs-toggle"));
       const row = page.one("earlier-run");
       const name = lead(row);
       expect([name.tagName, name.textContent, row.tabIndex]).toEqual(["button", "SGLang", -1]);
@@ -8224,7 +8223,6 @@ describe("the details", () => {
       const many = range(12, (i) => over(`c:${i}`, { ref: String(i).padStart(12, "0"), endedAtS: NOW_S - 100 - i }));
       const page = telling({ runs: many });
       await page.open({ tab: "runs" });
-      await page.click(page.one("runs-toggle"));
       page.one("more-runs").focus();
       await page.click(page.one("more-runs"));
       expect(page.doc.activeElement).toBe(lead(page.all("earlier-run")[10]));
@@ -8234,7 +8232,6 @@ describe("the details", () => {
       const many = range(12, (i) => over(`c:${i}`, { ref: String(i).padStart(12, "0"), firstSeenS: NOW_S - 800 + i * 20, endedAtS: NOW_S - 790 + i * 20 }));
       const page = telling({ runs: (rangeS, count) => runsReply(rangeS, count === 1 ? many.slice(0, 10) : many) });
       await page.open({ tab: "runs" });
-      await page.click(page.one("runs-toggle"));
       // The oldest, at the end of the ten that are shown.
       const name = lead(page.all("earlier-run")[9]);
       name.focus();
@@ -8256,7 +8253,6 @@ describe("the details", () => {
       const [first, second] = [over("c:a", { ref: REF }), over("c:b", { endedAtS: NOW_S - 600 })];
       const page = telling({ runs: (rangeS, count) => runsReply(rangeS, count === 1 ? [first, second] : [first, { ...second, endedAtS: NOW_S - 100 }]) });
       await page.open({ tab: "runs" });
-      await page.click(page.one("runs-toggle"));
       const row = page.all("earlier-run")[1];
       const name = lead(row);
       name.focus();

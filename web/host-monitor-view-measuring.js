@@ -67,7 +67,7 @@
       buildRow,
     } = kit;
 
-    // The runs that ended, behind a line that opens them.
+    // The runs that ended, behind a line that closes and opens them.
     function buildEarlier() {
       view.ui.runsToggle = button("runs-toggle", "", () => {
         view.earlierOpen = !view.earlierOpen;
@@ -152,9 +152,9 @@
     // line under the charts' cursor over all of them. Two tabs have one each.
     //   label: its name for who hears it; press(el, key): a segment was pressed;
     //   opens: the name of the list for the way back from a detail (data-opens), or null;
-    //   byModel: a segment has the colour of its model and not that of its card, and the
-    //   lanes are named without the mark that ties a card to its lines.
-    function buildBand({ label, press, opens = null, byModel = false }) {
+    //   marks: whether a lane's name has the mark of its card, as the cards in the tables of
+    //   its tab have. Without the card's colour: a colour is a model here.
+    function buildBand({ label, press, opens = null, marks = false }) {
       // Plain groups: the arrow keys work here without a role that promises
       // more. This one takes the focus when the last segment goes (keepFocus).
       const el = element("div", "run-band");
@@ -179,7 +179,7 @@
       lanes.append(plot, edgeRow, note);
       el.append(message, lanes);
       const band = {
-        el, message, lanes, list, cursor, edges, note, press, opens, byModel,
+        el, message, lanes, list, cursor, edges, note, press, opens, marks,
         // Says what the hatch is. It stands in the heading, which is not the band's.
         hatch: element("span", "runs-key", "Not read"),
         // The lanes by their names, and from top to bottom.
@@ -202,7 +202,7 @@
         drawRunDetails();
         selectRun(segment, key);
       };
-      view.ui.band = buildBand({ label: "Runs per card", press });
+      view.ui.band = buildBand({ label: "Runs per card", press, marks: true });
       header.append(view.ui.band.hatch);
       view.ui.runText = element("p", "run-text", RUNS_SENTENCE);
       view.ui.runDetails = button("run-details", "", () => {
@@ -259,6 +259,7 @@
       const focused = view.ui.runs.contains(held);
       const inCompare = [view.ui.compareToggle, view.ui.compare].some((part) => part.contains(held));
       const answer = shownRuns();
+      const looks = view.looksNow();
       const drawn = answer ? { ...runRange(answer), cards: typeof view.mode === "number" ? [view.mode] : view.cards() } : null;
       const waiting = answer !== null && view.runsRangeS !== view.rangeS;
       view.ui.view.dataset.waitingRuns = String(waiting);
@@ -266,7 +267,7 @@
       if (!view.asks().history) view.ui.view.dataset.waiting = String(waiting && view.asks().runs);
       view.ui.runTexts.clear();
       view.drawOverviewLanes(answer, drawn);
-      drawBand(view.ui.band, drawn && data.runBand(answer, drawn));
+      drawBand(view.ui.band, drawn && data.runBand(answer, { ...drawn, looks }));
       drawEarlier(drawn ? data.runRows(answer, drawn) : [], {
         truncated: answer?.truncated,
         recordedTruncated: answer?.recordedTruncated,
@@ -393,18 +394,18 @@
       if (next) lane.segments.get(next.key).el.focus();
     }
 
-    function buildLane({ byModel }, lane) {
+    function buildLane({ marks }, lane) {
       const el = element("div", "run-lane");
       el.setAttribute("role", "group");
       el.setAttribute("aria-label", lane.label);
       const track = element("div", "run-track");
-      // The segments take their colour from here, unless each has its own.
-      track.style.color = byModel ? "var(--secondary)" : `var(${lane.token})`;
+      // That of a segment without a model, which is known from its record alone.
+      track.style.color = "var(--secondary)";
       const gapList = element("div", "run-gaps");
       const segmentList = element("div", "run-segments");
       // What was not read lies over the runs that passed through it, too.
       track.append(segmentList, gapList);
-      el.append(byModel ? element("span", "run-card", lane.label) : cardName("run-card", lane), track);
+      el.append(marks ? cardName("run-card", { ...lane, token: "--secondary" }) : element("span", "run-card", lane.label), track);
       // list: the segments as data, in the order of their start.
       return { el, index: lane.index, track, gapList, segmentList, gaps: new Map(), segments: new Map(), list: [] };
     }

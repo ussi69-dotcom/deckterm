@@ -710,7 +710,7 @@
       view.families = [];
       view.calledSeries = null;
       view.calledTop = null;
-      view.earlierOpen = false;
+      view.earlierOpen = true;
       view.runRowsShown = RUN_ROWS;
       view.compareOpen = false;
       view.compareFigure = null;

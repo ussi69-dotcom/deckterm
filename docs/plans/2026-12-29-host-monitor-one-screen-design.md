@@ -47,6 +47,7 @@ On a page that is not narrow, the cards, the lanes and the tokens are in view wi
 - Every card has a lane, whatever is chosen for the charts. A press on a segment opens its run at once. The segments
   keep the arrow keys of the band under Runs, whose code they share, and what was not read is hatched as there.
 - The plots begin behind an axis of the same width in all charts, so that a moment is at one place in all of them and in the lanes.
+- "Run history" on Runs is open as the Monitor opens; who closes it by its line keeps it closed until the Monitor is closed.
 - "Tokens per second" and its table are there only while the server reads engines.
 - An enlarged chart has the room for itself: every other part of the tab goes until it is brought back.
 
@@ -186,7 +187,8 @@ in the lanes, the chart and the table; cards are told apart by number and place.
   with other patterns.
 - A line of which nobody knows whose it is has the server's look.
 - The order is that of the shown range: with another range, or when the oldest run leaves it, a colour can change, everywhere at once.
-- A run's own detail draws its line in the same colour. The band under Runs keeps the colours of the cards.
+- A run's own detail draws its line in the same colour, and the band under Runs its segments. The lanes there have the marks of
+  their cards, as the cards in the tables of that tab, and not their colours.
 
 ## Steps
 
