@@ -71,6 +71,15 @@
     return { history: asks("history"), runs: asks("runs"), events: asks("events"), energy: asks("energy"), services: asks("services") };
   }
 
+  // The tabs that have ways to a detail of each kind, by which it stays open beside the
+  // content when the tab changes (web/host-monitor-view.js).
+  const DETAIL_TABS = new Map([
+    ["run", ["overview", "measuring", "services", "cards"]],
+    ["card", ["overview", "measuring", "services", "cards"]],
+    ["service", ["services"]],
+  ]);
+  const keepsDetail = (tab, kind) => (DETAIL_TABS.get(kind) ?? []).includes(tab);
+
   // What the tile of a card in the reading says of who holds it (holderLine).
   function cardLine(summary, { index, memoryUsedBytes, utilPercent, powerW }, { missedPolls = 0 } = {}) {
     const unheld = data.unheldState(summary, index, { missedPolls });
@@ -130,7 +139,7 @@
     return { clear: false, text: first.text, panel: first.panel ?? null, more: others.length };
   }
 
-  const HostMonitorTabs = { TABS, asksOf, cardLine, cardsPart, knowsHolders, lookPart, tabOf, tabsFor };
+  const HostMonitorTabs = { TABS, asksOf, cardLine, cardsPart, keepsDetail, knowsHolders, lookPart, tabOf, tabsFor };
 
   if (typeof window !== "undefined") {
     window.HostMonitorTabs = HostMonitorTabs;

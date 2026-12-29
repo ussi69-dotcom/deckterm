@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import * as data from "./host-monitor-data";
-import { TABS, asksOf, cardLine, cardsPart, knowsHolders, lookPart, tabOf, tabsFor } from "./host-monitor-tabs";
+import { TABS, asksOf, cardLine, cardsPart, keepsDetail, knowsHolders, lookPart, tabOf, tabsFor } from "./host-monitor-tabs";
 
 const GIB = 1024 * 1024 * 1024;
 const AT_S = 1_800_000_000;
@@ -158,6 +158,17 @@ test("what each tab asks for beside the summary", () => {
   for (const tab of ["nothing", "constructor", null]) {
     expect(asksOf(tab)).toEqual({ history: false, runs: false, events: false, energy: false, services: false });
   }
+});
+
+test("the tabs beside which a detail of each kind stays", () => {
+  const kept = (kind) => ALL.filter((tab) => keepsDetail(tab, kind));
+  expect(["run", "card", "service", "reads", "nothing"].map(kept)).toEqual([
+    ["overview", "measuring", "services", "cards"],
+    ["overview", "measuring", "services", "cards"],
+    ["services"],
+    [],
+    [],
+  ]);
 });
 
 describe("who has the cards, on top", () => {
