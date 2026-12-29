@@ -2130,8 +2130,8 @@ describe("the engines' panel", () => {
     const chart = (more = {}) => chartInput(ENGINE_PANEL, { keys, history, summary: both, mode: "cards", ...more });
     const { format, series, ...input } = chart();
     expect(series.map(({ color, dash, width }) => [color, dash, width])).toEqual([
+      ["--chart-gpu-0", [], 1.5],
       ["--chart-gpu-1", [9, 4], 1.5],
-      ["--chart-gpu-2", [3, 3], 1.5],
       ["--chart-summary", [], 1.5],
     ]);
     expect(series[0]).toMatchObject({ values: [100, 150], min: [90, 140], max: [110, 160] });
