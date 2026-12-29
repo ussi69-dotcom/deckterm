@@ -37,7 +37,7 @@
     // Offered only where the host monitor answers this person.
     monitor:
       "GPU cards and server, 30 days back: Overview with the services, Runs, Server and its health, the events",
-    // The button "What is read" on the Monitor's line on top.
+    // The entry "What is read" in the menu "More" on the Monitor's line on top.
     "monitor-reads":
       "What the Monitor itself reads on this server, how often and since when, and what a pause of it stops",
     // The Monitor's part "Defined services" and the three buttons in a service's detail.

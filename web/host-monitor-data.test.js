@@ -159,8 +159,8 @@ describe("ranges", () => {
       ["1 h", 3600],
       ["6 h", 21600],
       ["24 h", 86400],
-      ["7 d", 604800],
-      ["30 d", 2592000],
+      ["7 days", 604800],
+      ["30 days", 2592000],
     ]);
     expect(RANGES.filter((range) => range.initial).map((range) => range.seconds)).toEqual([21_600]);
   });
@@ -3618,7 +3618,7 @@ describe("energy over time", () => {
     test("a total without bars for a short range, with a line that says where they are", () => {
       const shown = shownAt("2026-02-03T14:30:00Z", { rangeS: 6 * 3600, all: steady(570) });
       expect(shown).toMatchObject({ value: "Total 3.42 kWh", known: true, bars: [], cards: [], apart: false });
-      expect(shown.note).toBe("Choose 24 h for a bar per hour, 7 d or 30 d for a bar per day.");
+      expect(shown.note).toBe("Choose 24 h for a bar per hour, 7 days or 30 days for a bar per day.");
     });
 
     test("at least, with how long was read of how long, at the bar and below the total", () => {
@@ -3636,7 +3636,7 @@ describe("energy over time", () => {
       ]);
       expect(shown.bars.map(({ state, share }) => [state, share])).toEqual([["known", 100], ["least", 50], ["unknown", null]]);
       const short = (coveredS) => shownAt("2026-02-03T14:30:00Z", { rangeS: 6 * 3600, all: { watts: () => 300, read: () => coveredS } });
-      expect(short(7800).note).toBe("Read for 2 h 10 min of 6 h. Choose 24 h for a bar per hour, 7 d or 30 d for a bar per day.");
+      expect(short(7800).note).toBe("Read for 2 h 10 min of 6 h. Choose 24 h for a bar per hour, 7 days or 30 days for a bar per day.");
       expect(short(7800).value).toBe("at least 650 Wh");
       const five = shownAt("2026-02-03T14:30:00Z", { rangeS: 300, all: { watts: () => 300, read: () => 200 } });
       expect(five.note).toStartWith("Read for 3 of 5 min. ");

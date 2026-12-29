@@ -588,7 +588,9 @@
     };
     Object.assign(kit, resolvePart("dom")(view, kit));
     Object.freeze(kit);
-    const { element, button, option, icon, write, buildRadios, markRadio, closeMenu } = kit;
+    const { element, button, icon, write, buildRadios, markRadio, buildMenu, drawMenu, closeMenu } = kit;
+    // The ranges with a button each in a wide window.
+    const OFTEN = data.RANGES.filter(({ seldom }) => !seldom);
 
     // Puts functions on view, for the other files to call. Never over what is there: a piece
     // of the state, or a function of another file.
@@ -1484,7 +1486,6 @@
     async function setQuiet(quiet) {
       if (!mayQuiet()) return;
       view.ui.confirm.hidden = true;
-      closeQuietMenu();
       view.ui.error = "";
       view.ui.refusedByHost = false;
       const asking = quietRequest.send(() => [postQuiet(quiet)]);
@@ -1528,7 +1529,7 @@
       // Without a pointer they tell of now too, and the next summary can be long in coming.
       view.drawLegends();
       // The button gave the focus away while it was disabled.
-      if (!doc.activeElement || doc.activeElement === doc.body) (heldByHost() ? focusBesideQuiet : focusQuiet)();
+      if (!doc.activeElement || doc.activeElement === doc.body) focusQuiet();
     }
 
     // ------------------------------------------------------------- elements
@@ -1547,29 +1548,26 @@
       return status;
     }
 
-    function buildQuiet() {
-      view.ui.quiet = element("div", "quiet");
-      view.ui.quiet.hidden = true;
-      view.ui.more = button("more", "", () => (view.ui.quiet.dataset.menu === "open" ? closeQuietMenu() : openQuietMenu()));
-      view.ui.more.append(icon("ellipsis", "⋯"));
-      view.ui.more.setAttribute("aria-label", "More");
-      view.ui.more.setAttribute("aria-expanded", "false");
-      view.ui.quietButton = button("quiet-button", "Pause GPU sampling", () => {
-        // Resuming goes without a question only when the cards are known to be free.
-        if (view.summary.quiet && data.cardsNow(view.summary) === "free") void setQuiet(false);
-        else askBeforeSwitch(!view.summary.quiet);
+    // While it is paused the way out of that stands on the line itself.
+    function buildResume() {
+      view.ui.resume = button("resume", "Resume", () => {
+        // Without a question only when the cards are known to be free.
+        if (data.cardsNow(view.summary) === "free") void setQuiet(false);
+        else askBeforeSwitch(false);
       });
-      view.ui.quiet.append(view.ui.more, view.ui.quietButton);
-      return view.ui.quiet;
+      view.ui.resume.setAttribute("aria-label", "Resume GPU sampling");
+      view.ui.resume.hidden = true;
+      return view.ui.resume;
     }
 
-    // Says on every tab what the Monitor reads, also to who may not pause it.
-    function buildLineReads() {
-      view.ui.lineReads = button("line-reads", READS_TEXT, () => openReads(view.ui.lineReads));
-      view.ui.lineReads.title = resolveGuide()?.describeAction?.("monitor-reads") ?? "";
-      view.ui.lineReads.dataset.opens = "line reads";
-      view.ui.lineReads.hidden = true;
-      return view.ui.lineReads;
+    // What is needed seldom, on every tab (drawQuiet).
+    function buildMore() {
+      view.ui.more = buildMenu("more", "More");
+      const { el, opener, words } = view.ui.more;
+      opener.insertBefore(icon("ellipsis", "⋯"), words);
+      opener.dataset.opens = "line reads";
+      el.hidden = true;
+      return el;
     }
 
     function buildConfirm() {
@@ -1593,14 +1591,20 @@
     }
 
     function buildRanges() {
-      const choices = data.RANGES.map(({ label, seconds }) => ({ label, choose: () => setRange(seconds) }));
+      const choices = OFTEN.map(({ label, seconds }) => ({ label, choose: () => setRange(seconds) }));
       const { el, buttons } = buildRadios("ranges", "range", "Time range", choices);
-      Object.assign(view.ui, { ranges: el, rangeButtons: buttons });
-      view.ui.rangeMenu = element("select", "range-menu");
-      view.ui.rangeMenu.setAttribute("aria-label", "Time range");
-      view.ui.rangeMenu.append(...data.RANGES.map(({ label, seconds }) => option(seconds, label)));
-      view.ui.rangeMenu.addEventListener("change", () => setRange(Number(view.ui.rangeMenu.value)));
-      return [view.ui.ranges, view.ui.rangeMenu];
+      const [others, all] = [buildMenu("other-ranges", "Other time range"), buildMenu("all-ranges", "Time range")];
+      Object.assign(view.ui, { rangeButtons: buttons, otherRanges: others, allRanges: all });
+      return [el, others.el, all.el];
+    }
+
+    function drawRanges() {
+      const entryOf = ({ label, seconds }) => ({ id: seconds, label, chosen: seconds === view.rangeS, choose: () => setRange(seconds) });
+      drawMenu(view.ui.otherRanges, data.RANGES.filter(({ seldom }) => seldom).map(entryOf), { resting: "Other" });
+      drawMenu(view.ui.allRanges, data.RANGES.map(entryOf));
+      OFTEN.forEach(({ seconds }, place) => markRadio(view.ui.rangeButtons[place], seconds === view.rangeS));
+      // With one of the menu chosen the group is still a stop of the Tab key.
+      if (OFTEN.every(({ seconds }) => seconds !== view.rangeS)) view.ui.rangeButtons[0].tabIndex = 0;
     }
 
     function buildControls() {
@@ -1630,7 +1634,7 @@
       view.ui.lineLook.append(view.ui.lineMark, view.ui.lineText);
       view.ui.lineMore = button("line-more", "", () => view.openEvents(view.ui.lineMore));
       view.ui.lineMore.dataset.opens = "line more";
-      line.append(buildStatus(), buildQuiet(), buildLineReads(), view.ui.lineCards, view.ui.lineServices, view.ui.lineLook, view.ui.lineMore);
+      line.append(buildStatus(), buildResume(), buildMore(), view.ui.lineCards, view.ui.lineServices, view.ui.lineLook, view.ui.lineMore);
       return line;
     }
 
@@ -1724,9 +1728,6 @@
       view.ui.view.append(view.ui.bar, content);
       drawTabs();
       view.ui.view.addEventListener("keydown", onKeydown);
-      view.ui.view.addEventListener("click", (event) => {
-        if (!view.ui?.quiet.contains(event.target)) closeQuietMenu();
-      });
       root.replaceChildren(view.ui.view);
       for (const entry of view.ui.panels.values()) view.startChart(entry);
       drawIcons(view.ui.view);
@@ -1753,28 +1754,29 @@
       onState?.({ ...line, error: view.ui.error });
     }
 
+    // The switch, and the menu that has it while nothing is paused. What the Monitor reads is
+    // told there too, also to who may not pause it.
     function drawQuiet() {
-      const held = doc.activeElement;
-      const usable = mayQuiet();
-      view.ui.lineReads.hidden = !tellsReads();
-      view.ui.confirmReads.hidden = !tellsReads();
-      view.ui.quiet.hidden = !usable;
-      if (!usable) {
-        view.ui.confirm.hidden = true;
-        closeQuietMenu();
+      const parts = [view.ui.resume, view.ui.more.el, view.ui.confirm];
+      const hadKeyboard = parts.map((part) => part.contains(doc.activeElement));
+      const [usable, busy, isPaused] = [mayQuiet(), quietRequest.busy(), Boolean(view.summary?.quiet)];
+      const entries = [];
+      if (tellsReads()) {
+        entries.push({ id: "reads", label: READS_TEXT, title: kit.tooltipOf("monitor-reads"), choose: () => openReads(view.ui.more.opener) });
       }
+      if (usable && !isPaused && !busy) entries.push({ id: "pause-cards", label: "Pause GPU sampling", choose: () => askBeforeSwitch(true) });
+      drawMenu(view.ui.more, entries, { resting: "More" });
+      view.ui.more.el.hidden = entries.length === 0;
+      view.ui.resume.hidden = !usable || !isPaused;
+      view.ui.resume.disabled = busy;
+      view.ui.confirmReads.hidden = !tellsReads();
+      if (!usable) view.ui.confirm.hidden = true;
       const words = CARDS_TEXT[data.cardsNow(view.summary)];
       write(view.ui.confirmRunning, words);
       view.ui.confirmRunning.hidden = !words;
-      write(view.ui.quietButton, view.summary?.quiet ? "Resume GPU sampling" : "Pause GPU sampling");
-      view.ui.quietButton.disabled = quietRequest.busy();
-      // The host took the switch away from under the keyboard: what stands beside it gets it.
-      if (heldByHost() && [view.ui.quiet, view.ui.confirm].some((part) => part.contains(held))) focusBesideQuiet();
-    }
-
-    function focusBesideQuiet() {
-      if (view.ui.lineReads.hidden) focusTab();
-      else view.ui.lineReads.focus();
+      // What had the keyboard is gone, by the host's pause or by somebody else's press. While
+      // an answer is waited for, setQuiet() gives it back after that.
+      if (!busy && parts.some((part, place) => part.hidden && hadKeyboard[place])) focusQuiet();
     }
 
     // Everything the newest summary changes.
@@ -1846,7 +1848,7 @@
       const { now: running, lanes, look } = view.ui.overview;
       const parts = [
         ...view.ui.tabPanels.values(), view.ui.detail.el, ...view.ui.tabButtons.values(), view.ui.controls, view.ui.laneCards.el,
-        view.ui.lineReads, view.ui.lineCards, view.ui.lineServices, view.ui.lineLook, view.ui.lineMore,
+        view.ui.lineCards, view.ui.lineServices, view.ui.lineLook, view.ui.lineMore,
         running.el, view.ui.lastRun, lanes.el, view.ui.overtime.el, look.el, view.ui.allConcerns,
       ];
       if (parts.some((part) => part.hidden && part.contains(held))) focusTab();
@@ -1959,11 +1961,12 @@
       drawEmpties();
     }
 
-    // The chosen range, which a narrow window has as a menu.
+    // The chosen range: its button, or the menu that has it. A narrow window has one for all.
     function focusRange() {
-      const chosen = view.ui.rangeButtons.find(({ tabIndex }) => tabIndex === 0);
+      const place = OFTEN.findIndex(({ seconds }) => seconds === view.rangeS);
+      const chosen = view.ui.rangeButtons[place] ?? view.ui.otherRanges.opener;
       chosen.focus({ preventScroll: true });
-      if (doc.activeElement !== chosen) view.ui.rangeMenu.focus({ preventScroll: true });
+      if (doc.activeElement !== chosen) view.ui.allRanges.opener.focus({ preventScroll: true });
     }
 
     // Why no figure stands in this panel's header while the host pauses; "" where one can.
@@ -1987,10 +1990,7 @@
 
     function drawControls() {
       view.drawChoices();
-      view.ui.rangeMenu.value = String(view.rangeS);
-      data.RANGES.forEach(({ seconds }, place) => {
-        markRadio(view.ui.rangeButtons[place], seconds === view.rangeS);
-      });
+      drawRanges();
       const answered = view.historyRangeS === view.rangeS;
       const { stepS } = answered ? view.history : data.tierFor(view.rangeS, intervalMs());
       write(view.ui.resolution, data.resolutionText(stepS, intervalMs()));
@@ -2436,26 +2436,15 @@
 
     // ---------------------------------------------------- the quiet switch
 
-    function openQuietMenu() {
-      view.ui.quiet.dataset.menu = "open";
-      view.ui.more.setAttribute("aria-expanded", "true");
-    }
-
-    function closeQuietMenu() {
-      if (!view.ui) return;
-      view.ui.quiet.dataset.menu = "closed";
-      view.ui.more.setAttribute("aria-expanded", "false");
-    }
-
-    // On a narrow window the button is in the closed menu and cannot take it.
+    // To where the switch is now, or could be told of.
     function focusQuiet() {
-      view.ui.quietButton.focus();
-      if (doc.activeElement !== view.ui.quietButton) view.ui.more.focus();
+      if (!view.ui.resume.hidden) view.ui.resume.focus();
+      else if (!view.ui.more.el.hidden) view.ui.more.opener.focus();
+      else focusTab();
     }
 
     // quiet: what the switch would be set to.
     function askBeforeSwitch(quiet) {
-      closeQuietMenu();
       view.ui.askedQuiet = quiet;
       view.ui.confirm.setAttribute("aria-label", quiet ? "Pause GPU sampling?" : "Resume GPU sampling?");
       write(view.ui.confirmText, quiet ? CONFIRM_TEXT : RESUME_TEXT);
@@ -2482,10 +2471,7 @@
     // Behind an open menu. Says whether there was something to close.
     function closeInnermost() {
       if (!view.ui.confirm.hidden) cancelSwitch();
-      else if (view.ui.quiet.dataset.menu === "open") {
-        closeQuietMenu();
-        focusQuiet();
-      } else if (view.enlarged !== null) view.setEnlarged(null);
+      else if (view.enlarged !== null) view.setEnlarged(null);
       else if (view.detail !== null) {
         // In a service's detail it is the "Cancel" of an open look first.
         if (!view.cancelPress()) goBack();
