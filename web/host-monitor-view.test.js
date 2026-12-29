@@ -3545,6 +3545,7 @@ describe("states", () => {
     await h.open();
     expect(h.one("state-text").textContent).toBe("Loading");
     expect(h.all("panel").length).toBe(8);
+    expect(h.one("overtime").hidden).toBe(false);
     expect(chartNotes(h)).toEqual(Array(7).fill("Loading"));
     expect(h.one("view").dataset.state).toBe("loading");
   });
