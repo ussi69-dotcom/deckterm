@@ -156,6 +156,10 @@ test("gitShowSide: any other failure carries the server's sentence", () => {
   expect(gitShowSide({ status: 409, body: { error: "Git show failed", message } })).toEqual({
     error: `Git show failed: ${message}`,
   });
+  // Also of the older side: the edge of a shallow copy is not a first commit.
+  expect(gitShowSide({ status: 409, body: { error: "Git show failed", message } }, { noCommitIsEmpty: true })).toEqual({
+    error: `Git show failed: ${message}`,
+  });
   expect(gitShowSide({ status: 502, body: { error: "Git show failed", message: "fatal: odd" } })).toEqual({
     error: "Git show failed: fatal: odd",
   });

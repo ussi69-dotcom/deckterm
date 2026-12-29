@@ -164,6 +164,12 @@ file in a folder it then asks for that folder, `<commit>:<folder>`, and where gi
 above it, up to the top folder: a list on the way that is there and cannot be read is a failure, not a file that is not
 there. It asks for at most 20 folders and answers a failure beyond them.
 
+In a repository cloned with `--depth`, git says of the parent of the oldest commit what it says of the side before a
+first commit. Without per-user isolation the route then reads which parents the commit itself names
+(`git log --no-walk --format=raw`) and whether the asked one is on the disk; when it is not, the answer is 409 with the
+sentence that the history of this copy ends here. The root helper takes no form that tells this, so with per-user
+isolation the answer stays "Commit not found", which the page shows as an empty side.
+
 Three cases stay, each answered as a failure with git's words although the file is not there: a commit whose parent's
 list of files is missing; a merge named by a branch or tag name of more than 116 characters, because the question about
 the first parent does not fit then; and a file in a folder that is a submodule at that commit, because the submodule's

@@ -2863,6 +2863,64 @@ test("show says 'File not found at commit' only when git says so of the path", a
   expect(await show("HEAD", "a.txt", plain)).toEqual([404, "Not a git repository"]);
 });
 
+// In a copy made with --depth the oldest commit still names its parent, which
+// is not on the disk; git itself then says the same as before a first commit.
+test("show tells the end of a shallow copy's history from the side before a first commit", async () => {
+  const full = await patternRepo("shallow-source", ["a.txt"]);
+  const add = async (text: string) => {
+    await writeFile(join(full, "a.txt"), text);
+    await git(full, "commit", "-q", "-a", "-m", text.trim());
+  };
+  await git(full, "checkout", "-q", "-b", "side");
+  await writeFile(join(full, "side.txt"), "side\n");
+  await git(full, "add", ".");
+  await git(full, "commit", "-q", "-m", "side");
+  await git(full, "checkout", "-q", "main");
+  await add("two\n");
+  await git(full, "merge", "-q", "--no-ff", "-m", "merge", "side");
+  await add("three\n");
+  const show = async (top: string, commit: string) => {
+    const res = await getGit("/api/git/show", { cwd: top, commit, path: "a.txt" });
+    const { error, message, content } = (await res.json()) as any;
+    return { status: res.status, error, message, content };
+  };
+  const ends = {
+    status: 409,
+    error: "Git show failed",
+    message:
+      "The history of this copy ends here, so the older side is not on the server's disk.",
+  };
+  const noCommit = { status: 404, error: "Commit not found" };
+
+  await git(allowedRoot, "clone", "-q", "--depth", "2", `file://${full}`, "shallow-copy");
+  const copy = join(allowedRoot, "shallow-copy");
+  // Settings of the repository that change what git log prints.
+  await git(copy, "config", "log.decorate", "full");
+  await git(copy, "config", "color.ui", "always");
+  const oldest = (await git(copy, "rev-parse", "HEAD~1")).trim();
+  expect(await show(copy, "HEAD~1")).toMatchObject({ status: 200, content: "two\n" });
+  // The merge is the oldest commit there, and both of its parents are missing.
+  for (const commit of [`${oldest}~1`, `${oldest}^`, `${oldest}^1`, `${oldest}^2`, "HEAD~2", "main~2"]) {
+    expect({ commit, ...(await show(copy, commit)) }).toMatchObject({ commit, ...ends });
+  }
+  // It names no third parent, and nobody there names the one before.
+  for (const commit of [`${oldest}^3`, "HEAD~3", "no-such-branch~1", "HEAD^2"]) {
+    expect({ commit, ...(await show(copy, commit)) }).toMatchObject({ commit, ...noCommit });
+  }
+
+  // A first commit names no parent: an empty side, also in a shallow copy that
+  // reaches back to it.
+  await git(allowedRoot, "clone", "-q", "--depth", "50", `file://${full}`, "shallow-whole");
+  const first = (await git(full, "rev-list", "--max-parents=0", "main")).trim();
+  for (const top of [full, join(allowedRoot, "shallow-whole")]) {
+    expect(await show(top, `${first}~1`)).toMatchObject(noCommit);
+  }
+
+  // The older commit is on the disk, and only the edge hides it.
+  await writeFile(join(full, ".git/shallow"), `${oldest}\n`);
+  expect(await show(full, `${oldest}~1`)).toMatchObject(noCommit);
+});
+
 test("show says 'File not found at commit' only when the lists of the folders on the way could be read", async () => {
   const top = join(allowedRoot, "show-folders");
   await git(allowedRoot, "init", "-b", "main", "show-folders");

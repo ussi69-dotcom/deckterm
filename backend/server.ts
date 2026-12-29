@@ -7497,10 +7497,12 @@ function gitRevisionUnknown(stderr: string): boolean {
   );
 }
 
-// The one failure of GET /api/git/show that is not git's own: see
-// gitFoldersUnreadable.
+// The two failures of GET /api/git/show that are not git's own: see
+// gitFoldersUnreadable and gitHistoryEndsBefore.
 const GIT_SHOW_TOO_DEEP_MESSAGE =
   "This file lies in too many folders inside each other to tell whether it was there at that commit.";
+const GIT_HISTORY_ENDS_MESSAGE =
+  "The history of this copy ends here, so the older side is not on the server's disk.";
 
 // The answer of GET /api/git/show when git failed for another reason than a
 // file that is not there. A commit or a repository that is not there is 404
@@ -21594,6 +21596,37 @@ export function createWebApp(
     return null;
   }
 
+  // For a revision that git does not know: whether it is the parent of a commit
+  // that is there and names it, and only the parent is not on the disk. That is
+  // the edge of a repository cloned with --depth, where git's own words are
+  // those of a first commit. The raw form prints the parents that the commit
+  // itself names; every other read follows the edge. The root helper takes no
+  // form of git log that tells them, so with per-user isolation it stays open.
+  async function gitHistoryEndsBefore(git: GitCwd, revision: string): Promise<boolean> {
+    const asked = /^(.+)([~^])(\d*)$/.exec(revision);
+    if (!asked || git.ctx.kind === "brokered") return false;
+    const [, from, sign] = asked;
+    const steps = asked[3] === "" ? 1 : Number(asked[3]);
+    if (steps < 1) return false;
+    const rawCommit = (commit: string) =>
+      runGit(
+        git,
+        ["log", "--no-walk", "--max-count=1", "--format=raw", commit, "--"],
+        undefined,
+        GIT_PROBE_ENV,
+      );
+    const child = await rawCommit(sign === "~" && steps > 1 ? `${from}~${steps - 1}` : from);
+    if (!child.ok) return false;
+    const parents = child.output
+      .split("\n\n", 1)[0]
+      .split("\n")
+      .filter((line) => line.startsWith("parent "));
+    const parent = parents[sign === "~" ? 0 : steps - 1]?.slice("parent ".length);
+    if (!parent) return false;
+    const there = await rawCommit(parent);
+    return !there.ok && gitFatalMessage(there.stderr).startsWith("fatal: bad object ");
+  }
+
   // What a commit or the index (":0") holds at a path: a file's text or a
   // folder's list of names.
   function gitShowAt(git: GitCwd, ref: string, path: string) {
@@ -23506,6 +23539,12 @@ export function createWebApp(
           }
           if (!unreadable) {
             return c.json({ error: "File not found at commit" }, 404);
+          }
+          if (
+            gitRevisionUnknown(unreadable.stderr) &&
+            (await gitHistoryEndsBefore(g.git, ref))
+          ) {
+            return c.json({ error: "Git show failed", message: GIT_HISTORY_ENDS_MESSAGE }, 409);
           }
           failed = unreadable;
         }

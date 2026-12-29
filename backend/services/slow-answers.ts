@@ -143,7 +143,8 @@ export const SLOW_ANSWER_SECONDS = {
   // (6 + 4 x 10 = 46, + 5 = 51); commit-files (a merge)
   // may ask a second call (6 + 2 x 10 + 5 = 31); show (a missing file) up to
   // two more for the commit and one for each folder of the path, at most 20
-  // (6 + 3 x 10 + 20 x 10 + 5 = 241); the others make one call
+  // (6 + 3 x 10 + 20 x 10 + 5 = 241; for a commit that is not there two more
+  // for its place in the history, and none for a folder); the others make one call
   // (6 + 10 + 5 = 21).
   "GET /api/git/status": GIT_STATE_FOLDER_RULE + 3 * GIT_CALL + MARGIN,
   "GET /api/git/diff": GIT_STATE_FOLDER_RULE + 5 * GIT_CALL + MARGIN,

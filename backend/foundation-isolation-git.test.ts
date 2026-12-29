@@ -771,6 +771,20 @@ test.skipIf(!canMakeSha256)(
   },
 );
 
+// The root helper takes no question that tells the edge of a shallow copy from
+// a first commit, so none is sent that it would refuse.
+test("the side before the oldest commit of a shallow copy is still answered as a commit that is not there", async () => {
+  const { top } = mergedRepo("shallow-source");
+  git(home, "clone", "-q", "--depth", "1", "file://" + top, "shallow-copy");
+  const { status, answer, calls } = await ask("GET /api/git/show", {
+    cwd: join(home, "shallow-copy"),
+    commit: "HEAD~1",
+    path: "a.txt",
+  });
+  expect({ status, answer }).toEqual({ status: 404, answer: { error: "Commit not found" } });
+  expect(calls.filter((call) => call.refused)).toEqual([]);
+});
+
 // ── Discard under isolation, whatever status.showUntrackedFiles says ──
 
 describe("discard under isolation finds untracked files whatever the repository's setting says", () => {
