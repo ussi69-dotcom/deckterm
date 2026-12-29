@@ -106,7 +106,7 @@
       const keys = view.keysNow()[entry.panel.series];
       // Without cards their panels are hidden; without engines or filesystems
       // theirs is empty.
-      if (keys.length === 0 && data.isCardPanel(entry.panel)) return;
+      if (keys.length === 0 && (data.isCardPanel(entry.panel) || entry.panel === data.TOTAL_POWER_PANEL)) return;
       const input = data.chartInput(entry.panel, {
         keys,
         history: view.history,
@@ -291,6 +291,8 @@
       view.drawPlaces();
       view.drawLook();
       view.drawEvents();
+      view.drawReserved();
+      view.drawOverview();
       if (view.energyDue()) void view.askEnergy();
       view.ui.view.scrollTop = series === null ? view.ui.scrollTop : 0;
       view.resize();
@@ -341,9 +343,9 @@
       if (told.state === "drawn") {
         if (!entry.chart) startChart(entry, moveDetailCursor);
         const panel = data.panelForSeries(told.series);
-        const { keys, history, summary, runs, mode } = told;
+        const { keys, history, summary, runs, looks, mode } = told;
         const highlighted = data.isCardPanel(panel) ? view.highlighted : null;
-        const input = data.chartInput(panel, { keys, history, summary, runs, mode, highlighted, top: entry.top });
+        const input = data.chartInput(panel, { keys, history, summary, runs, looks, mode, highlighted, top: entry.top });
         entry.top = input.top;
         // A line without its name would look like the limit of every card.
         const limits = limitNamed(told) ? input.limits : [];
@@ -363,10 +365,10 @@
 
     // With the moment under the cursor beside the title.
     function drawDetailLegend(entry) {
-      const { keys, history, summary, runs, series } = entry.told;
+      const { keys, history, summary, runs, looks, series } = entry.told;
       const at = history?.t[entry.cursor] ?? null;
       write(entry.time, at === null ? "" : data.momentText(at, { stepS: history.stepS, rangeS: history.toS - history.fromS }));
-      writeLegend(entry, history ? data.legendFor(data.panelForSeries(series), { keys, history, index: entry.cursor, summary, runs }) : []);
+      writeLegend(entry, history ? data.legendFor(data.panelForSeries(series), { keys, history, index: entry.cursor, summary, runs, looks }) : []);
     }
 
     function moveDetailCursor(entry, index) {
