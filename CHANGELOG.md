@@ -20,7 +20,7 @@ release candidate.
 
 ### Changed
 
-- Monitor: it opens with the last 6 hours instead of 15 minutes. "Tokens per second" moved from the tab Services to Overview, and old addresses still lead to it. For API users nothing changes. Design: `docs/plans/2026-12-29-host-monitor-one-screen-design.md`.
+- Monitor: it opens with the last 6 hours instead of 15 minutes. "Tokens per second" moved from the tab Services to Overview. For API users nothing changes. Design: `docs/plans/2026-12-29-host-monitor-one-screen-design.md`.
 
 ### Fixed
 
