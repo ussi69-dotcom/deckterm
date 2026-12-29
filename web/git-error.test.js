@@ -1,5 +1,6 @@
 import { test, expect } from "bun:test";
-import { formatGitError, formatGitCheckoutError } from "./git-error";
+import { forbiddenRootDetail } from "../backend/forbidden-root";
+import { formatGitError, formatGitCheckoutError, gitDiskSide, gitShowSide } from "./git-error";
 
 test("formatGitCheckoutError surfaces the git stderr reason", () => {
   expect(
@@ -123,4 +124,129 @@ test("formatGitError: a refusal of the isolation resolver reads as a sentence", 
   );
   expect(text).toContain("own Unix account");
   expect(text).not.toContain("OS isolation denied");
+});
+
+// One side of a diff, from the answer of GET /api/git/show: only a file that
+// is not there at that commit is an empty side.
+test("gitShowSide: the text of the file, also an empty one", () => {
+  expect(gitShowSide({ status: 200, body: { content: "one\n" } })).toEqual({ text: "one\n" });
+  expect(gitShowSide({ status: 200, body: { content: "" } })).toEqual({ text: "" });
+});
+
+test("gitShowSide: a file that is not there at the commit is an empty side", () => {
+  expect(gitShowSide({ status: 404, body: { error: "File not found at commit" } })).toEqual({ text: "" });
+});
+
+test("gitShowSide: a commit or a repository that is not there is a failure", () => {
+  const noCommit = { status: 404, body: { error: "Commit not found" } };
+  const noRepository = { status: 404, body: { error: "Not a git repository" } };
+  expect(gitShowSide(noCommit)).toEqual({ error: "Commit not found" });
+  expect(gitShowSide(noRepository)).toEqual({ error: "Not a git repository" });
+  // The side before the first commit: there the missing commit is ordinary.
+  expect(gitShowSide(noCommit, { noCommitIsEmpty: true })).toEqual({ text: "" });
+  expect(gitShowSide(noRepository, { noCommitIsEmpty: true })).toEqual({ error: "Not a git repository" });
+  // A 404 of something else than the route (no JSON) says nothing of the file.
+  expect(gitShowSide({ status: 404, body: null }, { noCommitIsEmpty: true })).toEqual({
+    error: "This version of the file could not be read",
+  });
+});
+
+test("gitShowSide: any other failure carries the server's sentence", () => {
+  const message = "This repository was cloned only in part.";
+  expect(gitShowSide({ status: 409, body: { error: "Git show failed", message } })).toEqual({
+    error: `Git show failed: ${message}`,
+  });
+  expect(gitShowSide({ status: 502, body: { error: "Git show failed", message: "fatal: odd" } })).toEqual({
+    error: "Git show failed: fatal: odd",
+  });
+  expect(gitShowSide({ status: 502, body: null })).toEqual({
+    error: "This version of the file could not be read",
+  });
+  expect(gitShowSide({ status: 400, body: { error: "Path required" } })).toEqual({ error: "Path required" });
+  expect(gitShowSide({ status: 429, body: { error: "isolation_busy" } }).error).toContain("Wait a moment");
+});
+
+test("gitShowSide: a 403 is explained as every refusal is", () => {
+  const body = { error: "Forbidden path", reason: "no_matching_root", path: "/srv/elsewhere" };
+  expect(gitShowSide({ status: 403, body })).toEqual({ error: formatGitError(body, "", 403) });
+  expect(gitShowSide({ status: 403, body }).error).toContain("/srv/elsewhere");
+});
+
+test("gitShowSide: no answer, or one that cannot be read, is a failure", () => {
+  expect(gitShowSide(null)).toEqual({
+    error: "Could not reach the server. Check your connection, then try again.",
+  });
+  for (const body of [null, {}, { content: null }]) {
+    expect(gitShowSide({ status: 200, body })).toEqual({ error: "The server's answer could not be read." });
+  }
+});
+
+// The file on the disk, from the answer of GET /api/files/content: only a file
+// that is not there is an empty side.
+const refusedPath = (path, options, more) => ({
+  status: 403,
+  body: {
+    error: "Forbidden path",
+    reason: "no_matching_root",
+    ...forbiddenRootDetail({ path, subject: "path", ...options }),
+    ...more,
+  },
+});
+
+test("gitDiskSide: the text of the file, also an empty one", () => {
+  expect(gitDiskSide({ status: 200, body: { content: "one\n" } })).toEqual({ text: "one\n" });
+  expect(gitDiskSide({ status: 200, body: { content: "" } })).toEqual({ text: "" });
+});
+
+test("gitDiskSide: a file that is not there is an empty side, in both answers the server has for it", () => {
+  // With per-user isolation.
+  expect(gitDiskSide({ status: 404, body: { error: "Cannot read file", reason: "not_found" } })).toEqual({ text: "" });
+  // Without it: the refusal of a path, with the server's word that it is not there.
+  for (const mayBeMissing of [true, false]) {
+    expect(gitDiskSide(refusedPath("/srv/repo/gone.txt", { mayBeMissing }, { missing: true }))).toEqual({ text: "" });
+  }
+});
+
+test("gitDiskSide: a refused path is a failure, whatever its name says", () => {
+  for (const answer of [
+    refusedPath("/srv/elsewhere"),
+    refusedPath("/srv/elsewhere", { scope: "granted" }),
+    refusedPath("/srv/this or does not exist. txt"),
+    // A link that leads outside or nowhere, a folder that may not be entered.
+    refusedPath("/srv/repo/link", { mayBeMissing: true }),
+    refusedPath("/srv/repo/link", { mayBeMissing: true }, { missing: "yes" }),
+    { status: 403, body: { error: "Forbidden path", reason: "no_matching_root" } },
+    { status: 403, body: { error: "Cannot read file", reason: "permission" } },
+    { status: 403, body: { error: "DeckTerm account disabled", reason: "user_disabled" } },
+  ]) {
+    const side = gitDiskSide(answer);
+    expect(side).toEqual({ error: formatGitError(answer.body, "This version of the file could not be read", 403) });
+    expect(side.error).not.toBe("");
+  }
+});
+
+test("gitDiskSide: any other failure carries the server's sentence", () => {
+  for (const [status, error] of [
+    [400, "Not a file"],
+    [400, "Cannot read file"],
+    [413, "File too large to edit"],
+    [415, "Binary file cannot be edited"],
+    [500, "Internal Server Error"],
+  ]) {
+    expect(gitDiskSide({ status, body: { error } })).toEqual({ error });
+  }
+  expect(gitDiskSide({ status: 503, body: { error: "Cannot read file", reason: "broker_unavailable" } }).error).toContain(
+    "is not answering",
+  );
+  // A 404 of something else than the route says nothing of the file.
+  for (const body of [null, {}]) {
+    expect(gitDiskSide({ status: 404, body })).toEqual({ error: "This version of the file could not be read" });
+  }
+});
+
+test("gitDiskSide: no answer, or one that cannot be read, is a failure", () => {
+  expect(gitDiskSide(null)).toEqual(gitShowSide(null));
+  for (const body of [null, {}, { content: null }]) {
+    expect(gitDiskSide({ status: 200, body })).toEqual({ error: "The server's answer could not be read." });
+  }
 });

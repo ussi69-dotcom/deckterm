@@ -8,16 +8,19 @@ import {
   rm,
   symlink,
   unlink,
+  utimes,
   writeFile,
 } from "node:fs/promises";
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   createTaskRunner,
+  defaultRunCommand,
   detectVerificationCommands,
   slugifyTaskTitle,
 } from "./task-runner";
+import { makeHostileGitRepo } from "./test-support/hostile-git-repo";
 
 const tempDirs: string[] = [];
 
@@ -602,6 +605,79 @@ test("runChecks and buildJudgePrompt refuse a verified folder that differs from 
   expect(checked.status).toBe("needs-judge");
   expect(calls).toEqual([`${projectRoot}: bash -lc touch marker`]);
 });
+
+// The judge's prompt reads the task's folder with git (status and diff), and
+// that repository's own settings can name programs for git to start in a read.
+test.skipIf(!Bun.which("git"))(
+  "buildJudgePrompt starts no program that the repository of the task's folder names",
+  async () => {
+    const hostile = makeHostileGitRepo();
+    tempDirs.push(dirname(hostile.repo));
+    // Nothing of this machine's own git setup is read.
+    const pinned: Record<string, string> = {
+      HOME: dirname(hostile.repo),
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_CONFIG_SYSTEM: "/dev/null",
+    };
+    const before = Object.keys(pinned).map((name) => [name, process.env[name]] as const);
+    Object.assign(process.env, pinned);
+    try {
+      const calls: Array<[string, boolean]> = [];
+      const runner = createTaskRunner({
+        stateDir: await createTempDir(),
+        resolveAllowedPath: async (value) => (value === hostile.repo ? hostile.repo : null),
+        runCommand: async (input) => {
+          hostile.started();
+          const result = await defaultRunCommand(input);
+          calls.push([input.args.includes("status") ? "status" : "diff", hostile.started()]);
+          return result;
+        },
+      });
+      const task = await runner.createTask(
+        {
+          title: "Judge a repository",
+          description: "Read it, and start nothing.",
+          projectRoot: hostile.repo,
+          workerProvider: "codex",
+          judgeProvider: "codex",
+          useWorktree: false,
+        },
+        { ownerId: "user-1" },
+      );
+      // Another time on a tracked file: a plain status then writes the index.
+      let age = 0;
+      const touch = () => {
+        age += 60_000;
+        return utimes(join(hostile.repo, "a.txt"), new Date(), new Date(Date.now() - age));
+      };
+      const expectNothingStarted = async () => {
+        // As it is, git does start it: the repository really asks for it.
+        await touch();
+        expect(hostile.probe(["status", "--porcelain", "-b"]).started).toBe(true);
+        await touch();
+        calls.length = 0;
+        const prompt = await runner.buildJudgePrompt(task.id, { ownerId: "user-1" });
+        expect(calls).toEqual([["status", false], ["diff", false]]);
+        expect(prompt).toContain("## main\n M inner\n");
+        expect(prompt).toMatch(/\ninner \| +2 \+-\n/);
+      };
+
+      hostile.git("config", "core.fsmonitor", hostile.program);
+      await expectNothingStarted();
+      hostile.git("config", "--unset", "core.fsmonitor");
+      // A hook of the repository, run when the index is written.
+      const hooks = join(hostile.repo, ".git", "hooks");
+      await mkdir(hooks, { recursive: true });
+      await symlink(hostile.program, join(hooks, "post-index-change"));
+      await expectNothingStarted();
+    } finally {
+      for (const [name, value] of before) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+  },
+);
 
 // The checks verify the folder before each command, not once: a folder
 // swapped while an earlier command runs stops the later ones.

@@ -2,17 +2,19 @@ import { ApiRequest as Request } from "./test-support/api-request";
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import {
+  GIT_OBJECT_NOT_HERE_MESSAGE,
   GIT_TOP_CHANGED_MESSAGE,
   GIT_TOP_UNKNOWN_MESSAGE,
 } from "./git-readonly";
 import { rmSync } from "node:fs";
-import { mkdtemp, rm, writeFile, readFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { mkdir, mkdtemp, rm, symlink, writeFile, readFile } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import {
   bootstrapFirstAdmin,
   initializeFoundationState,
 } from "./services/foundation-state";
 import { CommandStartError, runCommandGroup } from "./services/bounded-command";
+import { GIT_KINDS, makePartialGitRepo } from "./test-support/hostile-git-repo";
 
 // Git action endpoints (push/pull/fetch/discard/stash/branch) share the
 // module-level foundation-state singleton, so this file runs as its own
@@ -1005,6 +1007,27 @@ async function discardChecks() {
   return { checkDiscard, executors, ops };
 }
 
+test("checkDiscard looks once at each untracked path, however many deletions are staged", async () => {
+  const { checkDiscard } = await import("./git-discard-check");
+  const many = Array.from({ length: 20_000 }, (_, i) => i);
+  const nothing = async () => {
+    throw new Error("no look at the disk is needed");
+  };
+  const fx = { list: nothing, statPath: nothing, identity: nothing };
+  const from = performance.now();
+  const refusal = await checkDiscard(fx, "/granted", "repo", {
+    tracked: [...many.map((i) => `old/${i}.txt`), "new/deep", "new/1"].map((path) => ({
+      rawStatus: "D ",
+      path,
+    })),
+    untracked: [...many.map((i) => `new/${i}.txt`), "new/deep/er/one.txt"],
+  });
+  const took = performance.now() - from;
+  expect(refusal).toMatchObject({ reason: "staged_deletion", paths: ["new/deep/"] });
+  // Some milliseconds; a comparison of each with each takes seconds.
+  expect(took).toBeLessThan(2_000);
+});
+
 test("checkDiscard finds what is in the way, the same with and without per-user isolation", async () => {
   const { mkdir, symlink } = await import("node:fs/promises");
   const { checkDiscard, executors, ops } = await discardChecks();
@@ -1502,7 +1525,7 @@ test("discard says when a part of an untracked folder stayed", async () => {
 test("untrackedMode gives the root helper no argument it refuses", async () => {
   const { untrackedMode } = await import("./git-discard-check");
   expect(untrackedMode("legacy")).toEqual(["-unormal"]);
-  expect(untrackedMode("brokered")).toEqual([]);
+  expect(untrackedMode("brokered")).toEqual(["-uall"]);
 });
 
 test("discard looks into untracked folders whatever the repository's own status.showUntrackedFiles says", async () => {
@@ -2147,6 +2170,66 @@ test("diff falls back to --no-index for an untracked file (was empty)", async ()
   await rm(join(repo, "fresh-untracked.txt"), { force: true });
 });
 
+test("the diff of an untracked link that leads out of the roots is refused, whatever is outside", async () => {
+  const outside = await mkdtemp(join(process.env.HOME || "/tmp", ".deckterm-gitactions-outside-"));
+  const probe = join(outside, "probe");
+  const link = join(repo, "untracked-link");
+  const diff = async () => {
+    const res = await app.fetch(
+      new Request(
+        `http://deckterm.test/api/git/diff?cwd=${encodeURIComponent(repo)}&path=untracked-link`,
+      ),
+    );
+    return { status: res.status, body: await res.text() };
+  };
+  // git compares a folder's file "null" when it is given a folder there.
+  const folder = async () => {
+    await mkdir(probe);
+    await writeFile(join(probe, "null"), "outside words\n");
+  };
+  try {
+    // Written out, not joined: join() would take the ".." away.
+    for (const target of [probe, `${probe}/../../${basename(allowedRoot)}/repo/a.txt`]) {
+      await symlink(target, link);
+      const seen: Array<{ status: number; body: string }> = [];
+      for (const make of [folder, () => writeFile(probe, "outside words"), async () => {}]) {
+        await make();
+        seen.push(await diff());
+        await rm(probe, { recursive: true, force: true });
+      }
+      expect(seen[0].status).toBe(403);
+      expect(JSON.parse(seen[0].body)).toMatchObject({ reason: "no_matching_root", path: link });
+      expect(seen[0].body).not.toContain("outside words");
+      expect(seen[1]).toEqual(seen[0]);
+      expect(seen[2]).toEqual(seen[0]);
+      await rm(link);
+    }
+    // "link/.." is the folder of the link, for git's list and for the read.
+    await symlink(probe, link);
+    await mkdir(probe);
+    await writeFile(join(outside, "fresh.txt"), "outside words\n");
+    await writeFile(join(repo, "fresh.txt"), "inside words\n");
+    const back = await app.fetch(
+      new Request(
+        `http://deckterm.test/api/git/diff?cwd=${encodeURIComponent(repo)}&path=${encodeURIComponent("untracked-link/../fresh.txt")}`,
+      ),
+    );
+    const backBody = await back.text();
+    expect(backBody).not.toContain("outside words");
+    expect([back.status, backBody.includes("+inside words")]).toEqual([200, true]);
+    await rm(join(repo, "fresh.txt"));
+    await rm(link);
+    // A link to a place inside is shown as git shows it.
+    await symlink("a.txt", link);
+    const inside = await diff();
+    expect(inside.status).toBe(200);
+    expect(JSON.parse(inside.body).diff).toContain("+a.txt");
+  } finally {
+    await rm(link, { force: true });
+    await rm(outside, { recursive: true, force: true });
+  }
+});
+
 test("status -uall lists files inside an untracked directory individually", async () => {
   // Default porcelain collapses an untracked dir to a single `dir/` row; -uall
   // expands it so the explorer/SCM see each nested file (and folder rollups are
@@ -2245,7 +2328,7 @@ test("commit-files lists what a merge commit changed against its first parent", 
   expect(await filesOf("HEAD")).toEqual([]);
   expect(await filesOf("HEAD~4")).toEqual([]);
 
-  // Where git cannot read the range to the first parent, the answer is git's
+  // Where git cannot read the commit or its first parent, the answer is git's
   // reason, not an empty list.
   const failureOf = async () => {
     const res = await app.fetch(
@@ -2256,8 +2339,8 @@ test("commit-files lists what a merge commit changed against its first parent", 
     expect(res.status).toBe(400);
     return ((await res.json()) as any).message;
   };
-  // A file with the name of the range.
-  const sameName = join(top, `${merge}^1..${merge}`);
+  // A file with the very name of the revision that git is asked for.
+  const sameName = join(top, `${merge}^{commit}`);
   await writeFile(sameName, "");
   expect(await failureOf()).toContain("both revision and filename");
   await rm(sameName);
@@ -2265,7 +2348,95 @@ test("commit-files lists what a merge commit changed against its first parent", 
   // A first parent whose object is gone.
   const parent = (await git(top, "rev-parse", `${merge}^1`)).trim();
   await rm(join(top, ".git", "objects", parent.slice(0, 2), parent.slice(2)));
-  expect(await failureOf()).toContain("Invalid revision range");
+  expect(await failureOf()).toContain("unable to read tree");
+});
+
+test("commit-files lists the files of a commit also where a folder has the commit's name", async () => {
+  const { mkdir } = await import("node:fs/promises");
+  const top = await patternRepo("commit-named-folder", ["a.txt"]);
+  const first = (await git(top, "rev-parse", "HEAD")).trim();
+  await git(top, "checkout", "-q", "-b", "side");
+  await writeFile(join(top, "side.txt"), "side\n");
+  await git(top, "add", ".");
+  await git(top, "commit", "-q", "-m", "side");
+  const ordinary = (await git(top, "rev-parse", "HEAD")).trim();
+  await git(top, "checkout", "-q", "main");
+  await git(top, "merge", "-q", "--no-ff", "-m", "merge", "side");
+  const merge = (await git(top, "rev-parse", "HEAD")).trim();
+  for (const name of [first, ordinary, merge, "HEAD"]) await mkdir(join(top, name));
+  for (const [commit, files] of [
+    [first, ["A a.txt"]],
+    [ordinary, ["A side.txt"]],
+    [merge, ["A side.txt"]],
+    ["HEAD", ["A side.txt"]],
+    ["HEAD~1", ["A a.txt"]],
+  ] as const) {
+    const res = await getGit("/api/git/commit-files", { cwd: top, commit });
+    const answer = (await res.json()) as any;
+    expect({ commit, status: res.status, message: answer.message }).toEqual({
+      commit,
+      status: 200,
+      message: undefined,
+    });
+    expect(answer.files.map((f: any) => `${f.status} ${f.path}`)).toEqual([...files]);
+  }
+  // A commit that is not there stays a failure with git's reason.
+  const gone = await getGit("/api/git/commit-files", { cwd: top, commit: "1234567890".repeat(4) });
+  expect(gone.status).toBe(400);
+  expect(((await gone.json()) as any).message).toContain("unknown revision");
+  // The show route still tells a missing file from a missing commit.
+  for (const [commit, error] of [
+    [ordinary, "File not found at commit"],
+    [merge, "File not found at commit"],
+    ["1234567890".repeat(4), "Commit not found"],
+  ]) {
+    const res = await getGit("/api/git/show", { cwd: top, commit, path: "gone.txt" });
+    expect({ commit, status: res.status, error: ((await res.json()) as any).error }).toEqual({
+      commit,
+      status: 404,
+      error,
+    });
+  }
+});
+
+test("show tells a file that is not there from a commit whose list of files cannot be read", async () => {
+  const top = await patternRepo("show-lost-tree", ["a.txt"]);
+  const add = async (path: string) => {
+    await writeFile(join(top, path), `${path}\n`);
+    await git(top, "add", ".");
+    await git(top, "commit", "-q", "-m", path);
+    return (await git(top, "rev-parse", "HEAD")).trim();
+  };
+  const lose = async (revision: string) => {
+    const id = (await git(top, "rev-parse", revision)).trim();
+    await rm(join(top, ".git", "objects", id.slice(0, 2), id.slice(2)));
+  };
+  await git(top, "checkout", "-q", "-b", "side");
+  await add("side.txt");
+  await git(top, "checkout", "-q", "main");
+  const parent = await add("main.txt");
+  const child = await add("child.txt");
+  await git(top, "merge", "-q", "--no-ff", "-m", "merge", "side");
+  const merge = (await git(top, "rev-parse", "HEAD")).trim();
+  const show = async (commit: string) => {
+    const res = await getGit("/api/git/show", { cwd: top, commit, path: "gone.txt" });
+    const { error, message } = (await res.json()) as any;
+    return { status: res.status, error, message };
+  };
+  const noFile = { status: 404, error: "File not found at commit", message: undefined };
+  expect(await show(merge)).toEqual(noFile);
+
+  // The merge's own list of files is gone: nobody knows what it holds.
+  await lose(`${merge}^{tree}`);
+  expect(await show(merge)).toEqual({
+    status: 502,
+    error: "Git show failed",
+    message: expect.stringContaining("unable to read tree"),
+  });
+  // The list of the commit before is gone: this commit's own one tells enough.
+  await lose(`${parent}^{tree}`);
+  expect(await show(child)).toEqual(noFile);
+  expect(await show("1234567890".repeat(4))).toMatchObject({ status: 404, error: "Commit not found" });
 });
 
 test("commit-files returns the real names of files whose names git prints in quotes", async () => {
@@ -2595,6 +2766,15 @@ test("show says 'File not found at commit' only when git says so of the path", a
   expect(await show("HEAD", "gone.txt")).toEqual(noFile);
   expect(await show("HEAD", "two\nlines.txt")).toEqual(noFile);
   expect(await show("HEAD", "untracked.txt")).toEqual(noFile);
+  // Words of git in the name of a file are not git's own.
+  for (const end of ["\n", "\u2028", "\u2029"]) {
+    for (const words of [
+      "warning: lazy fetching disabled; some objects may not be available",
+      "fatal: transport 'file' not allowed",
+    ]) {
+      expect(await show("HEAD", `x${end}${words}${end}y`)).toEqual(noFile);
+    }
+  }
   expect(await show("INDEX", "gone.txt")).toEqual(noFile);
   expect(await show("INDEX", "untracked.txt")).toEqual(noFile);
   expect(await show("STAGE2", "a.txt")).toEqual(noFile);
@@ -2613,6 +2793,88 @@ test("show says 'File not found at commit' only when git says so of the path", a
   const plain = join(allowedRoot, "show-no-repository");
   await mkdir(plain);
   expect(await show("HEAD", "a.txt", plain)).toEqual([404, "Not a git repository"]);
+});
+
+test("show says 'File not found at commit' only when the lists of the folders on the way could be read", async () => {
+  const top = join(allowedRoot, "show-folders");
+  await git(allowedRoot, "init", "-b", "main", "show-folders");
+  await git(top, "config", "user.email", "test@deckterm.local");
+  await git(top, "config", "user.name", "DeckTerm Test");
+  await mkdir(join(top, "one/two"), { recursive: true });
+  for (const path of ["a.txt", "one/x.txt", "one/two/y.txt"]) await writeFile(join(top, path), path);
+  await git(top, "add", ".");
+  await git(top, "commit", "-m", "files");
+  // Each "git show" that the route started, by what it asked for.
+  let asked: string[] = [];
+  setGitCallSeamsForTests({
+    spawn: (argv, options) => {
+      if (argv.includes("show")) asked.push(argv.at(-2)!);
+      return Bun.spawn(argv, options as any) as any;
+    },
+  });
+  const show = async (path: string, commit = "main") => {
+    asked = [];
+    const res = await app.fetch(
+      new Request(
+        `http://deckterm.test/api/git/show?${new URLSearchParams({ cwd: top, commit, path })}`,
+      ),
+    );
+    const { error, message } = (await res.json()) as any;
+    return { status: res.status, error, message, folders: asked.slice(1) };
+  };
+  const noFile = (...folders: string[]) => ({
+    status: 404,
+    error: "File not found at commit",
+    message: undefined,
+    folders: folders.map((folder) => `main:${folder}`),
+  });
+  const failed = (message: string, ...folders: string[]) => ({
+    ...noFile(...folders),
+    status: 502,
+    error: "Git show failed",
+    message: expect.stringContaining(message),
+  });
+  const lose = async (folder: string) => {
+    const id = (await git(top, "rev-parse", `main:${folder}`)).trim();
+    const path = join(top, ".git/objects", id.slice(0, 2), id.slice(2));
+    const list = await readFile(path);
+    await rm(path, { force: true });
+    return () => writeFile(path, list);
+  };
+  try {
+    // Nothing is lost. A file in the top folder needs no further question.
+    expect(await show("gone.txt")).toEqual(noFile());
+    expect(await show("one/two/gone.txt")).toEqual(noFile("one/two"));
+    expect(await show("gone/y.txt")).toEqual(noFile("gone"));
+    expect(await show("gone/two/y.txt")).toEqual(noFile("gone/two", "gone"));
+    expect(await show("one/gone/y.txt")).toEqual(noFile("one/gone", "one"));
+    expect(await show("a.txt/y.txt")).toEqual(noFile("a.txt"));
+    expect(await show("gone/two/y.txt", "INDEX")).toEqual(noFile());
+    // At most 20 folders are asked for. Beyond them nobody knows.
+    const deep = (folders: number) => "d/".repeat(folders) + "y.txt";
+    expect(await show(deep(20))).toMatchObject({ status: 404, error: "File not found at commit" });
+    expect(asked).toHaveLength(1 + 20);
+    expect(await show(deep(21))).toMatchObject({
+      status: 502,
+      error: "Git show failed",
+      message:
+        "This file lies in too many folders inside each other to tell whether it was there at that commit.",
+    });
+    expect(asked).toHaveLength(1 + 20);
+
+    // The list of the file's own folder is lost, then the one above it.
+    const restore = await lose("one/two");
+    expect(await show("one/two/y.txt")).toEqual(failed("main:one/two", "one/two"));
+    expect(await show("one/two/gone.txt")).toEqual(failed("main:one/two", "one/two"));
+    expect((await show("one/x.txt")).status).toBe(200);
+    await restore();
+    await lose("one");
+    expect(await show("one/two/y.txt")).toEqual(failed("main:one", "one/two", "one"));
+    expect(await show("one/x.txt")).toEqual(failed("main:one", "one"));
+    expect(await show("gone/y.txt")).toEqual(noFile("gone"));
+  } finally {
+    setGitCallSeamsForTests({});
+  }
 });
 
 test("a git show that failed for another reason is not answered as a missing file", () => {
@@ -2644,6 +2906,113 @@ test("a git show that failed for another reason is not answered as a missing fil
     status: 404,
     body: { error: "Commit not found" },
   });
+});
+
+for (const kind of GIT_KINDS) test(`in a repository that was cloned only in part, a read of a missing object fails and fetches nothing (${kind})`, async () => {
+  // Nothing of this machine's own git setup is read.
+  const pinned = ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "PATH"].map(
+    (name) => [name, process.env[name]] as const,
+  );
+  const partial = makePartialGitRepo(allowedRoot);
+  Object.assign(process.env, {
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_SYSTEM: "/dev/null",
+    ...partial.gitEnv(kind),
+  });
+  const ask = async (route: string, params: Record<string, string> = {}) => {
+    const query = new URLSearchParams({ cwd: partial.repo, ...params });
+    const res = await app.fetch(
+      new Request(`http://deckterm.test/api/git/${route}?${query}`),
+    );
+    return { status: res.status, body: (await res.json()) as any };
+  };
+  // The plain sentence where this git says that it did not fetch (`read` is
+  // the git call that fails), else git's own words.
+  const fails = (status: number, error: string, ...read: string[]) => ({
+    status,
+    body: {
+      error,
+      message: partial.saysNotHere(kind, read)
+        ? GIT_OBJECT_NOT_HERE_MESSAGE
+        : expect.stringMatching(/^(?:fatal|error): ./m),
+    },
+  });
+  try {
+    partial.started();
+    expect(await ask("diff")).toEqual(fails(400, "Git diff failed", "diff"));
+    expect(await ask("diff", { path: "a.txt" })).toEqual(fails(400, "Git diff failed", "diff"));
+    expect(await ask("diff", { commit: "main" })).toEqual(
+      fails(400, "Git diff failed", "show", "--format="),
+    );
+    // The text of the file is missing, the staged one too, and the folder list
+    // of a commit. A 404 would be shown as an empty side of the diff.
+    for (const [commit, path] of [
+      ["main~1", "a.txt"],
+      ["INDEX", "a.txt"],
+      ["other~1", "sub/b.txt"],
+    ] as const) {
+      expect(await ask("show", { commit, path })).toEqual(
+        fails(partial.saysNotHere(kind, ["show"]) ? 409 : 502, "Git show failed", "show"),
+      );
+    }
+    expect(await ask("commit-files", { commit: "other" })).toEqual(
+      fails(400, "Git diff-tree failed", "diff-tree"),
+    );
+    // A merge whose first parent is missing: not a commit without files.
+    const tree = partial.git("rev-parse", "main^{tree}").trim();
+    const commit = (...parents: string[]) =>
+      partial
+        .git("commit-tree", ...parents.flatMap((parent) => ["-p", parent]), "-m", "x", tree)
+        .trim();
+    const parent = commit("main");
+    const merge = commit(parent, "other");
+    partial.lose(parent);
+    expect(await ask("commit-files", { commit: merge })).toEqual(
+      fails(400, "Git diff-tree failed", "diff-tree"),
+    );
+
+    // What is on the disk is answered as before.
+    expect((await ask("commit-files", { commit: "main" })).body.files).toEqual([
+      { status: "M", path: "a.txt" },
+    ]);
+    expect((await ask("show", { commit: "main", path: "sub/b.txt" })).body.content).toBe(
+      "b one\n",
+    );
+    expect(await ask("show", { commit: "main", path: "gone.txt" })).toEqual({
+      status: 404,
+      body: { error: "File not found at commit" },
+    });
+    expect((await ask("status")).status).toBe(200);
+    expect((await ask("log", { path: "a.txt" })).body.commits).toHaveLength(2);
+
+    // The list of the folder that holds the file is missing.
+    partial.lose("main:sub");
+    expect(await ask("show", { commit: "main", path: "sub/b.txt" })).toEqual(
+      fails(partial.saysNotHere(kind, ["show"]) ? 409 : 502, "Git show failed", "show"),
+    );
+    partial.lose("main^{tree}");
+    expect(await ask("log", { path: "a.txt" })).toEqual(fails(400, "Git log failed", "log"));
+    expect(await ask("status")).toEqual(fails(502, "Git status failed", "status"));
+    // Discard reads the status before it changes anything. Where git does not
+    // say that it did not fetch, nobody can tell this from a damaged repository,
+    // so the answer stays git's own words.
+    const discard = await post("/api/git/discard", {
+      cwd: partial.repo,
+      paths: ["a.txt"],
+      confirm: true,
+    });
+    expect({ status: discard.status, body: await discard.json() }).toEqual(
+      fails(400, "Git status failed", "status"),
+    );
+    expect(await readFile(join(partial.repo, "a.txt"), "utf8")).toBe("three\n");
+    expect(partial.started()).toBe(false);
+  } finally {
+    partial.remove();
+    for (const [name, value] of pinned) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+  }
 });
 
 test("show still rejects a dash-led ref even though STAGE2/STAGE3 sentinels are now accepted", async () => {

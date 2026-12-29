@@ -77,6 +77,10 @@ const GIT_STATE_FOLDER_CALL = 2;
 /** That rule at its worst: the top folder, the ignore question and the
  *  tracked-files question, one after another. */
 const GIT_STATE_FOLDER_RULE = 3 * GIT_STATE_FOLDER_CALL;
+/** The folders of a path that GET /api/git/show asks git for at most, one
+ *  after another (gitFoldersUnreadable in server.ts). With 20 the route's
+ *  bound stays below Bun's maximum. */
+export const GIT_SHOW_FOLDERS_AT_MOST = 20;
 /** One call to the root helper without a timeout of its own: brokerExec's
  *  default (services/broker-client.ts, 30,000 ms). Under per-user isolation
  *  every file read, folder list and stat is one such call. */
@@ -137,13 +141,16 @@ export const SLOW_ANSWER_SECONDS = {
   // diff, a status and a --no-index diff (6 + 5 x 10 = 56, + 5 = 61); log
   // with a path: two top-folder calls, the log and, when that fails, a status
   // (6 + 4 x 10 = 46, + 5 = 51); commit-files (a merge)
-  // and show (a missing file) may ask a second call (6 + 2 x 10 + 5 = 31); the
-  // others make one call (6 + 10 + 5 = 21).
+  // may ask a second call (6 + 2 x 10 + 5 = 31); show (a missing file) up to
+  // two more for the commit and one for each folder of the path, at most 20
+  // (6 + 3 x 10 + 20 x 10 + 5 = 241); the others make one call
+  // (6 + 10 + 5 = 21).
   "GET /api/git/status": GIT_STATE_FOLDER_RULE + 3 * GIT_CALL + MARGIN,
   "GET /api/git/diff": GIT_STATE_FOLDER_RULE + 5 * GIT_CALL + MARGIN,
   "GET /api/git/log": GIT_STATE_FOLDER_RULE + 4 * GIT_CALL + MARGIN,
   "GET /api/git/branches": GIT_STATE_FOLDER_RULE + GIT_CALL + MARGIN,
-  "GET /api/git/show": GIT_STATE_FOLDER_RULE + 2 * GIT_CALL + MARGIN,
+  "GET /api/git/show":
+    GIT_STATE_FOLDER_RULE + (3 + GIT_SHOW_FOLDERS_AT_MOST) * GIT_CALL + MARGIN,
   "GET /api/git/commit-files": GIT_STATE_FOLDER_RULE + 2 * GIT_CALL + MARGIN,
   "GET /api/git/stash": GIT_STATE_FOLDER_RULE + GIT_CALL + MARGIN,
   // Files under per-user isolation, through the root helper: content is a

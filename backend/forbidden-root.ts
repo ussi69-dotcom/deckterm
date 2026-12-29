@@ -6,8 +6,8 @@
 // echoed: /api/onboarding/env hides them from actors without a filesystem
 // capability, so a denial must not leak them either.
 
-import { stat as fsStat } from "node:fs/promises";
-import { resolve } from "node:path";
+import fsPromises from "node:fs/promises";
+import { dirname, resolve } from "node:path";
 
 export const ALLOWED_ROOTS_SETTING = "ALLOWED_FILE_ROOTS";
 export const GRANTED_ROOTS_SETTING = "root_grants";
@@ -89,42 +89,141 @@ export function forbiddenRootDetail({
   };
 }
 
-/** Whether `path` (normalised, no symlink resolution) lies inside a root. */
-export function isLexicallyWithinRoots(path: string, roots: string[]): boolean {
-  const candidate = resolve(path);
-  return roots.some((rawRoot) => {
-    const root = resolve(rawRoot);
-    if (root === "/") return true;
-    return candidate === root || candidate.startsWith(`${root}/`);
-  });
-}
-
-async function defaultStat(path: string): Promise<void> {
-  await fsStat(path);
+/** An allowed root as it is set (absolute) and with its links resolved. */
+export interface AllowedRoot {
+  configured: string;
+  real: string;
 }
 
 /**
- * Whether a path refused by allowed-roots resolution should be described as
- * "outside the allowed roots or does not exist" (`mayBeMissing`).
- *
- * Only a path that lies lexically INSIDE an allowed root is stat'ed: there the
- * refusal means realpath failed (missing) or a symlink escapes the root. A path
- * outside every root is outside whether or not it exists, so it is never
- * stat'ed — otherwise the wording would tell any caller (before any grant
- * check) whether an arbitrary host path exists as the service account.
- * Legacy (service-account) view only; OS isolation denies earlier.
+ * Where a path leads (followPathWay):
+ * - "place": this place inside a root, with every link on the way resolved,
+ *   and whether something is there;
+ * - "leaves": the way goes through a place outside the roots;
+ * - "unknown": a place inside a root could not be looked at (a file in the
+ *   place of a folder, a folder that may not be entered, too many links).
  */
-export async function rejectedPathMayBeMissing(
+export type PathWay =
+  | { kind: "place"; path: string; there: boolean }
+  | { kind: "leaves" }
+  | { kind: "unknown" };
+
+// As many links as Linux follows on one path.
+const MAX_LINKS_ON_THE_WAY = 40;
+// The longest path that Linux takes, in bytes.
+const MAX_PATH_BYTES = 4095;
+
+/**
+ * The bytes of a path as text, or null when they are not UTF-8: such a name has
+ * no spelling as text, and as text it would name another entry.
+ */
+export function pathText(bytes: Buffer): string | null {
+  const text = bytes.toString("utf8");
+  return Buffer.from(text, "utf8").equals(bytes) ? text : null;
+}
+
+function isAtOrBelow(path: string, folder: string): boolean {
+  return folder === "/" || path === folder || path.startsWith(`${folder}/`);
+}
+
+/** The names of a path, the last one first. */
+function namesLastFirst(path: string): string[] {
+  return path
+    .split("/")
+    .filter((name) => name !== "" && name !== ".")
+    .reverse();
+}
+
+function defaultReadLink(path: string): Promise<Buffer> {
+  return fsPromises.readlink(path, { encoding: "buffer" });
+}
+
+/**
+ * Follow a path name by name and say whether its way stays in the allowed
+ * roots. A path that leaves them is refused wherever it would end, so the
+ * answer never depends on what is outside: a link is read only strictly
+ * inside a real root, nothing else is looked at anywhere. The folders above a
+ * root are stepped through by name, and a root that is set through links is
+ * replaced by its real path, so neither needs a look.
+ */
+export async function followPathWay(
   inputPath: string,
-  roots: string[],
-  statPath: (path: string) => Promise<unknown> = defaultStat,
-): Promise<boolean> {
-  if (typeof inputPath !== "string" || !inputPath) return false;
-  if (!isLexicallyWithinRoots(inputPath, roots)) return false;
-  try {
-    await statPath(resolve(inputPath));
-    return false;
-  } catch {
-    return true;
+  roots: AllowedRoot[],
+  readLink: (path: string) => Promise<Buffer> = defaultReadLink,
+): Promise<PathWay> {
+  const inside = (path: string) =>
+    roots.some(({ real }) => isAtOrBelow(path, real));
+  const belowARoot = (path: string) =>
+    roots.some(({ real }) => path !== real && isAtOrBelow(path, real));
+  const aboveReal = (path: string) =>
+    roots.some(({ real }) => isAtOrBelow(real, path));
+  const aboveConfigured = (path: string) =>
+    roots.some(({ configured }) => isAtOrBelow(configured, path));
+
+  let place = "/";
+  let links = 0;
+  const asked = resolve(inputPath);
+  const ahead = namesLastFirst(asked);
+  while (ahead.length > 0) {
+    const name = ahead.pop() as string;
+    if (name === "..") {
+      // Above a root only as it is set, a folder can itself be a link, and
+      // then ".." does not lead to the folder its name says.
+      if (!inside(place) && !aboveReal(place)) return { kind: "leaves" };
+      // A plain file has no way up. Asked of the folder itself ("/."), which
+      // is no link; "not a link" is the answer for every folder.
+      if (belowARoot(place)) {
+        const code = await readLink(`${place}/.`).then(
+          () => null,
+          (err: { code?: string }) => err.code,
+        );
+        if (code !== "EINVAL") return { kind: "unknown" };
+      }
+      place = dirname(place);
+      continue;
+    }
+    const next = place === "/" ? `/${name}` : `${place}/${name}`;
+    if (!belowARoot(next)) {
+      const set = roots.find(({ configured }) => configured === next);
+      if (inside(next)) place = next;
+      else if (set) place = set.real;
+      else if (aboveReal(next) || aboveConfigured(next)) place = next;
+      else return { kind: "leaves" };
+      continue;
+    }
+    // Links can add up to a place whose path is too long to be asked for,
+    // though the file system would still get there: nobody can say where.
+    if (links > 0 && Buffer.byteLength(next) > MAX_PATH_BYTES)
+      return { kind: "leaves" };
+    let target: Buffer;
+    try {
+      target = await readLink(next);
+    } catch (err: unknown) {
+      const code = (err as { code?: string }).code;
+      if (code === "EINVAL") {
+        place = next; // there, and no link
+        continue;
+      }
+      if (code !== "ENOENT") return { kind: "unknown" };
+      // Longer than any path can be: the file system would not take it.
+      if (Buffer.byteLength(asked) > MAX_PATH_BYTES) return { kind: "unknown" };
+      // Nothing is below a name that is not there, so no link is left to
+      // read, and there is no way back up from it.
+      if (ahead.includes("..")) return { kind: "leaves" };
+      return {
+        kind: "place",
+        path: [next, ...ahead.reverse()].join("/"),
+        there: false,
+      };
+    }
+    links += 1;
+    if (links > MAX_LINKS_ON_THE_WAY) return { kind: "unknown" };
+    const text = pathText(target);
+    if (text === null) return { kind: "leaves" };
+    if (text.startsWith("/")) place = "/";
+    ahead.push(...namesLastFirst(text));
   }
+  return inside(place)
+    ? { kind: "place", path: place, there: true }
+    : { kind: "leaves" };
 }

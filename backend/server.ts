@@ -38,6 +38,7 @@ import {
   refusedRoute,
 } from "./services/disabled-person-gate";
 import {
+  GIT_SHOW_FOLDERS_AT_MOST,
   SLOW_ANSWER_MARGIN_SECONDS,
   allowAnswerWithin,
   allowSlowAnswer,
@@ -722,9 +723,11 @@ import {
 import {
   decideGitTop,
   gitNoWorkTreeMessage,
+  gitObjectNotHere,
   gitPathInSubmoduleMessage,
   gitStatusRoot,
   GIT_NO_WORK_TREE_EXIT,
+  GIT_OBJECT_NOT_HERE_MESSAGE,
   GIT_STATE_FOLDER_CALL_MS,
   GIT_STATE_FOLDER_HELD_MESSAGE,
   GIT_STATE_FOLDER_INSIDE_MESSAGE,
@@ -758,7 +761,10 @@ import {
 } from "./services/tmux-reattach-policy";
 import {
   forbiddenRootDetail,
-  rejectedPathMayBeMissing,
+  type AllowedRoot,
+  type PathWay,
+  followPathWay,
+  pathText,
 } from "./forbidden-root";
 import {
   buildOperatorAttachArgv,
@@ -4292,7 +4298,7 @@ function debug(...args: unknown[]) {
   if (DEBUG) console.log("[web-terminal]", ...args);
 }
 
-let allowedRealRootsCache: string[] | null = null;
+let allowedRootsCache: AllowedRoot[] | null = null;
 let foundationStatePromise: Promise<FoundationState> | null = null;
 
 function isFoundationLegacyBypassEnabled(): boolean {
@@ -5668,22 +5674,66 @@ async function requireTerminalSessionAccess({
   return { ok: true, ownerId };
 }
 
-async function getAllowedRealRoots(): Promise<string[]> {
-  if (allowedRealRootsCache) return allowedRealRootsCache;
+// A set folder with its links resolved. A real path that is not UTF-8 has no
+// spelling as text and is refused like a folder that is not there.
+async function realPathOfSetFolder(folder: string): Promise<string> {
+  const real = pathText(await realpath(folder, { encoding: "buffer" }));
+  if (real === null) throw new Error("The folder's real path is not UTF-8");
+  return real;
+}
+
+// The allowed roots that exist, each as it is set and with its links resolved.
+async function getAllowedRoots(): Promise<AllowedRoot[]> {
+  if (allowedRootsCache) return allowedRootsCache;
   const fs = await import("fs/promises");
-  const roots: string[] = [];
+  const roots: AllowedRoot[] = [];
   for (const root of ALLOWED_FILESYSTEM_ROOTS) {
     try {
-      roots.push(await fs.realpath(root));
+      roots.push({
+        configured: resolve(root),
+        real: await realPathOfSetFolder(root),
+      });
     } catch {
       debug("Skipping non-existent allowed root:", root);
     }
   }
   if (roots.length === 0) {
-    roots.push(DEFAULT_ALLOWED_ROOT);
+    roots.push({ configured: DEFAULT_ALLOWED_ROOT, real: DEFAULT_ALLOWED_ROOT });
   }
-  allowedRealRootsCache = roots;
+  allowedRootsCache = roots;
   return roots;
+}
+
+async function getAllowedRealRoots(): Promise<string[]> {
+  return (await getAllowedRoots()).map((root) => root.real);
+}
+
+// Where a path leads, and whether its way stays in the allowed roots
+// (forbidden-root.ts). Asked before anything else looks at the path, so that
+// no answer depends on what is outside the roots.
+async function wayOfPath(path: string): Promise<PathWay> {
+  const home = await getLinkedHome();
+  const roots = await getAllowedRoots();
+  return followPathWay(path, home ? [...roots, home] : roots);
+}
+
+// The service's home folder when it is a link into an allowed root. Requests
+// without a folder start there, so this one link outside the roots is known to
+// the walk, as it is for a root that is set through links. It is no root of its
+// own: what it leads to is inside one already.
+let linkedHomeCache: { home: AllowedRoot | null } | null = null;
+async function getLinkedHome(): Promise<AllowedRoot | null> {
+  if (linkedHomeCache) return linkedHomeCache.home;
+  const configured = resolve(DEFAULT_ALLOWED_ROOT);
+  const real = await realPathOfSetFolder(configured).catch(() => null);
+  const home =
+    real &&
+    real !== configured &&
+    isWithinAllowedRoots(real, await getAllowedRealRoots())
+      ? { configured, real }
+      : null;
+  linkedHomeCache = { home };
+  return home;
 }
 
 function isWithinAllowedRoots(pathValue: string, roots: string[]): boolean {
@@ -5693,16 +5743,47 @@ function isWithinAllowedRoots(pathValue: string, roots: string[]): boolean {
 }
 
 // "…outside the allowed roots or does not exist" wording for a path refused by
-// resolveAllowedPath. Stats only paths lexically inside an allowed root (see
-// rejectedPathMayBeMissing), so it is no existence oracle for host paths.
+// resolveAllowedPath. The walk alone decides (wayOfPath), so the wording tells
+// nothing of what is outside: a path whose way leaves the roots gets no such
+// words, whether something is there or not.
 async function rejectedPathMayBeMissingForRoots(
   inputPath: string,
 ): Promise<boolean> {
-  const roots = [
-    ...ALLOWED_FILESYSTEM_ROOTS.map((root) => resolve(root)),
-    ...(await getAllowedRealRoots()),
-  ];
-  return rejectedPathMayBeMissing(inputPath, roots);
+  if (typeof inputPath !== "string" || !inputPath) return false;
+  const way = await wayOfPath(inputPath);
+  return way.kind === "unknown" || (way.kind === "place" && !way.there);
+}
+
+// Whether a path refused by resolveAllowedPath is one whose name is not there,
+// and the nearest folder above it that is there (its own may be gone too) is
+// one that resolveAllowedPath allows. Everything else is false, so the answer
+// tells nothing of a place outside the allowed roots: another folder, a link
+// that leads outside or nowhere, a file in the place of a folder, a folder that
+// may not be entered.
+async function isMissingInAllowedFolder(inputPath: string): Promise<boolean> {
+  const path = resolve(inputPath);
+  let way = await wayOfPath(path);
+  let name = path;
+  // Up to the nearest folder that is there. Every folder is the walk's own
+  // answer, a real place inside a root, so no look below follows a link.
+  while (way.kind === "place" && !way.there) {
+    const folder = dirname(name);
+    way = await wayOfPath(folder);
+    if (way.kind !== "place" || !way.there) {
+      name = folder;
+      continue;
+    }
+    const realFolder = await resolveAllowedPath(folder);
+    if (!realFolder) return false;
+    if (await isReservedStateRealPath(join(realFolder, relative(folder, path))))
+      return false;
+    // A link that leads to nothing has the name: that name is there.
+    return lstat(join(realFolder, basename(name))).then(
+      () => false,
+      (err: { code?: string }) => err.code === "ENOENT",
+    );
+  }
+  return false;
 }
 
 // The state folder as it is set and with its links resolved (the two can
@@ -5752,6 +5833,16 @@ async function holdsStateFolderPath(path: string): Promise<boolean> {
   return holdsStateFolder(path, await getStateFolderPaths());
 }
 
+// The answer to a path that is outside the allowed roots or whose way leaves
+// them: the same whatever is there.
+function leavesRootsBody(path: string): Record<string, unknown> {
+  return {
+    error: "Forbidden path",
+    reason: "no_matching_root",
+    ...forbiddenRootDetail({ path, subject: "path" }),
+  };
+}
+
 async function resolveAllowedPath(
   inputPath: string,
   opts: { allowMissing?: boolean } = {},
@@ -5762,46 +5853,36 @@ async function resolveAllowedPath(
   if (!inputPath || isReservedTrashPath(inputPath)) return null;
   const fs = await import("fs/promises");
   const candidatePath = resolve(inputPath);
+  const way = await wayOfPath(candidatePath);
+  if (way.kind !== "place") return null;
   const roots = await getAllowedRealRoots();
   // DeckTerm's own state folder is never served, also inside an allowed root
   // (services/state-folder-guard.ts).
   const stateFolders = await getStateFolderPaths();
-  try {
-    const realPath = await fs.realpath(candidatePath);
-    return !isReservedTrashPath(realPath) &&
+  const allowedRealPath = async (place: string): Promise<string | null> => {
+    // The place that the walk found is asked, not the path of the request, so
+    // the file system follows no link here; another answer than that place
+    // means that something changed meanwhile.
+    const realPath = await fs.realpath(place).catch(() => null);
+    return realPath === place &&
+      !isReservedTrashPath(realPath) &&
       isWithinAllowedRoots(realPath, roots) &&
       !isReservedStatePath(realPath, stateFolders, roots)
       ? realPath
       : null;
-  } catch (err: unknown) {
-    const error = err as { code?: string };
-    if (!opts.allowMissing || error.code !== "ENOENT") {
-      return null;
-    }
-    try {
-      const realParent = await fs.realpath(dirname(candidatePath));
-      if (
-        isReservedTrashPath(realParent) ||
-        !isWithinAllowedRoots(realParent, roots)
-      ) {
-        return null;
-      }
-      const rel = relative(realParent, candidatePath);
-      if (!rel || rel.startsWith("..")) {
-        return null;
-      }
-      // A new file or folder in the state folder, or the folder itself.
-      if (
-        isReservedStatePath(realParent, stateFolders, roots) ||
-        isReservedStatePath(join(realParent, rel), stateFolders, roots)
-      ) {
-        return null;
-      }
-      return candidatePath;
-    } catch {
-      return null;
-    }
-  }
+  };
+  if (way.there) return allowedRealPath(way.path);
+  if (!opts.allowMissing) return null;
+  const parentWay = await wayOfPath(dirname(candidatePath));
+  if (parentWay.kind !== "place" || !parentWay.there) return null;
+  const realParent = await allowedRealPath(parentWay.path);
+  if (!realParent) return null;
+  // The new entry: the last name of the path in the real folder. When a link
+  // that leads to nothing (inside the roots) has that name, it is the link
+  // that is meant, not the place it leads to.
+  const newPath = join(realParent, basename(candidatePath));
+  // The state folder itself.
+  return isReservedStatePath(newPath, stateFolders, roots) ? null : newPath;
 }
 
 // Resolve a requested terminal cwd to a usable start directory.
@@ -5813,7 +5894,8 @@ async function resolveAllowedPath(
 //     valid root instead of hard-failing terminal creation).
 // Security is preserved: the first existing ancestor is realpath-resolved and
 // checked against the roots, so a missing path whose nearest real ancestor is
-// out of bounds (e.g. /tmp/gone → /tmp) still returns null. Unlike
+// out of bounds (e.g. /tmp/gone → /tmp) still returns null; and a path whose
+// way leaves the roots (wayOfPath) returns null, whatever is there. Unlike
 // resolveAllowedPath this never returns a non-existent path — the result is
 // always a directory the PTY can actually start in.
 async function resolveTerminalStartDir(
@@ -5826,18 +5908,20 @@ async function resolveTerminalStartDir(
   const roots = await getAllowedRealRoots();
   let candidate = resolve(inputPath);
   while (true) {
-    try {
-      const realPath = await fs.realpath(candidate);
-      return !isReservedTrashPath(realPath) &&
+    const way = await wayOfPath(candidate);
+    if (way.kind !== "place") return null;
+    if (way.there) {
+      // As in resolveAllowedPath: the walk's place is asked, not the request's.
+      const realPath = await fs.realpath(way.path).catch(() => null);
+      return realPath === way.path &&
+        !isReservedTrashPath(realPath) &&
         isWithinAllowedRoots(realPath, roots)
         ? realPath
         : null;
-    } catch (err: unknown) {
-      if ((err as { code?: string }).code !== "ENOENT") return null;
-      const parent = dirname(candidate);
-      if (parent === candidate) return null; // reached filesystem root
-      candidate = parent;
     }
+    const parent = dirname(candidate);
+    if (parent === candidate) return null; // reached filesystem root
+    candidate = parent;
   }
 }
 
@@ -7312,6 +7396,14 @@ export function parseGitNameStatus(
   return files;
 }
 
+// What a person reads of a failed read: git's own words, or one plain sentence
+// where the object is not on the disk (a read does not fetch it).
+function gitReadFailure(stderr: string, fallback: string): string {
+  return gitObjectNotHere(stderr)
+    ? GIT_OBJECT_NOT_HERE_MESSAGE
+    : stderr.trim() || fallback;
+}
+
 export function classifyGitStatusFailure(exitCode: number, stderr: string) {
   const message = stderr.trim() || "git status failed";
   // The root helper refused the granted folder before git started: a link on
@@ -7347,7 +7439,10 @@ export function classifyGitStatusFailure(exitCode: number, stderr: string) {
   }
   return {
     status: 502 as const,
-    body: { error: "Git status failed", message },
+    body: {
+      error: "Git status failed",
+      message: gitReadFailure(stderr, "git status failed"),
+    },
   };
 }
 
@@ -7360,10 +7455,14 @@ function gitFatalMessage(stderr: string): string {
 // Whether git says that a name it was asked for leads to nothing: a commit or,
 // for `git show <commit>:<path> --`, the commit or the file (the same words).
 // "ambiguous argument" alone is not that: git also says it of a revision that
-// is the name of a file in the work tree.
+// is the name of a file in the work tree. git uses the words also where it did
+// not look further because the object is not on the disk: then nobody knows.
 function gitRevisionUnknown(stderr: string): boolean {
-  return /^fatal: (?:(?:invalid object name|bad revision) '|ambiguous argument '[\s\S]*': unknown revision )/.test(
-    gitFatalMessage(stderr),
+  return (
+    !gitObjectNotHere(stderr) &&
+    /^fatal: (?:(?:invalid object name|bad revision) '|ambiguous argument '[\s\S]*': unknown revision )/.test(
+      gitFatalMessage(stderr),
+    )
   );
 }
 
@@ -7372,19 +7471,33 @@ function gitRevisionUnknown(stderr: string): boolean {
 function gitRevisionMissing(stderr: string): boolean {
   return (
     gitRevisionUnknown(stderr) ||
-    gitFatalMessage(stderr).startsWith("fatal: Invalid revision range ")
+    (!gitObjectNotHere(stderr) &&
+      gitFatalMessage(stderr).startsWith("fatal: Invalid revision range "))
   );
 }
 
+// The one failure of GET /api/git/show that is not git's own: see
+// gitFoldersUnreadable.
+const GIT_SHOW_TOO_DEEP_MESSAGE =
+  "This file lies in too many folders inside each other to tell whether it was there at that commit.";
+
 // The answer of GET /api/git/show when git failed for another reason than a
 // file that is not there. A commit or a repository that is not there is 404
-// as well: the page shows such a side of a diff as empty.
+// as well: the page shows the side before the first commit as empty, and any
+// other such side as a failure (gitShowSide in web/git-error.js).
 export function classifyGitShowFailure(exitCode: number, stderr: string) {
   if (gitRevisionMissing(stderr)) {
     return { status: 404 as const, body: { error: "Commit not found" } };
   }
   if (gitNoWorkTreeMessage(stderr) === "not_a_repository") {
     return { status: 404 as const, body: { error: "Not a git repository" } };
+  }
+  // Not a 404, which the page shows as an empty side of the diff.
+  if (gitObjectNotHere(stderr)) {
+    return {
+      status: 409 as const,
+      body: { error: "Git show failed", message: GIT_OBJECT_NOT_HERE_MESSAGE },
+    };
   }
   const message = stderr.trim() || "git show failed";
   if (message.startsWith(`${BROKER_LINK_UNTRUSTED_REASON}:`)) {
@@ -7409,10 +7522,10 @@ export function classifyGitShowFailure(exitCode: number, stderr: string) {
   };
 }
 
-// Canonicalize + containment-verify a single replace candidate. Legacy: real
-// fs.realpath (the service account can read its own root — same trust model
-// as resolveAllowedPath). Brokered: LEXICAL canonicalization only, same
-// rationale as postFilterBrokeredMatches above — this process cannot
+// Canonicalize + containment-verify a single replace candidate. Legacy:
+// resolveAllowedPath, as for every other path of a request (the service
+// account can read its own root). Brokered: LEXICAL canonicalization only,
+// same rationale as postFilterBrokeredMatches above — this process cannot
 // fs.realpath a mapped user's files, so containment relies on the granted
 // root string + the broker's own fd-beneath resolution at read/write time.
 async function canonicalReplaceCandidate(
@@ -7422,15 +7535,9 @@ async function canonicalReplaceCandidate(
 ): Promise<string | null> {
   if (isReservedTrashPath(absPath)) return null;
   if (ctx.kind === "legacy") {
-    try {
-      const real = await realpath(absPath);
-      if (isReservedTrashPath(real)) return null;
-      if (await isReservedStateRealPath(real)) return null;
-      if (real === root || real.startsWith(`${root}/`)) return real;
-      return null;
-    } catch {
-      return null;
-    }
+    // Also refuses the Trash, the state folder and a way that leaves the roots.
+    const real = await resolveAllowedPath(absPath);
+    return real && (real === root || real.startsWith(`${root}/`)) ? real : null;
   }
   const canon = canonicalizeLexical(absPath);
   if (!canon) return null;
@@ -8424,7 +8531,7 @@ async function walkScopedFileTree(
 // A repository whose toplevel is the home directory (a dotfiles repo) does not
 // count as a project. Paths with a dot segment are skipped (parity with the
 // walk), and every returned path is lstat'ed (plain files only, never a
-// symlink) and realpath'd back inside the scope root.
+// symlink) in a folder whose way stays inside the scope root (wayOfPath).
 type QuickOpenScopeKind = "git" | "dir" | "home";
 const TREE_GIT_TIMEOUT_MS = 3000;
 const TREE_GIT_MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
@@ -8435,7 +8542,8 @@ async function runTreeGit(
 ): Promise<{ code: number | null; stdout: string; truncated: boolean }> {
   let proc;
   try {
-    proc = Bun.spawn(["git", "-c", "core.fsmonitor=false", ...args], {
+    const hardened = hardenGitInvocation(args);
+    proc = Bun.spawn(["git", ...hardened.argv], {
       cwd,
       stdin: "ignore",
       stdout: "pipe",
@@ -8443,7 +8551,7 @@ async function runTreeGit(
       env: {
         ...sanitizeTerminalEnv(process.env),
         GIT_TERMINAL_PROMPT: "0",
-        GIT_OPTIONAL_LOCKS: "0",
+        ...hardened.env,
       },
     });
   } catch {
@@ -8510,6 +8618,9 @@ async function listGitScopedFiles(
   const isInside = (p: string) => p === base || p.startsWith(`${base}/`);
   const seen = new Set<string>();
   const files: ScopedTreeFile[] = [];
+  // Where each folder of the listing leads, looked up once: git still names
+  // the files of a tracked folder that is a link by now.
+  const folders = new Map<string, PathWay>();
   for (const rel of entries) {
     if (!rel || seen.has(rel)) continue;
     seen.add(rel);
@@ -8526,10 +8637,13 @@ async function listGitScopedFiles(
     }
     const entryPath = join(base, rel);
     try {
-      const entryStat = await lstat(entryPath);
+      const folder = dirname(entryPath);
+      const way = folders.get(folder) ?? (await wayOfPath(folder));
+      folders.set(folder, way);
+      if (way.kind !== "place" || !isInside(way.path)) continue;
+      const real = join(way.path, basename(entryPath));
+      const entryStat = await lstat(real);
       if (!entryStat.isFile()) continue; // symlinks, gitlinks, deleted paths
-      const real = await realpath(entryPath);
-      if (!isInside(real)) continue;
       if (await isReservedStateRealPath(real)) continue;
       files.push({ path: real, relativePath: rel });
     } catch {
@@ -8546,14 +8660,12 @@ async function resolveQuickOpenScope(
   const home = await resolveHomeRealPath();
   const topLevel = await runTreeGit(cwd, ["rev-parse", "--show-toplevel"]);
   if (topLevel.code === 0) {
-    const reported = topLevel.stdout.trim();
-    let gitRoot: string | null = null;
-    try {
-      gitRoot = reported ? await realpath(reported) : null;
-    } catch {
-      gitRoot = null;
-    }
-    if (gitRoot && gitRoot !== home) {
+    // git names the real path. A work tree that the repository's own settings
+    // put elsewhere does not hold the asked folder: it is not looked at.
+    const gitRoot = topLevel.stdout.trim();
+    const holdsCwd =
+      gitRoot === "/" || cwd === gitRoot || (gitRoot !== "" && cwd.startsWith(`${gitRoot}/`));
+    if (holdsCwd && gitRoot !== home) {
       if (gitRoot === cwd) return { kind: "git", root: cwd };
       const allowedTop = await resolveAllowedPath(gitRoot);
       if (allowedTop === gitRoot) {
@@ -8911,12 +9023,14 @@ async function resolveExecFsContext(
  * behavior is byte-identical; brokered uses the lexical segment-boundary policy
  * (`matchGrantedRoot`, Codex #9) — no realpath, no fs touch — then the same
  * capability check. The returned `root`+`relPath` feed `getFsExecutor(ctx)`.
+ * `sayMissing`: the legacy refusal of a name that is not there also has the
+ * field `missing` (isMissingInAllowedFolder).
  */
 async function resolveScopedFsPath(
   c: any,
   ctx: FsExecutorContext,
   clientPath: string,
-  opts: { allowMissing?: boolean } = {},
+  opts: { allowMissing?: boolean; sayMissing?: boolean } = {},
 ): Promise<
   | { ok: true; root: string; relPath: string; rootId: string }
   | { ok: false; status: number; body: Record<string, unknown> }
@@ -8945,6 +9059,9 @@ async function resolveScopedFsPath(
             subject: "path",
             mayBeMissing: await rejectedPathMayBeMissingForRoots(clientPath),
           }),
+          ...(opts.sayMissing && (await isMissingInAllowedFolder(clientPath))
+            ? { missing: true }
+            : {}),
         },
       };
     }
@@ -19859,7 +19976,9 @@ export function createWebApp(
     if (!execCtx.ok) {
       return c.json(execCtx.body, { status: execCtx.status as any });
     }
-    const scoped = await resolveScopedFsPath(c, execCtx.ctx, requestedPath);
+    const scoped = await resolveScopedFsPath(c, execCtx.ctx, requestedPath, {
+      sayMissing: true,
+    });
     if (!scoped.ok)
       return c.json(scoped.body, { status: scoped.status as any });
     // Under per-user isolation the stat and the read are two root helper
@@ -20561,6 +20680,15 @@ export function createWebApp(
           },
           403,
         );
+      // The name can also be a link that leads out of the allowed roots. The
+      // answers below say what has the name, so such a link is refused like
+      // every path whose way leaves the roots, whatever the choice.
+      const destPath = join(scoped.root, destRel);
+      if (
+        execFsCtx.kind === "legacy" &&
+        (await wayOfPath(destPath)).kind === "leaves"
+      )
+        return c.json(leavesRootsBody(destPath), 403);
 
       // A name that is already taken is never overwritten silently (audit
       // R6): without a choice the answer is 409 "upload_exists" and nothing
@@ -21385,15 +21513,75 @@ export function createWebApp(
     return status.ok && status.output.startsWith("## No commits yet on ");
   }
 
-  // The files a commit changed, or a range of two commits, in the one form of
-  // diff-tree that the root helper allows. Fails when a commit is not there.
-  function gitChangedFiles(git: GitCwd, revision: string) {
+  // The files a commit changed, in the one form of diff-tree that the root
+  // helper allows; with "^-1" what it changed against its first parent. Fails
+  // when a commit is not there. "itself" asks only whether the commit and its
+  // own list of files can be read: git reads that list, of a merge as well,
+  // looks at no parent and finds no difference.
+  // That form has no "--", and git refuses a revision that is also the name of
+  // a file or folder where it starts, with "^-1" the part before it. So the
+  // commit is spelled with "^{commit}", and a folder named after a commit's id
+  // is in nobody's way. The helper takes at most 128 characters: where two
+  // SHA-256 ids do not fit, "itself" is asked as the plain list, and a name
+  // that is too long even for that goes as it is. Whoever wants to know that a
+  // commit can be read asks gitCommitReadable.
+  const gitRevisionFits = (git: GitCwd, text: string) =>
+    git.ctx.kind !== "brokered" || text.length <= 128;
+  const gitItself = (commit: string) => `${commit}^{commit}..${commit}^{commit}`;
+  function gitChangedFiles(
+    git: GitCwd,
+    commit: string,
+    against: "" | "^-1" | "itself" = "",
+  ) {
+    const typed = `${commit}^{commit}`;
+    const twice = gitItself(commit);
+    let revision = gitRevisionFits(git, typed) ? typed : commit;
+    if (against === "^-1") revision = `${typed}^-1`;
+    else if (against === "itself" && gitRevisionFits(git, twice)) revision = twice;
     return runGit(
       git,
       ["diff-tree", "--no-commit-id", "--name-status", "-r", "--root", revision],
       undefined,
       GIT_PROBE_ENV,
     );
+  }
+
+  // Whether the commit and its own list of files can be read: git's answer when
+  // it could, else the failed one. The plain list, asked where "itself" does
+  // not fit, says nothing of a merge and does not read the merge's own list;
+  // the difference to the first parent does. git does not know that revision
+  // when the commit has no parent: then the first answer stands.
+  async function gitCommitReadable(git: GitCwd, commit: string) {
+    const own = await gitChangedFiles(git, commit, "itself");
+    if (!own.ok || own.output || gitRevisionFits(git, gitItself(commit))) return own;
+    const first = await gitChangedFiles(git, commit, "^-1");
+    return first.ok || !gitRevisionUnknown(first.stderr) ? first : own;
+  }
+
+  // For a file that git did not find in a commit whose own list of files can be
+  // read: null when it is not there, else the failure that leaves this open. git
+  // says the same of a file that is not there and of one below a folder whose
+  // list it could not read, so the folder is asked for by itself. When it can be
+  // read, every list on the way was read. When git does not find the folder
+  // either, the one above it is asked, up to the top folder.
+  async function gitFoldersUnreadable(git: GitCwd, ref: string, path: string) {
+    let folder = path;
+    for (let asked = 0; folder.lastIndexOf("/") > 0; asked++) {
+      if (asked === GIT_SHOW_FOLDERS_AT_MOST) {
+        return { code: 128, stderr: GIT_SHOW_TOO_DEEP_MESSAGE };
+      }
+      folder = folder.slice(0, folder.lastIndexOf("/"));
+      const list = await gitShowAt(git, ref, folder);
+      if (list.ok) return null;
+      if (!gitRevisionMissing(list.stderr)) return list;
+    }
+    return null;
+  }
+
+  // What a commit or the index (":0") holds at a path: a file's text or a
+  // folder's list of names.
+  function gitShowAt(git: GitCwd, ref: string, path: string) {
+    return runGit(git, ["show", `${ref}:${path}`, "--"], undefined, GIT_PROBE_ENV);
   }
 
   // The optional top folder a path call names (`gitTop`, see gitCwdAtTop):
@@ -22204,11 +22392,16 @@ export function createWebApp(
         args.push("--", ...gitPathspecs(g.git.ctx.kind, [path]));
       }
 
-      const { output, stderr, code: exitCode } = await runGit(g.git, args);
+      const { output, stderr, code: exitCode } = await runGit(
+        g.git,
+        args,
+        undefined,
+        GIT_PROBE_ENV,
+      );
 
       if (exitCode !== 0) {
         return c.json(
-          { error: "Git diff failed", message: stderr.trim() || "git failed" },
+          { error: "Git diff failed", message: gitReadFailure(stderr, "git failed") },
           400,
         );
       }
@@ -22248,7 +22441,11 @@ export function createWebApp(
         if (statusExit === 0 && statusOut.trimStart().startsWith("??")) {
           // Resolve the absolute path for --no-index (git diff --no-index
           // expects real filesystem paths, not relative-to-cwd)
-          const absPath = path.startsWith("/") ? path : `${cwd}/${path}`;
+          const absPath = resolve(cwd, path);
+          // git compares what a link to a folder holds, so a link that
+          // leads out of the allowed roots is refused like every other path.
+          if ((await wayOfPath(absPath)).kind === "leaves")
+            return c.json(leavesRootsBody(absPath), 403);
           const noIndexRes = await runGit(g.git, [
             "diff",
             "--no-index",
@@ -22656,13 +22853,18 @@ export function createWebApp(
         "--",
       ];
       if (path) args.push(...gitPathspecs(g.git.ctx.kind, [path]));
-      const { ok, output, stderr } = await runGit(g.git, args);
+      const { ok, output, stderr } = await runGit(
+        g.git,
+        args,
+        undefined,
+        GIT_PROBE_ENV,
+      );
       if (!ok) {
         // git log fails in a repository that has no commit yet; that is an
         // empty history. Any other failure is answered as one.
         if (await gitHasNoCommitYet(g.git)) return c.json({ commits: [], cwd });
         return c.json(
-          { error: "Git log failed", message: stderr.trim() || "git failed" },
+          { error: "Git log failed", message: gitReadFailure(stderr, "git failed") },
           400,
         );
       }
@@ -22728,15 +22930,14 @@ export function createWebApp(
     let res = await gitChangedFiles(g.git, commit);
     if (res.ok && !res.output) {
       // diff-tree prints nothing for a merge commit: ask for the difference
-      // to its first parent. A first commit without a file has no parent to
-      // name; its empty list stands. (The root helper allows no "--" after the
-      // range, so a file of that very name makes git refuse: a failure.)
-      const merged = await gitChangedFiles(g.git, `${commit}^1..${commit}`);
+      // to its first parent. A first commit without a file has no parent, and
+      // git does not know the revision then; its empty list stands.
+      const merged = await gitChangedFiles(g.git, commit, "^-1");
       if (merged.ok || !gitRevisionUnknown(merged.stderr)) res = merged;
     }
     if (!res.ok) {
       return c.json(
-        { error: "Git diff-tree failed", message: res.stderr.trim() },
+        { error: "Git diff-tree failed", message: gitReadFailure(res.stderr, "") },
         400,
       );
     }
@@ -22951,22 +23152,31 @@ export function createWebApp(
       return gitTopRefusal(c, "Git restore failed", discardAt.reason);
     }
     g.git = discardAt.at;
+    // The route's own reads of the status, before it changes anything, with
+    // git's messages in English (gitReadFailure reads them).
     // -z: names arrive raw; without it git C-quotes a name with a space or
     // a non-ASCII character and restore/clean would get the quoted text.
-    const status = await runGit(g.git, [
-      "status",
-      "--porcelain",
-      "-z",
-      ...untrackedMode(g.git.ctx.kind),
-      "--",
-      ...gitPathspecs(g.git.ctx.kind, paths),
-    ]);
-    if (!status.ok) {
-      return c.json(
-        { error: "Git status failed", message: status.stderr.trim() },
+    const readStatus = (paths: string[], ...mode: string[]) =>
+      runGit(
+        g.git,
+        [
+          "status",
+          "--porcelain",
+          "-z",
+          ...mode,
+          "--",
+          ...gitPathspecs(g.git.ctx.kind, paths),
+        ],
+        undefined,
+        GIT_PROBE_ENV,
+      );
+    const statusFailed = (stderr: string) =>
+      c.json(
+        { error: "Git status failed", message: gitReadFailure(stderr, "") },
         400,
       );
-    }
+    const status = await readStatus(paths, ...untrackedMode(g.git.ctx.kind));
+    if (!status.ok) return statusFailed(status.stderr);
     const untracked: string[] = [];
     const tracked: string[] = [];
     // A rename record contributes only its new path: the old one is gone
@@ -23014,20 +23224,8 @@ export function createWebApp(
     // asked, in one call, however many folders there are.
     const folders = untracked.filter((path) => path.endsWith("/"));
     if (!refusal && folders.length > 0) {
-      const inside = await runGit(g.git, [
-        "status",
-        "--porcelain",
-        "-z",
-        "-uall",
-        "--",
-        ...gitPathspecs(g.git.ctx.kind, folders),
-      ]);
-      if (!inside.ok) {
-        return c.json(
-          { error: "Git status failed", message: inside.stderr.trim() },
-          400,
-        );
-      }
+      const inside = await readStatus(folders, "-uall");
+      if (!inside.ok) return statusFailed(inside.stderr);
       const files = parseGitStatusPorcelainZ(inside.output).entries.map(({ path }) => path);
       try {
         const bare = await bareRepositories(fx, g.git.root, g.git.reldir, files);
@@ -23041,19 +23239,8 @@ export function createWebApp(
       .filter(({ rawStatus }) => rawStatus === "D ")
       .map(({ path }) => path);
     if (!refusal && deleted.length > 0) {
-      const around = await runGit(g.git, [
-        "status",
-        "--porcelain",
-        "-z",
-        "--",
-        ...gitPathspecs(g.git.ctx.kind, placesOf(deleted)),
-      ]);
-      if (!around.ok) {
-        return c.json(
-          { error: "Git status failed", message: around.stderr.trim() },
-          400,
-        );
-      }
+      const around = await readStatus(placesOf(deleted));
+      if (!around.ok) return statusFailed(around.stderr);
       refusal = stagedInPlaceOf(
         deleted,
         parseGitStatusPorcelainZ(around.output).entries,
@@ -23296,26 +23483,23 @@ export function createWebApp(
         output: content,
         stderr,
         code: exitCode,
-      } = await runGit(
-        g.git,
-        ["show", `${ref}:${path}`, "--"],
-        undefined,
-        GIT_PROBE_ENV,
-      );
+      } = await gitShowAt(g.git, ref, path);
 
       if (!ok) {
         let failed = { code: exitCode, stderr };
         if (gitRevisionMissing(stderr)) {
-          // The file or the commit is not there. It is the file when the
-          // commit can be compared with itself; the index (":0") has no
-          // commit that could be missing.
-          const at = ref.startsWith(":")
-            ? null
-            : await gitChangedFiles(g.git, `${ref}..${ref}`);
-          if (!at || at.ok) {
+          // The file or the commit is not there. It is the file when git can
+          // read the commit, its list of files and those of the folders on the
+          // way; the index (":0") has no commit that could be missing.
+          let unreadable: typeof failed | null = null;
+          if (!ref.startsWith(":")) {
+            const at = await gitCommitReadable(g.git, ref);
+            unreadable = at.ok ? await gitFoldersUnreadable(g.git, ref, path) : at;
+          }
+          if (!unreadable) {
             return c.json({ error: "File not found at commit" }, 404);
           }
-          failed = at;
+          failed = unreadable;
         }
         const failure = classifyGitShowFailure(failed.code, failed.stderr);
         return c.json(failure.body, failure.status);

@@ -9,9 +9,16 @@ import {
   gitTopReldir,
   hardenGitInvocation,
   isReadOnlyGitInvocation,
+  gitObjectNotHere,
   gitPathInSubmoduleMessage,
 } from "./git-readonly";
-import { makeHostileGitRepo, type HostileGitRepo } from "./test-support/hostile-git-repo";
+import {
+  GIT_KINDS,
+  makeHostileGitRepo,
+  makePartialGitRepo,
+  type HostileGitRepo,
+  type PartialGitRepo,
+} from "./test-support/hostile-git-repo";
 
 describe("hardenGitInvocation", () => {
   test("read-only subcommands get fsmonitor/hooks off and no optional locks", () => {
@@ -31,12 +38,20 @@ describe("hardenGitInvocation", () => {
       "gpg.ssh.program=/dev/null",
       "-c",
       "gpg.x509.program=/dev/null",
+      "-c",
+      "help.autocorrect=0",
+      "-c",
+      "fetch.bundleURI=",
       "status",
       "--porcelain",
       "-uall",
       "-b",
     ]);
-    expect(out.env).toEqual({ GIT_OPTIONAL_LOCKS: "0" });
+    expect(out.env).toEqual({
+      GIT_OPTIONAL_LOCKS: "0",
+      GIT_NO_LAZY_FETCH: "1",
+      GIT_ALLOW_PROTOCOL: "no_protocol",
+    });
     for (const sub of ["log", "ls-files", "diff-tree", "rev-parse", "check-ignore"]) {
       expect(isReadOnlyGitInvocation([sub])).toBe(true);
     }
@@ -62,6 +77,10 @@ describe("hardenGitInvocation", () => {
       "gpg.ssh.program=/dev/null",
       "-c",
       "gpg.x509.program=/dev/null",
+      "-c",
+      "help.autocorrect=0",
+      "-c",
+      "fetch.bundleURI=",
       "diff",
       "--no-ext-diff",
       "--no-textconv",
@@ -85,6 +104,10 @@ describe("hardenGitInvocation", () => {
       "gpg.ssh.program=/dev/null",
       "-c",
       "gpg.x509.program=/dev/null",
+      "-c",
+      "help.autocorrect=0",
+      "-c",
+      "fetch.bundleURI=",
       "show",
       "--no-ext-diff",
       "--no-textconv",
@@ -229,6 +252,224 @@ describe("hardened git reads in a repository that names a program", () => {
       expect(res.output).toContain(expected);
     });
   }
+});
+
+// The same reads in a repository that was cloned only in part: git fetches a
+// missing object in the middle of a read, with the program that the
+// repository's own settings name. A commit is named in both ways: alone, and
+// with git's mark that it must be a commit; a range in its two spellings.
+describe("hardened git reads in a repository that was cloned only in part", () => {
+  let partial: PartialGitRepo;
+
+  beforeAll(() => {
+    if (!GIT_AVAILABLE) return;
+    partial = makePartialGitRepo();
+  });
+
+  afterAll(() => partial?.remove());
+
+  const SHOW = ["show", "--format=", "--color=never"];
+  const FILES = ["diff-tree", "--no-commit-id", "--name-status", "-r", "--root"];
+  const HISTORY = ["log", "--max-count=50", "--format=%h|%H|%s|%an|%aI", "--graph", "--"];
+  const FULL_ID = "1234567890".repeat(4);
+  const NEEDS_A_MISSING_OBJECT: [string, string[]][] = [
+    ["the diff", ["diff", "--color=never"]],
+    ["the diff of a file", ["diff", "--color=never", "--", ":(literal)a.txt"]],
+    ["the summary of the diff", ["diff", "--stat"]],
+    ["a commit's diff", [...SHOW, "main"]],
+    ["a commit's diff (^{commit})", [...SHOW, "main^{commit}"]],
+    ["a file at a commit", ["show", "main~1:a.txt", "--"]],
+    ["a file at a commit (^{commit})", ["show", "main~1^{commit}:a.txt", "--"]],
+    ["the staged file", ["show", ":0:a.txt", "--"]],
+    ["the files of a commit", [...FILES, "other"]],
+    ["the files of a commit (^{commit})", [...FILES, "other^{commit}"]],
+    ["the files of a range (^1..)", [...FILES, "other^1..other"]],
+    ["the files of a range (^-1)", [...FILES, "other^-1"]],
+    ["the files of an unknown commit", [...FILES, FULL_ID]],
+    ["a commit compared with itself", [...FILES, `${FULL_ID}..${FULL_ID}`]],
+    [
+      "a commit compared with itself (^{commit})",
+      [...FILES, `${FULL_ID}^{commit}..${FULL_ID}^{commit}`],
+    ],
+    ["the history of a file", [...HISTORY.slice(0, -1), "other", "--", "sub/b.txt"]],
+  ];
+  const GIT_FAILURE = /^(?:fatal|error): ./m;
+  for (const kind of GIT_KINDS) {
+    for (const [name, args] of NEEDS_A_MISSING_OBJECT) {
+      test.skipIf(!GIT_AVAILABLE)(`${name}: nothing is fetched, and the read fails (${kind})`, () => {
+        // As it is, git does fetch: the repository really asks for it.
+        expect(partial.probe(args).started).toBe(true);
+        const { argv, env } = hardenGitInvocation(args);
+        const git = partial.gitEnv(kind);
+        const res = partial.probe(argv, { ...env, ...git });
+        expect(res.started).toBe(false);
+        expect(res.code).toBe(128);
+        expect(res.output).toBe("");
+        expect(res.stderr).toMatch(GIT_FAILURE);
+        const says = partial.saysNotHere(kind, args);
+        expect(gitObjectNotHere(res.stderr)).toBe(says);
+        // Also where git knows only one of the two variables. Its refusal of
+        // the protocol is always said.
+        for (const [name, notHere] of [
+          ["GIT_NO_LAZY_FETCH", says],
+          ["GIT_ALLOW_PROTOCOL", true],
+        ] as const) {
+          const alone = partial.probe(argv, { [name]: env[name]!, ...git });
+          expect({ name, code: alone.code, output: alone.output, started: alone.started }).toEqual({
+            name,
+            code: 128,
+            output: "",
+            started: false,
+          });
+          expect(alone.stderr).toMatch(GIT_FAILURE);
+          expect({ name, notHere: gitObjectNotHere(alone.stderr) }).toEqual({ name, notHere });
+        }
+      });
+    }
+  }
+
+  const NEEDS_NONE: [string, string[], string][] = [
+    ["the status", ["status", "--porcelain", "-z", "-uall", "-b"], " M a.txt"],
+    ["the history", HISTORY, "|second|"],
+    ["the stash list", ["stash", "list", "--format=%gd%x09%s"], "stash@{0}\t"],
+    ["the branch list", ["branch", "-a", "--format=%(refname:short)"], "other\n"],
+    [
+      "the top folder",
+      [
+        "rev-parse",
+        "--is-inside-work-tree",
+        "--show-toplevel",
+        "--show-prefix",
+        "--absolute-git-dir",
+      ],
+      "true\n",
+    ],
+    ["the tracked files", ["ls-files", "-z", "--", "a.txt"], "a.txt"],
+    ["the files of a commit", [...FILES, "main"], "M\ta.txt"],
+    ["a file at a commit", ["show", "main:sub/b.txt", "--"], "b one"],
+  ];
+  for (const kind of GIT_KINDS) {
+    for (const [name, args, expected] of NEEDS_NONE) {
+      test.skipIf(!GIT_AVAILABLE)(`${name}: answers as before (${kind})`, () => {
+        const plain = partial.probe(args);
+        const { argv, env } = hardenGitInvocation(args);
+        const res = partial.probe(argv, { ...env, ...partial.gitEnv(kind) });
+        expect(res).toEqual({ code: 0, output: plain.output, stderr: "", started: false });
+        expect(res.output).toContain(expected);
+      });
+    }
+  }
+
+  test.skipIf(!GIT_AVAILABLE)("a file that a commit does not hold is not taken for a missing object", () => {
+    const { argv, env } = hardenGitInvocation(["show", "main:gone.txt", "--"]);
+    const res = partial.probe(argv, env);
+    expect(res.code).toBe(128);
+    expect(gitObjectNotHere(res.stderr)).toBe(false);
+  });
+
+  test.skipIf(!GIT_AVAILABLE)("a call that writes can still fetch", () => {
+    const { argv, env } = hardenGitInvocation(["restore", "--worktree", "--", "a.txt"]);
+    expect(partial.probe(argv, env).started).toBe(true);
+  });
+
+  // git runs "git remote-<name>" for a protocol it does not know, and a
+  // repository can give such a name a meaning with an alias. A git that does
+  // not know GIT_NO_LAZY_FETCH must not be led there by the one name allowed.
+  test.skipIf(!GIT_AVAILABLE)("no repository can give the one allowed protocol a meaning", () => {
+    const { argv, env } = hardenGitInvocation(["show", "main~1:a.txt", "--"]);
+    const allowed = env.GIT_ALLOW_PROTOCOL!;
+    partial.git("config", "remote.origin.vcs", "none");
+    partial.git("config", "alias.remote-none", `!${partial.program}`);
+    try {
+      expect(partial.probe(argv, { GIT_ALLOW_PROTOCOL: "none" }).started).toBe(true);
+      expect(() =>
+        partial.git("config", `alias.remote-${allowed}`, `!${partial.program}`),
+      ).toThrow("invalid key");
+      partial.git("config", "remote.origin.vcs", allowed);
+      expect(partial.probe(argv, { GIT_ALLOW_PROTOCOL: allowed }).started).toBe(false);
+    } finally {
+      partial.git("config", "--unset", "remote.origin.vcs");
+    }
+  });
+
+  // It stands in for a newer git only where git gets the variable.
+  test.skipIf(!GIT_AVAILABLE)("the git that says it less often changes nothing without GIT_NO_LAZY_FETCH", () => {
+    for (const [name, args] of NEEDS_A_MISSING_OBJECT) {
+      const { argv, env } = hardenGitInvocation(args);
+      const { GIT_NO_LAZY_FETCH, ...older } = env;
+      const [own, less] = GIT_KINDS.map((kind) =>
+        partial.probe(argv, { ...older, ...partial.gitEnv(kind) }),
+      );
+      expect({ name, ...less! }).toEqual({ name, ...own! });
+      expect(own!.stderr).toContain("' not allowed");
+    }
+  });
+
+  // Without GIT_NO_LAZY_FETCH, as on a git that does not know it, git starts
+  // its own "git fetch". It must not get as far as a program or an address.
+  for (const [name, args] of NEEDS_A_MISSING_OBJECT) {
+    test.skipIf(!GIT_AVAILABLE)(`${name}: an older git starts nothing and calls no address either`, () => {
+      const { argv, env } = hardenGitInvocation(args);
+      const { GIT_NO_LAZY_FETCH, ...older } = env;
+      expect(GIT_NO_LAZY_FETCH).toBe("1");
+      const allowed = env.GIT_ALLOW_PROTOCOL!;
+      // git corrects the name of a command that is not there to a similar one.
+      const corrected = {
+        "remote.origin.vcs": allowed,
+        "help.autocorrect": "-1",
+        [`alias.remote-${allowed.replace("_", "-")}`]: `!${partial.program}`,
+      };
+      partial.withSettings(corrected, () => {
+        expect(partial.probe(args, older).started).toBe(true);
+        const res = partial.probe(argv, older);
+        expect({ code: res.code, output: res.output, started: res.started }).toEqual({
+          code: 128,
+          output: "",
+          started: false,
+        });
+      });
+      // git asks this address before it asks the remote.
+      partial.withSettings({ "fetch.bundleURI": "https://bundle.invalid/x" }, () => {
+        const traced = { ...older, GIT_TRACE: "1" };
+        expect(partial.probe(args, traced).stderr).toContain("bundle.invalid");
+        const { stderr } = partial.probe(argv, traced);
+        expect(stderr).toContain("built-in: git fetch");
+        expect(stderr).not.toContain("bundle");
+      });
+    });
+  }
+});
+
+describe("gitObjectNotHere", () => {
+  const WARNING = "warning: lazy fetching disabled; some objects may not be available";
+  const TRANSPORT = "fatal: transport 'file' not allowed";
+
+  test("is git's warning before its first failure, or its refusal of the protocol as the first", () => {
+    for (const stderr of [
+      `${WARNING}\nfatal: bad object main:a.txt\n`,
+      `warning: odd\n${WARNING}\nerror: odd\nfatal: unable to read tree 1\n`,
+      `${TRANSPORT}\n${TRANSPORT}\nfatal: unable to read 1\n`,
+    ]) {
+      expect({ stderr, notHere: gitObjectNotHere(stderr) }).toEqual({ stderr, notHere: true });
+    }
+  });
+
+  test("is not met by the same words in the name of a file", () => {
+    for (const text of [WARNING, TRANSPORT]) {
+      for (const end of ["\n", "\r\n", "\r", "\u2028", "\u2029"]) {
+        for (const stderr of [
+          `fatal: bad revision 'main:x${end}${text}'\n`,
+          `fatal: bad revision 'main:x${end}${text}${end}y'\n`,
+          `error: cannot read 'x${end}${text}${end}y'\nfatal: odd\n`,
+        ]) {
+          expect({ stderr, notHere: gitObjectNotHere(stderr) }).toEqual({ stderr, notHere: false });
+        }
+      }
+    }
+    for (const stderr of ["", undefined, `fatal: ${WARNING}\n`, `${TRANSPORT}, x\n`]) {
+      expect({ stderr, notHere: gitObjectNotHere(stderr) }).toEqual({ stderr, notHere: false });
+    }
+  });
 });
 
 // The top folder comes from git's own output, and a repository's own

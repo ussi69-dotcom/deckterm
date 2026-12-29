@@ -399,7 +399,7 @@ function gitTopRelPath(absPath, panelCwd, top) {
 
 // What the page says when the status answer could not tell where git's paths
 // belong (`rootUnknown`): one sentence, for a toast after an action and in
-// place for the file history.
+// place for the file history and a diff tab.
 const GIT_TOP_UNKNOWN_NOTICE =
   "Git is busy or did not answer in time, so DeckTerm cannot tell where this file is; try again in a moment.";
 

@@ -455,6 +455,18 @@ async function createRepo(name: string): Promise<string> {
   return repo;
 }
 
+// Has git start `program` when `git status` runs in this repository: a clean
+// filter for a changed file. The judge's git calls switch fsmonitor and hooks
+// off, a filter still runs.
+async function startOnGitStatus(repo: string, program: string) {
+  await writeFile(join(repo, "seen.txt"), "one\n");
+  git(["-C", repo, "add", "seen.txt"]);
+  await mkdir(join(repo, ".git", "info"), { recursive: true });
+  await writeFile(join(repo, ".git", "info", "attributes"), "seen.txt filter=probe\n");
+  git(["-C", repo, "config", "filter.probe.clean", program]);
+  await writeFile(join(repo, "seen.txt"), "two\n");
+}
+
 type TaskBody = {
   id: string;
   status: string;
@@ -603,12 +615,12 @@ test("D: a denied judge makes the server run nothing (no git before the gate)", 
   if (!task) throw new Error("no task");
   const checks = await post(`/api/tasks/${task.id}/run-checks`);
   expect(checks.status).toBe(200);
-  // git runs core.fsmonitor on `git status`: a marker proves git ran.
-  const marker = join(workDir, "fsmonitor-d.marker");
-  const hook = join(workDir, "fsmonitor-d.sh");
+  // git runs this program on `git status`: a marker proves git ran.
+  const marker = join(workDir, "git-ran-d.marker");
+  const hook = join(workDir, "git-ran-d.sh");
   await writeFile(hook, `#!/bin/sh\ntouch ${marker}\nexit 1\n`);
   await chmod(hook, 0o755);
-  git(["-C", repo, "config", "core.fsmonitor", hook]);
+  await startOnGitStatus(repo, hook);
   setRole("member");
   ungrantAll();
   grant("root.use");
@@ -619,6 +631,8 @@ test("D: a denied judge makes the server run nothing (no git before the gate)", 
       "missing_capability",
     );
     expect(existsSync(marker)).toBe(false);
+    git(["-C", repo, "status", "--porcelain", "-b"]);
+    expect(existsSync(marker)).toBe(true);
   } finally {
     ungrantAll();
     await killAllTerminals();
@@ -893,7 +907,7 @@ test("R3-3a: a grant revoked between the first authorization and the launch leav
   const checks = await post(`/api/tasks/${task.id}/run-checks`);
   expect(checks.status).toBe(200);
   // Building the judge prompt runs `git status` after the first
-  // authorization; git runs core.fsmonitor, and this hook revokes the
+  // authorization; git runs this program then, and it revokes the
   // member's terminal.create grant at exactly that moment.
   const revoke = join(workDir, "revoke-r3.ts");
   await writeFile(
@@ -904,10 +918,10 @@ db.query("DELETE FROM scoped_grants WHERE user_id = 'anonymous' AND capability =
 db.close();
 `,
   );
-  const hook = join(workDir, "fsmonitor-r3.sh");
+  const hook = join(workDir, "git-ran-r3.sh");
   await writeFile(hook, `#!/bin/sh\n${process.execPath} ${revoke}\nexit 1\n`);
   await chmod(hook, 0o755);
-  git(["-C", repo, "config", "core.fsmonitor", hook]);
+  await startOnGitStatus(repo, hook);
   setRole("member");
   ungrantAll();
   grant("terminal.create");
@@ -921,7 +935,7 @@ db.close();
     );
     expect(sessionCount()).toBe(sessionsBefore);
   } finally {
-    git(["-C", repo, "config", "--unset", "core.fsmonitor"]);
+    git(["-C", repo, "config", "--unset", "filter.probe.clean"]);
     ungrantAll();
     await killAllTerminals();
   }

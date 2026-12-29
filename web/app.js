@@ -5734,11 +5734,15 @@ class GitManager {
       };
       const sources = diffSources(mode, file, this.state.selectedCommit);
       const [original, modified] = await Promise.all([
-        this.fetchDiffSource(sources.original, resolvedPath),
+        // The older side of a first commit, or of a repository without one.
+        this.fetchDiffSource(sources.original, resolvedPath, {
+          noCommitIsEmpty: mode !== "conflict",
+        }),
         this.fetchDiffSource(sources.modified, resolvedPath),
       ]);
       if (original === null || modified === null) {
-        // Binary/unreadable on either side — the unified patch still renders.
+        // Binary/unreadable on either side — the unified patch still renders,
+        // or says why it cannot.
         await this.showPatchDiff(resolvedPath);
         return;
       }
@@ -5802,35 +5806,34 @@ class GitManager {
     );
   }
 
-  // Resolves a diffSources() descriptor to document text. null = unreadable
-  // (binary, too large) → caller falls back to the patch view. A git-show 404
-  // means "file absent at that ref" (new file) and maps to "".
-  async fetchDiffSource(source, relPath) {
-    const cwd = this.state.cwd || this.currentCwd;
+  // Resolves a diffSources() descriptor to document text: "" only when the
+  // answer says that the file is not there (gitShowSide and gitDiskSide in
+  // git-error.js decide that). null = anything else that is no text (binary, too
+  // large, a submodule, a folder, a refusal) → caller falls back to the patch
+  // view, which says why when git has no diff either.
+  async fetchDiffSource(source, relPath, options) {
     if (source.kind === "empty") return "";
+    let side;
     if (source.kind === "worktree") {
       const abs = this.statusAbsPath(relPath);
       if (!abs) {
         notifyGitTopUnknown();
         return null;
       }
-      const res = await fetch(
-        `/api/files/content?path=${encodeURIComponent(abs)}`,
-      );
-      if (!res.ok) return null;
-      const data = await res.json();
-      return typeof data.content === "string" ? data.content : null;
+      let answer = null;
+      try {
+        const res = await fetch(
+          `/api/files/content?path=${encodeURIComponent(abs)}`,
+        );
+        answer = { status: res.status, body: await res.json().catch(() => null) };
+      } catch (err) {
+        console.error("Diff side read error:", err);
+      }
+      side = gitDiskSide(answer);
+    } else {
+      side = await this.fetchRevisionContent(source.ref, relPath, options);
     }
-    const params = new URLSearchParams({
-      cwd,
-      commit: source.ref,
-      path: relPath,
-    });
-    const res = await fetch(`/api/git/show?${params.toString()}`);
-    if (res.status === 404) return "";
-    if (!res.ok) return null;
-    const data = await res.json();
-    return typeof data.content === "string" ? data.content : "";
+    return side.error ? null : side.text;
   }
 
   getDiffLayout() {
@@ -6051,27 +6054,34 @@ class GitManager {
         this.fetchRevisionContent(prevRef, path),
         this.fetchRevisionContent(ref, path),
       ]);
-      await this.renderMergeDiff(original, modified, path);
+      const error = original.error || modified.error;
+      if (error) {
+        diffEl.innerHTML = `<p class="error">${this.escapeHtml(error)}</p>`;
+        return;
+      }
+      await this.renderMergeDiff(original.text, modified.text, path);
     } catch (err) {
       console.error("Timeline diff error:", err);
       diffEl.innerHTML = '<p class="error">Failed to load revision diff</p>';
     }
   }
 
-  // Fetches a file's content at a git ref via /api/git/show. A 404 (path absent
-  // at that ref — additions/deletions/empty-tree side) and any other failure
-  // map to "" so the diff renders as a clean add/delete instead of erroring.
-  async fetchRevisionContent(ref, relPath) {
+  // One side of a diff via /api/git/show: { text }, or { error } with the
+  // sentence to show (gitShowSide in git-error.js, which takes `options`). The
+  // side before a file's first commit is empty without asking: the empty tree
+  // is no commit.
+  async fetchRevisionContent(ref, relPath, options) {
+    if (ref === window.GitTimeline.EMPTY_TREE_SHA) return { text: "" };
+    let answer = null;
     try {
       const cwd = this.state.cwd || this.currentCwd;
       const params = new URLSearchParams({ cwd, commit: ref, path: relPath });
       const res = await fetch(`/api/git/show?${params.toString()}`);
-      if (!res.ok) return "";
-      const data = await res.json();
-      return typeof data.content === "string" ? data.content : "";
+      answer = { status: res.status, body: await res.json().catch(() => null) };
     } catch (err) {
-      return "";
+      console.error("Revision read error:", err);
     }
+    return gitShowSide(answer, options);
   }
 
   async toggleStage(path, isCurrentlyStaged) {
@@ -18067,15 +18077,27 @@ class TerminalManager {
   async mountEditorDiffTab(hostEl, tab) {
     const r = tab.ref || {};
     const key = window.EditorTabs.tabKey(tab);
+    const showFailure = (text) => {
+      hostEl.replaceChildren();
+      const err = document.createElement("p");
+      err.className = "muted";
+      err.textContent = text;
+      hostEl.appendChild(err);
+    };
     try {
       const [original, modified] = await this.fetchDiffTabSources(r);
+      const error = original.error || modified.error;
+      if (error) {
+        showFailure(error);
+        return;
+      }
       // Reuse the GitManager's CodeMirror merge-view machinery (split/inline per
       // the diff-layout preference) — rendered into the tab body, not #git-diff.
       if (window.gitManager?.renderMergeDiffInto) {
         const view = await window.gitManager.renderMergeDiffInto(
           hostEl,
-          original,
-          modified,
+          original.text,
+          modified.text,
           r.relPath,
         );
         // Register a teardown handle so closing/clearing the tab destroys the
@@ -18090,11 +18112,7 @@ class TerminalManager {
         }
       }
     } catch {
-      hostEl.replaceChildren();
-      const err = document.createElement("p");
-      err.className = "muted";
-      err.textContent = "Failed to load diff.";
-      hostEl.appendChild(err);
+      showFailure("Failed to load diff.");
     }
   }
 
@@ -18119,39 +18137,43 @@ class TerminalManager {
     }
   }
 
-  // Resolve a diff tab's two document sides through the gated git/file endpoints.
+  // Resolve a diff tab's two document sides through the gated git/file
+  // endpoints: each is { text }, or { error } with the sentence to show.
   async fetchDiffTabSources(ref) {
     const cwd = ref.cwd || this.currentCwd || "";
     const relPath = ref.relPath;
     const mode = ref.mode || "working";
-    const showAt = async (commit) => {
-      const params = new URLSearchParams({ cwd, commit, path: relPath });
-      const res = await fetch(`/api/git/show?${params.toString()}`);
-      if (res.status === 404) return "";
-      if (!res.ok) return "";
-      const data = await res.json().catch(() => ({}));
-      return typeof data.content === "string" ? data.content : "";
-    };
-    const worktree = async () => {
-      if (await this.gitRepoRootUnknown(cwd)) {
-        notifyGitTopUnknown();
-        return "";
+    const read = async (url) => {
+      try {
+        const res = await fetch(url);
+        return { status: res.status, body: await res.json().catch(() => null) };
+      } catch (err) {
+        console.error("Diff side read error:", err);
+        return null;
       }
-      const abs = gitTopFilePath(cwd, relPath, await this.gitRepoRoot(cwd));
-      const res = await fetch(
-        `/api/files/content?path=${encodeURIComponent(abs)}`,
+    };
+    const showAt = async (commit, options) => {
+      const params = new URLSearchParams({ cwd, commit, path: relPath });
+      return gitShowSide(await read(`/api/git/show?${params.toString()}`), options);
+    };
+    // The older side of a first commit, or of a repository without a commit.
+    const showBefore = (commit) => showAt(commit, { noCommitIsEmpty: true });
+    const worktree = async () => {
+      // No guessed place: a file that is not there would look deleted.
+      const top = await this.gitRepoRoot(cwd);
+      if (!top) return { error: GIT_TOP_UNKNOWN_NOTICE };
+      const abs = gitTopFilePath(cwd, relPath, top);
+      return gitDiskSide(
+        await read(`/api/files/content?path=${encodeURIComponent(abs)}`),
       );
-      if (!res.ok) return "";
-      const data = await res.json().catch(() => ({}));
-      return typeof data.content === "string" ? data.content : "";
     };
     if (mode === "staged") {
       // Staged side: the gated /api/git/show route maps "INDEX" → git's :0
       // (server rejects a raw ":0" — its commit regex disallows the colon).
-      return Promise.all([showAt("HEAD"), showAt("INDEX")]);
+      return Promise.all([showBefore("HEAD"), showAt("INDEX")]);
     }
     if (mode === "commit" && ref.commit) {
-      return Promise.all([showAt(`${ref.commit}~1`), showAt(ref.commit)]);
+      return Promise.all([showBefore(`${ref.commit}~1`), showAt(ref.commit)]);
     }
     if (mode === "conflict") {
       // Merge conflict (Track D slice D3): ours (index stage 2) vs theirs
@@ -18161,7 +18183,7 @@ class TerminalManager {
       return Promise.all([showAt("STAGE2"), showAt("STAGE3")]);
     }
     // working tree (default): HEAD vs the on-disk file.
-    return Promise.all([showAt("HEAD"), worktree()]);
+    return Promise.all([showBefore("HEAD"), worktree()]);
   }
 
   // Open a diff as an editor tab (the SCM list in slice 5 calls this). cwd

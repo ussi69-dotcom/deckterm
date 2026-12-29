@@ -493,6 +493,43 @@ describe("git", () => {
     expect((await back.json()).content).toBe("base\n");
   }, 60000);
 
+  test("alice discards an untracked file where her repository hides those, and a merge lists its files (brokered as dtalice)", async () => {
+    const id = String(Date.now());
+    const repo = `${ALICE_HOME}/e2e-hidden-${id}`;
+    const seeded = stripAnsi(
+      await h.runInTerminal(
+        PERSONAS.alice,
+        aliceTermId,
+        `(git init -q -b main ${repo} && cd ${repo} && git config user.name dtalice && git config user.email dtalice@e2e.local && git commit -q --allow-empty -m start && git checkout -q -b side && echo side > side.txt && git add side.txt && git commit -q -m side && git checkout -q main && git merge -q --no-ff -m merge side && git config status.showUntrackedFiles no && echo mine > hidden.txt && echo SEEDED-$((40+2))-${id})`,
+      ),
+    );
+    expect(seeded).toContain(`SEEDED-42-${id}`);
+    const get = async (route: string, query = "") => {
+      const res = await h.fetchAs(
+        PERSONAS.alice,
+        `${route}?cwd=${encodeURIComponent(repo)}${query}`,
+      );
+      expect(res.status).toBe(200);
+      return res.json();
+    };
+    const listed = async () =>
+      (await get("/api/git/status")).files.map((f: { path: string }) => f.path);
+    expect(await listed()).toEqual(["hidden.txt"]);
+    const discard = await h.fetchAs(PERSONAS.alice, "/api/git/discard", {
+      method: "POST",
+      headers: jsonHeaders,
+      body: JSON.stringify({ cwd: repo, paths: ["hidden.txt"], confirm: true }),
+    });
+    expect(discard.status).toBe(200);
+    expect((await discard.json()).discarded).toEqual({ tracked: [], untracked: ["hidden.txt"] });
+    expect(await listed()).toEqual([]);
+
+    const merge = (await get("/api/git/log")).commits[0];
+    expect(merge.message).toBe("merge");
+    const { files } = await get("/api/git/commit-files", `&commit=${merge.fullHash}`);
+    expect(files).toEqual([{ status: "A", path: "side.txt" }]);
+  }, 60000);
+
   // Every git route that reads repo state/content denies bob's repo (Codex #4 —
   // not a representative subset). Git read routes use `?cwd=`.
   for (const route of [
@@ -2957,4 +2994,45 @@ describe("a link swapped in before a start", () => {
       });
     }
   }, 120000);
+});
+
+// ---------------------------------------------------------------------------
+// A repository whose own settings name a program for checking signatures.
+// State on entry: as the case above left it. State on exit: the same, plus one
+// more repository in alice's home.
+// ---------------------------------------------------------------------------
+describe("a repository that names a program", () => {
+  test("alice reads its history and a signed commit's diff, and the program is not started", async () => {
+    // Product rule: the root helper gives the git calls that only read no
+    // signature program (GIT_READ_OPTIONS in scripts/broker/deckterm-broker).
+    const asAlice = (script: string) =>
+      execFileSync("sudo", ["-n", "-u", "dtalice", "bash", "-c", `set -e; export HOME=${ALICE_HOME}; ${script}`], {
+        encoding: "utf8",
+      });
+    const repo = `${ALICE_HOME}/e2e-signed-${Date.now()}`;
+    const program = `${repo}/.git/program`;
+    const marker = `${repo}/.git/started`;
+    // The commit is written once more with a signature header; no gpg needed.
+    asAlice(`git init -q -b main ${repo}; cd ${repo}
+      git config user.name alice; git config user.email alice@example.test
+      echo one > a.txt; git add a.txt; git commit -q -m first
+      id=$({ git cat-file commit HEAD | sed '/^$/,$d'
+        printf 'gpgsig -----BEGIN PGP SIGNATURE-----\\n \\n AAAA\\n -----END PGP SIGNATURE-----\\n\\nsigned\\n'
+      } | git hash-object -t commit -w --stdin)
+      git update-ref refs/heads/main "$id"
+      printf '#!/bin/sh\\ntouch ${marker}\\nexit 1\\n' > ${program}; chmod 755 ${program}
+      git config log.showSignature true; git config gpg.program ${program}`);
+    // As it is, git does start it (rm fails when the marker is not there).
+    asAlice(`cd ${repo}; git log > /dev/null 2>&1; rm ${marker}`);
+
+    const read = (route: string) =>
+      h.fetchAs(PERSONAS.alice, `/api/git/${route}cwd=${encodeURIComponent(repo)}`);
+    const log = await read("log?");
+    expect(log.status).toBe(200);
+    expect((await log.json()).commits[0].message).toBe("signed");
+    const diff = await read("diff?commit=main&");
+    expect(diff.status).toBe(200);
+    expect((await diff.json()).diff).toContain("+one");
+    expect(asAlice(`test -e ${marker} && echo started || echo none`)).toBe("none\n");
+  }, 60000);
 });

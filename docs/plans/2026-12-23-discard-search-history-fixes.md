@@ -85,10 +85,22 @@ A `.git` folder that holds only `HEAD`, and a `.git` link that leads nowhere, ar
 the folder: the link's target may only be away for the moment. When a folder lists two names that differ only in case
 or in the Unicode form of their letters and the disk takes one of them for the tracked name, the request is refused,
 because DeckTerm cannot tell which one. With per-user isolation every folder on the way to a tracked path costs one
-call of the root helper, whose request takes one folder. The route tells git to list untracked folders whatever the
-repository's `status.showUntrackedFiles` says, but the root helper does not allow that argument: with per-user
-isolation and the value `no`, untracked paths are not found: the answer does not name them, and a request of nothing
-else is refused as `nothing_to_discard`.
+call of the root helper, whose request takes one folder.
+
+**An untracked folder with per-user isolation.** The route tells git to list untracked paths whatever the repository's
+`status.showUntrackedFiles` says. Without isolation it asks for `-unormal`, which lists an untracked folder as one entry.
+The root helper refuses that argument and takes `-uall`, in every release, so no administrator has to do anything; it
+lists the files of the folder one by one. For a file the result is the same. The page names files only, so the
+difference is for an API request that names a folder:
+
+- the files in it that git does not ignore are removed, and `discarded.untracked` names each of them. The folder itself
+  stays, with its subfolders, empty ones too, and with what git ignores. The answer has no `kept` then;
+- a repository in it, a bare one too, refuses the whole request as before, and the sentence names the repository. The
+  look at the folders above an untracked path finds it, because the path of each file is looked at;
+- each subfolder with such files costs a call of the root helper before anything is removed, and every file is an
+  argument of the one `git clean`. A folder with very many subfolders takes long, and one with so many files that
+  their names do not fit into one command (about 2 MB on Linux) cannot be discarded in one request: the call
+  fails before git starts, and nothing is removed.
 
 ## 2. Search: results lost to DeckTerm's own folder
 
@@ -126,8 +138,32 @@ quote, a backslash or a control character in quotes with escapes, and the page t
 name. The server now reads such a name back exactly (`readGitPrintedName()`); a name that cannot be read back
 (bytes that are not valid UTF-8) is left out rather than returned as a wrong path.
 
-That form prints nothing for a merge commit. The server then asks for the range from the commit's first parent to the
-commit, in the same form, so a merge lists what it changed against its first parent.
+That form prints nothing for a merge commit. The server then asks for the difference to the commit's first parent, in
+the same form, so a merge lists what it changed against that parent.
+
+The form has no `--`, and git refuses a revision that is also the name of a file or folder in the folder it starts in.
+So the server never sends the bare id: a commit is spelled `<commit>^{commit}`, a merge against its first parent
+`<commit>^{commit}^-1` (without `^{commit}`, git would still compare the part before `^-1` with the names on the disk).
+A folder named after a commit's id therefore changes nothing. Both spellings hold the id once and stay below the 128
+characters that the root helper of every release takes, also with the 64 characters of a SHA-256 id.
+With per-user isolation a branch or tag name of more than 119 characters does not fit with `^{commit}` and is sent as
+it is, so a file or folder of the same name is then in its way. The question about a merge's first parent has no
+shorter form: with a name of more than 116 characters the list of a merge fails. The page sends the id.
+
+`GET /api/git/show` has to tell a file that is not there from a commit that is not, because git uses the same words for
+both. It asks for the commit compared with itself, `<commit>^{commit}..<commit>^{commit}`: that works when the commit
+and its own list of files can be read, and does not look at a parent. With per-user isolation this fits into the 128
+characters for a name of up to 54, so for every SHA-1 id; for a SHA-256 id or a longer name the route asks for the list
+of files as above and, where that list is empty (a merge, for which git does not read the merge's own list then), also
+for the difference to the first parent. A commit whose own list cannot be read is therefore a failure there too. For a
+file in a folder it then asks for that folder, `<commit>:<folder>`, and where git does not find that either, for the one
+above it, up to the top folder: a list on the way that is there and cannot be read is a failure, not a file that is not
+there. It asks for at most 20 folders and answers a failure beyond them.
+
+Three cases stay, each answered as a failure with git's words although the file is not there: a commit whose parent's
+list of files is missing; a merge named by a branch or tag name of more than 116 characters, because the question about
+the first parent does not fit then; and a file in a folder that is a submodule at that commit, because the submodule's
+commit is not in this repository.
 
 ## 5. Git history: a failure is shown as a failure
 

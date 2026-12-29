@@ -1020,7 +1020,7 @@ async renderMergeDiff(original, modified, relPath) {
 
 Inline mode: add an `Inline ⟷ Split` toggle button in `.git-diff-modes`; inline uses a single `EditorView` with `unifiedMergeView({ original })` as an extension on doc `modified`. Persist the choice with `settings-store` key `git.diffLayout` (read how `surface-windows.js` uses the settings store and mirror it). On screens `< 768px` force inline.
 
-Keep `showDiffContent` (raw patch) as the fallback for: commit mode with **no file selected** (whole-commit patch), binary/unreadable sources (`null` from fetcher), and any merge-view error (try/catch → fallback).
+Keep `showDiffContent` (raw patch) as the fallback for: commit mode with **no file selected** (whole-commit patch), binary/unreadable sources (`null` from fetcher), and any merge-view error (try/catch → fallback). A side is empty only when the answer says that the file is not there (`web/git-error.js`); every other side without a text is `null`, and the patch view says why when git has no diff either.
 
 **Step 3: Styles** — `.git-diff .cm-mergeView { height: 100%; }`, min-height for the container, and let the existing panel flex sizing apply (verify visually).
 

@@ -10,7 +10,7 @@ import {
   readFile,
   utimes,
 } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import {
   bootstrapFirstAdmin,
   initializeFoundationState,
@@ -669,6 +669,46 @@ test("global truncation: more than REPLACE_MAX_FILES candidates marks every file
   // And the file on disk is untouched.
   const survived = await readFile(firstPath, "utf8");
   expect(survived).toBe("NEEDLE_MANY\n");
+});
+
+test("preview: a selected path whose way leaves the root is left out, whatever is outside", async () => {
+  const folder = join(allowedRoot, "way");
+  await mkdir(folder);
+  await writeFile(join(folder, "in.txt"), "needle inside\n");
+  const link = join(folder, "link");
+  const probe = join(outsideDir, "way-probe");
+  const oddName = Buffer.from([0xff]);
+  // As text the target 0xFF is the replacement character, the name of a link
+  // that leads out.
+  await symlink(join(outsideDir, "way-probe", "needle.txt"), join(folder, "\ufffd"));
+  await writeFile(Buffer.concat([Buffer.from(`${folder}/`), oddName]), "needle odd\n");
+  const seen = async (path: string) => {
+    const { res, data } = await preview({ cwd: allowedRoot, query: "needle", replacement: "x", paths: [path] });
+    const { previewToken, expiresAt, ...rest } = data;
+    return { status: res.status, rest, signed: decodeTokenPayload(previewToken).files };
+  };
+  for (const target of [
+    oddName,
+    join(probe, "needle.txt"),
+    // Written out, not joined: join() would take the ".." away.
+    `${probe}/../../${basename(allowedRoot)}/way/in.txt`,
+  ]) {
+    await symlink(target, link);
+    await mkdir(probe);
+    await writeFile(join(probe, "needle.txt"), "needle outside\n");
+    const there = await seen(link);
+    await rm(probe, { recursive: true });
+    const gone = await seen(link);
+    await rm(link);
+    expect(there.status).toBe(200);
+    expect(there.rest.files).toEqual([]);
+    expect(there.signed).toEqual([]);
+    expect(gone).toEqual(there);
+  }
+  // A link to a file inside still names that file.
+  await symlink("in.txt", link);
+  expect((await seen(link)).rest.files.map((f: { path: string }) => f.path)).toEqual([join(folder, "in.txt")]);
+  await rm(folder, { recursive: true });
 });
 
 test("replace refuses explicit Trash paths and leaves their contents intact", async () => {

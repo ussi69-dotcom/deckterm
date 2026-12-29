@@ -1253,10 +1253,18 @@ test("projectRoot is the hardened git top level of an allowed cwd", async () => 
     "gpg.ssh.program=/dev/null",
     "-c",
     "gpg.x509.program=/dev/null",
+    "-c",
+    "help.autocorrect=0",
+    "-c",
+    "fetch.bundleURI=",
     "rev-parse",
     "--show-toplevel",
   ]);
-  expect(h.calls[0].env).toEqual({ GIT_OPTIONAL_LOCKS: "0" });
+  expect(h.calls[0].env).toEqual({
+    GIT_OPTIONAL_LOCKS: "0",
+    GIT_NO_LAZY_FETCH: "1",
+    GIT_ALLOW_PROTOCOL: "no_protocol",
+  });
 });
 
 test("projectRoot never runs git outside the allowed roots", async () => {

@@ -1,10 +1,24 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  readlink,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   ALLOWED_ROOTS_SETTING,
+  type AllowedRoot,
   GRANTED_ROOTS_SETTING,
+  followPathWay,
   forbiddenRootDetail,
-  isLexicallyWithinRoots,
-  rejectedPathMayBeMissing,
+  pathText,
 } from "./forbidden-root";
 
 describe("forbiddenRootDetail", () => {
@@ -81,59 +95,260 @@ describe("forbiddenRootDetail", () => {
   });
 });
 
-describe("rejectedPathMayBeMissing", () => {
-  const roots = ["/home/u", "/srv/data"];
+// What the walker below rests on, asked of the real file system through the
+// Bun this checkout names: a change here breaks the walker's answers.
+describe("what the file system says of links and of names that are not UTF-8", () => {
+  let dir = "";
+  // The name that is the one byte 0xFF, which is no UTF-8.
+  const oddName = Buffer.from([0xff]);
+  const inDir = (name: Buffer) => Buffer.concat([Buffer.from(`${dir}/`), name]);
+  const codeOf = (path: string) =>
+    readlink(path, { encoding: "buffer" }).then(
+      () => "a link",
+      (err: { code?: string }) => err.code,
+    );
 
-  function statSpy(existing: string[]) {
-    const calls: string[] = [];
-    const stat = async (path: string) => {
-      calls.push(path);
-      if (!existing.includes(path)) throw new Error("ENOENT");
-    };
-    return { calls, stat };
+  beforeAll(async () => {
+    dir = await realpath(await mkdtemp(join(tmpdir(), "way-")));
+    await writeFile(join(dir, "file"), "file");
+    await mkdir(join(dir, "folder"));
+    await writeFile(inDir(oddName), "odd");
+    await symlink(oddName, join(dir, "link"));
+  });
+  afterAll(async () => {
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  test("reading a link fails with a code of its own for each thing that is no link", async () => {
+    expect(await codeOf(join(dir, "file"))).toBe("EINVAL");
+    expect(await codeOf(join(dir, "folder"))).toBe("EINVAL");
+    expect(await codeOf(join(dir, "gone"))).toBe("ENOENT");
+    expect(await codeOf(join(dir, "file", "below"))).toBe("ENOTDIR");
+    expect(await codeOf(join(dir, "link"))).toBe("a link");
+  });
+
+  test("a path of raw bytes makes a name of raw bytes, and a link's target is read as bytes", async () => {
+    const names = await readdir(dir, { encoding: "buffer" });
+    expect(names.some((name) => Buffer.from(name).equals(oddName))).toBe(true);
+    expect(await readFile(inDir(oddName), "utf8")).toBe("odd");
+    const target = await readlink(join(dir, "link"), { encoding: "buffer" });
+    expect(Buffer.from(target).equals(oddName)).toBe(true);
+    const real = await realpath(join(dir, "link"), { encoding: "buffer" });
+    expect(Buffer.from(real).equals(inDir(oddName))).toBe(true);
+    expect(pathText(Buffer.from(real))).toBeNull();
+    expect(pathText(Buffer.from(dir))).toBe(dir);
+    await expect(readlink(`${dir}/file/.`)).rejects.toMatchObject({ code: "ENOTDIR" });
+    await expect(readlink(`${dir}/folder/.`)).rejects.toMatchObject({ code: "EINVAL" });
+  });
+
+  test("realpath gives such a name back as another name", async () => {
+    expect(await realpath(join(dir, "link"))).toBe(join(dir, "\ufffd"));
+  });
+});
+
+describe("followPathWay", () => {
+  const plainRoot: AllowedRoot[] = [{ configured: "/r", real: "/r" }];
+
+  // A file system of links (path to target), of things that are no links, and
+  // of places that cannot be looked at. Any other name is not there. A look
+  // at a place that is not strictly inside a real root fails the test.
+  async function follow(
+    path: string,
+    disk: {
+      links?: Record<string, string | Buffer>;
+      there?: string[];
+      files?: string[];
+      fails?: Record<string, string>;
+    } = {},
+    roots = plainRoot,
+  ) {
+    const reads: string[] = [];
+    const strayed: string[] = [];
+    const way = await followPathWay(path, roots, async (place) => {
+      reads.push(place);
+      if (!roots.some(({ real }) => place.startsWith(real === "/" ? "/" : `${real}/`)))
+        strayed.push(place);
+      const target = disk.links?.[place];
+      if (target !== undefined) return Buffer.from(target as string);
+      const folder = place.endsWith("/.") ? place.slice(0, -2) : null;
+      const code = folder
+        ? disk.files?.includes(folder) ? "ENOTDIR" : "EINVAL"
+        : disk.there?.includes(place) || disk.files?.includes(place)
+          ? "EINVAL"
+          : (disk.fails?.[place] ?? "ENOENT");
+      throw Object.assign(new Error(code), { code });
+    });
+    expect(strayed).toEqual([]);
+    return { way, reads };
   }
+  const leaves = { kind: "leaves" } as const;
+  const unknown = { kind: "unknown" } as const;
+  const at = (path: string, there = true) =>
+    ({ kind: "place", path, there }) as const;
 
-  test("lexical containment honours segment boundaries and normalises ..", () => {
-    expect(isLexicallyWithinRoots("/home/u", roots)).toBe(true);
-    expect(isLexicallyWithinRoots("/home/u/a/b", roots)).toBe(true);
-    expect(isLexicallyWithinRoots("/home/user2/x", roots)).toBe(false);
-    expect(isLexicallyWithinRoots("/home/u/../other/x", roots)).toBe(false);
-    expect(isLexicallyWithinRoots("/etc/passwd", roots)).toBe(false);
-    expect(isLexicallyWithinRoots("/x", ["/"])).toBe(true);
+  test("a path without links is its own place, there or not", async () => {
+    const there = ["/r/a", "/r/a/b"];
+    expect(await follow("/r", { there })).toEqual({ way: at("/r"), reads: [] });
+    expect(await follow("/r/a/b", { there })).toEqual({
+      way: at("/r/a/b"),
+      reads: ["/r/a", "/r/a/b"],
+    });
+    expect((await follow("/r/a/../a/./b/", { there })).way).toEqual(at("/r/a/b"));
+    // After a name that is not there nothing more is read.
+    expect(await follow("/r/new/deep/x.txt", { there })).toEqual({
+      way: at("/r/new/deep/x.txt", false),
+      reads: ["/r/new"],
+    });
+    expect((await follow("/r/..draft", { there })).way).toEqual(at("/r/..draft", false));
   });
 
-  test("outside the roots it never stats, so existence is not an oracle", async () => {
-    const { calls, stat } = statSpy(["/etc/passwd"]);
-    // Missing and existing outside paths give the SAME answer.
-    expect(
-      await rejectedPathMayBeMissing("/home/other/.ssh/id_ed25519", roots, stat),
-    ).toBe(false);
-    expect(await rejectedPathMayBeMissing("/etc/passwd", roots, stat)).toBe(
-      false,
-    );
-    expect(
-      await rejectedPathMayBeMissing("/home/u/../other/nope", roots, stat),
-    ).toBe(false);
-    expect(calls).toEqual([]);
+  test("a path outside the roots leaves, and nothing is read", async () => {
+    for (const path of ["/", "/o", "/o/probe", "/rr", "/r/../o"]) {
+      expect(await follow(path)).toEqual({ way: leaves, reads: [] });
+    }
+    expect(await follow("/r/a", {}, [])).toEqual({ way: leaves, reads: [] });
   });
 
-  test("inside a root, a missing path may be missing; an existing one (symlink escape) is not", async () => {
-    const { calls, stat } = statSpy(["/home/u/link-out"]);
-    expect(await rejectedPathMayBeMissing("/home/u/gone.txt", roots, stat)).toBe(
-      true,
-    );
-    expect(await rejectedPathMayBeMissing("/home/u/link-out", roots, stat)).toBe(
-      false,
-    );
-    expect(calls).toEqual(["/home/u/gone.txt", "/home/u/link-out"]);
+  test("a link that leads outside leaves, wherever it would end, and only the link is read", async () => {
+    for (const target of [
+      "/o/probe",
+      "../o/probe",
+      "/o/probe/",
+      "/o/probe/../../r",
+      "../o/probe/../../r",
+      "/o/probe/../../r/new",
+      "/o/../r/a",
+    ]) {
+      for (const path of ["/r/link", "/r/link/a", "/r/link/a/new.txt"]) {
+        expect(await follow(path, { links: { "/r/link": target }, there: ["/r/a"] })).toEqual({
+          way: leaves,
+          reads: ["/r/link"],
+        });
+      }
+    }
   });
 
-  test("an empty or non-string path is never reported as missing", async () => {
-    const { calls, stat } = statSpy([]);
-    expect(await rejectedPathMayBeMissing("", roots, stat)).toBe(false);
-    expect(
-      await rejectedPathMayBeMissing(undefined as unknown as string, roots, stat),
-    ).toBe(false);
-    expect(calls).toEqual([]);
+  test("a link inside a root to a place inside it is followed, by an absolute and a relative target", async () => {
+    const there = ["/r/a", "/r/a/b", "/r/sub"];
+    for (const [link, target] of [
+      ["/r/link", "/r/a"],
+      ["/r/link", "a"],
+      ["/r/link", "./a/"],
+      ["/r/link", "../r/a"],
+      ["/r/link", "sub/../a"],
+      ["/r/sub/link", "../a"],
+      ["/r/sub/link", "../../../r/a"],
+    ] as const) {
+      const disk = { links: { [link]: target }, there };
+      expect((await follow(link, disk)).way).toEqual(at("/r/a"));
+      expect((await follow(`${link}/b`, disk)).way).toEqual(at("/r/a/b"));
+      expect((await follow(`${link}/new`, disk)).way).toEqual(at("/r/a/new", false));
+    }
+    expect((await follow("/r/link", { links: { "/r/link": "new/" } })).way).toEqual(
+      at("/r/new", false),
+    );
+  });
+
+  test("there is no way up from a name that is not there", async () => {
+    expect((await follow("/r/link", { links: { "/r/link": "gone/../a" }, there: ["/r/a"] })).way).toEqual(leaves);
+    expect((await follow("/r/link/x", { links: { "/r/link": "gone/deep/.." } })).way).toEqual(leaves);
+  });
+
+  test("a plain file has no way up", async () => {
+    const disk = { links: { "/r/link": "plain/../a" }, there: ["/r/a"], files: ["/r/plain"] };
+    expect((await follow("/r/link", disk)).way).toEqual(unknown);
+  });
+
+  test("links that add up to a path too long to ask for leave", async () => {
+    const deep = "/d".repeat(1500);
+    const links = { "/r/l": `/r${deep}/m`, [`/r${deep}/m`]: `.${deep}/end` };
+    const there = Array.from({ length: 4000 }, (_, i) => `/r${"/d".repeat(i + 1)}`);
+    expect((await follow("/r/l", { links, there })).way).toEqual(leaves);
+    // A path that is too long by itself is not asked in another way.
+    expect((await follow("/r/" + "x".repeat(5000), { fails: { ["/r/" + "x".repeat(5000)]: "ENAMETOOLONG" } })).way).toEqual(unknown);
+  });
+
+  test("a target that is not valid UTF-8 leaves", async () => {
+    for (const target of [
+      Buffer.from([0xff]),
+      Buffer.concat([Buffer.from("a/"), Buffer.from([0xc3]), Buffer.from("/b")]),
+    ]) {
+      expect(
+        await follow("/r/link", { links: { "/r/link": target, "/r/\ufffd": "/o/secret" } }),
+      ).toEqual({ way: leaves, reads: ["/r/link"] });
+    }
+    // A name that is written with the replacement character is a name.
+    expect((await follow("/r/link", { links: { "/r/link": "\ufffd" }, there: ["/r/\ufffd"] })).way).toEqual(
+      at("/r/\ufffd"),
+    );
+  });
+
+  test("40 links are followed, 41 are too many", async () => {
+    const chain = (length: number) => ({
+      links: Object.fromEntries(
+        Array.from({ length }, (_, i) => [`/r/l${i}`, i + 1 < length ? `l${i + 1}` : "end"]),
+      ),
+      there: ["/r/end"],
+    });
+    expect((await follow("/r/l0", chain(40))).way).toEqual(at("/r/end"));
+    expect((await follow("/r/l0", chain(41))).way).toEqual(unknown);
+    expect((await follow("/r/loop", { links: { "/r/loop": "loop" } })).way).toEqual(unknown);
+  });
+
+  test("a place inside a root that cannot be looked at is neither a place nor a way out", async () => {
+    for (const code of ["EIO", "EACCES", "ENOTDIR", "ELOOP", "ENAMETOOLONG"]) {
+      const disk = { there: ["/r/a"], fails: { "/r/a/x": code } };
+      expect((await follow("/r/a/x", disk)).way).toEqual(unknown);
+      expect((await follow("/r/a/x/y", disk)).way).toEqual(unknown);
+    }
+  });
+
+  test("a root that is set through links is its real folder, and only its name leads there", async () => {
+    // /l is a link, /l/x a link of a chain through folders outside.
+    const roots = [{ configured: "/l/x", real: "/srv/x" }];
+    const there = ["/srv/x/a"];
+    expect(await follow("/l/x/a", { there }, roots)).toEqual({ way: at("/srv/x/a"), reads: ["/srv/x/a"] });
+    expect((await follow("/l/x", {}, roots)).way).toEqual(at("/srv/x"));
+    expect((await follow("/srv/x/new", {}, roots)).way).toEqual(at("/srv/x/new", false));
+    for (const path of ["/l", "/srv", "/l/other", "/srv/other", "/m"]) {
+      expect(await follow(path, {}, roots)).toEqual({ way: leaves, reads: [] });
+    }
+    const through = async (target: string) =>
+      (await follow("/l/x/link", { links: { "/srv/x/link": target }, there }, roots)).way;
+    expect(await through("/l/x/a")).toEqual(at("/srv/x/a"));
+    expect(await through("/l/x/../x/a")).toEqual(at("/srv/x/a"));
+    expect(await through("../x/a")).toEqual(at("/srv/x/a"));
+    // /l may itself be a link, so ".." after it could be anywhere.
+    expect(await through("/l/../srv/x/a")).toEqual(leaves);
+    expect(await through("/l/../l/x/a")).toEqual(leaves);
+  });
+
+  test("a root inside another one is looked at like any place in it", async () => {
+    const roots = [
+      { configured: "/r/sub", real: "/r/sub" },
+      { configured: "/r", real: "/r" },
+      { configured: "/r/set", real: "/o/set" },
+    ];
+    expect(await follow("/r/sub/a", { there: ["/r/sub", "/r/sub/a"] }, roots)).toEqual({
+      way: at("/r/sub/a"),
+      reads: ["/r/sub", "/r/sub/a"],
+    });
+    expect((await follow("/r/sub/a", { links: { "/r/sub": "/o/probe" } }, roots)).way).toEqual(leaves);
+    expect((await follow("/r/set/a", { links: { "/r/set": "/o/set" }, there: ["/o/set/a"] }, roots)).way).toEqual(
+      at("/o/set/a"),
+    );
+  });
+
+  test("the root / holds everything", async () => {
+    const roots = [{ configured: "/", real: "/" }];
+    expect((await follow("/", {}, roots)).way).toEqual(at("/"));
+    expect((await follow("/a/b", { links: { "/a": "/c/../d" }, there: ["/c", "/d", "/d/b"] }, roots)).way).toEqual(
+      at("/d/b"),
+    );
+  });
+
+  test("a very long path costs one look once a name is not there", async () => {
+    const path = `/r${"/a".repeat(200_000)}`;
+    expect(await follow(path)).toEqual({ way: unknown, reads: ["/r/a"] });
   });
 });
