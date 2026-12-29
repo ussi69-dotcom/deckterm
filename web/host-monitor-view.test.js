@@ -406,8 +406,14 @@ function harness({ summaries = [reply(200, answer())], history = null, quietRepl
     }
     state.nowMs = end;
   };
-  const one = (name) => root.find("host-monitor-" + name)[0];
-  const all = (name) => root.find("host-monitor-" + name);
+  // Overview has lanes of its own, made of the same elements as the band on Measuring: these
+  // are found by lanes() alone.
+  const lanes = (name) => (root.find("host-monitor-overview-lanes")[0]?.find("host-monitor-" + name) ?? []);
+  const all = (name) => {
+    const ofOverview = lanes(name);
+    return root.find("host-monitor-" + name).filter((el) => !ofOverview.includes(el));
+  };
+  const one = (name) => all(name)[0];
   const panel = (series) => all("panel").find((el) => el.dataset.series === series);
   const click = async (el) => {
     // Nobody can press what stands on a tab that is not shown.
@@ -426,14 +432,16 @@ function harness({ summaries = [reply(200, answer())], history = null, quietRepl
   };
   const rangeButton = (label) => all("range").find((el) => el.textContent === label);
   const chartOf = (series) => state.charts.find((chart) => panel(series).contains(chart.el));
-  return { state, doc, root, view, advance, one, all, panel, click, open, show, rangeButton, chartOf };
+  return { state, doc, root, view, advance, one, all, lanes, panel, click, open, show, rangeButton, chartOf };
 }
 
 // A page that opens on the tab the parts of a case live on.
 const onTab = (tab) => (options) => harness({ tab, ...options });
-const [onMeasuring, onServices, onCards, onServer, onEvents] = ["measuring", "services", "cards", "server", "events"].map(onTab);
+const [onOverview, onMeasuring, onServices, onCards, onServer, onEvents] = ["overview", "measuring", "services", "cards", "server", "events"].map(onTab);
 
 const SERVER_KEYS = ["host.cpu", "host.mem", "host.load"];
+// What Overview asks for beside the engines' lines.
+const TOTAL_POWER = "gpus.power";
 const cardKeys = (...cards) =>
   ["util", "mem", "temp", "power"].flatMap((figure) => cards.map((index) => `gpu.${index}.${figure}`));
 
@@ -606,7 +614,7 @@ describe("asking the server", () => {
     view.close();
     expect(state.timers.size).toBe(0);
     expect(root.children).toEqual([]);
-    expect(state.charts.length).toBe(7);
+    expect(state.charts.length).toBe(8);
     expect(state.charts.every((chart) => chart.destroyed)).toBe(true);
     expect(state.signals.at(-1).aborted).toBe(true);
     release(reply(200, { t: [1], stepS: 6, series: [] }));
@@ -625,7 +633,7 @@ describe("asking the server", () => {
     await open();
     await open({ series: "host.mem" });
     expect(state.summaries).toBe(1);
-    expect(all("panel").length).toBe(8);
+    expect(all("panel").length).toBe(9);
     expect(panel("host.mem").scrolledInto).toBe(1);
   });
 });
@@ -1332,9 +1340,9 @@ describe("runs over time", () => {
       expect(page.all("run-edge").map((el) => el.textContent.length > 0)).toEqual([true, true]);
       const order = page.one("content").children.map((el) => [el.dataset.tab, ...el.children.map((part) => part.className.replace("host-monitor-", ""))]);
       expect(order).toEqual([
-        ["overview", "empty", "reserved", "overview-cards", "overview-running", "overview-look", "overview-server"],
+        ["overview", "empty", "reserved", "overview-now", "overview-lanes", "engine-panels", "engine-runs", "panel", "overview-look", "overview-server"],
         ["measuring", "reserved", "empty", "runs"],
-        ["services", "production", "empty", "holders", "engine-panels", "engine-runs"],
+        ["services", "production", "empty", "holders"],
         ["cards", "tiles", "gpu-panels"],
         ["server", "server", "panel"],
         ["events", "empty", "look", "events"],
@@ -3066,7 +3074,8 @@ describe("the quiet switch", () => {
       values: () => h.all("panel-value").map((el) => el.textContent),
     };
     expect(drawn.busy()).toEqual(["100%", "10%"]);
-    expect(drawn.values()[0]).toBe("Mean 55%");
+    // Before it stands the power of all cards, on Overview.
+    expect(drawn.values().slice(0, 2)).toEqual(["200 W", "Mean 55%"]);
     await h.click(h.one("quiet-button"));
     await h.click(h.one("confirm-pause"));
     expect(h.state.summaries).toBe(2);
@@ -3078,7 +3087,7 @@ describe("the quiet switch", () => {
     expect(h.one("state-text").textContent).toBe("GPU sampling paused");
     expect(h.busy()).toEqual(["n/a", "n/a"]);
     await h.show("server");
-    expect(h.values()).toEqual(["n/a", "n/a", "n/a", "n/a", "32%", "42 / 128 GiB", "3.24", "Total 47 Wh"]);
+    expect(h.values()).toEqual([...Array(5).fill("n/a"), "32%", "42 / 128 GiB", "3.24", "Total 47 Wh"]);
     await h.show("cards");
     expect(h.all("tile-note")[0].textContent).toMatch(/^Last reading \d\d:\d\d:\d\d$/);
     // What stays true without a reading stays.
@@ -3093,7 +3102,7 @@ describe("the quiet switch", () => {
     for (const quietState of ["stopping", "failed"]) {
       const h = await pauseWith(done({ quietState }));
       expect(h.busy()).toEqual(["100%", "10%"]);
-      expect(h.values()[0]).toBe("Mean 55%");
+      expect(h.values()[1]).toBe("Mean 55%");
     }
   });
 
@@ -3331,12 +3340,12 @@ describe("states", () => {
     return found;
   };
 
-  test("loading: eight panels in place, each says so", async () => {
+  test("loading: nine panels in place, each chart says so", async () => {
     const h = onCards({ summaries: [new Promise(() => {})] });
     await h.open();
     expect(h.one("state-text").textContent).toBe("Loading");
-    expect(h.all("panel").length).toBe(8);
-    expect(chartNotes(h)).toEqual(Array(7).fill("Loading"));
+    expect(h.all("panel").length).toBe(9);
+    expect(chartNotes(h)).toEqual(Array(8).fill("Loading"));
     expect(h.one("view").dataset.state).toBe("loading");
   });
 
@@ -3665,7 +3674,7 @@ describe("the engines' own figures", () => {
       await page.open();
       expect(lines(page)).toEqual([null, null]);
       expect(page.all("holder-head").find((el) => el.dataset.part === "engine").hidden).toBe(true);
-      expect([page.all("panel").length, page.state.charts.length, page.panel(PANEL)]).toEqual([8, 7, undefined]);
+      expect([page.all("panel").length, page.state.charts.length, page.panel(PANEL)]).toEqual([9, 8, undefined]);
       expect(page.state.asked).toEqual([]);
       for (const tab of ["cards", "server"]) await page.show(tab);
       expect(page.state.asked).toEqual([[900, cardKeys(0, 1)], [900, SERVER_KEYS]]);
@@ -3673,64 +3682,65 @@ describe("the engines' own figures", () => {
   });
 
   describe("the panel", () => {
-    test("behind the holders, with a line per engine and the sum now", async () => {
-      const page = onServices({ summaries: [told([figures(), figures({ holderId: "c:two", port: 8001 })])] });
+    test("on Overview behind the lanes, with a line per engine and the sum now", async () => {
+      const page = onOverview({ summaries: [told([figures(), figures({ holderId: "c:two", port: 8001 })])] });
       await page.open();
       expect(page.one("gpu-panels").children.map((el) => el.dataset.series)).toEqual(["gpus.util", "gpus.mem", "gpus.temp", "gpus.power"]);
-      expect(page.one("holders").parent.children.at(-1).children).toEqual([page.panel(PANEL)]);
-      expect(page.state.asked).toEqual([[900, ["engine.8000.out", "engine.8001.out"]]]);
+      expect(page.one("engine-panels").children).toEqual([page.panel(PANEL)]);
+      expect(page.one("engine-panels").parent.dataset.tab).toBe("overview");
+      expect(page.state.asked).toEqual([[900, [TOTAL_POWER, "engine.8000.out", "engine.8001.out"]]]);
       expect(labels(page)).toEqual(["vLLM · example-model-70b", "llama.cpp · small.gguf"]);
-      expect(page.chartOf(PANEL).inputs.at(-1).series.map(({ color }) => color)).toEqual(["--chart-gpu-1", "--chart-gpu-0"]);
+      expect(page.chartOf(PANEL).inputs.at(-1).series.map(({ color }) => color)).toEqual(["--chart-gpu-0", "--chart-gpu-1"]);
       expect(valueOf(page)).toBe("Total 300 tokens/s");
       expect(noteOf(page).hidden).toBe(true);
       page.view.close();
-      expect(page.state.charts.length).toBe(8);
+      expect(page.state.charts.length).toBe(9);
       expect(page.state.charts.every((chart) => chart.destroyed)).toBe(true);
     });
 
     test("without a line it says that no engine reported, once that is known", async () => {
       const silent = (keys) => reply(200, { t: [1, 2], stepS: 6, series: keys.map((key) => ({ key, avg: key.startsWith("engine") ? [null, null] : [1, 2] })) });
-      const page = onServices({ summaries: [told([figures()])], history: silent });
+      const page = onOverview({ summaries: [told([figures()])], history: silent });
       await page.open();
       expect(noteOf(page).textContent).toBe("No engine reported in this range");
       expect(labels(page)).toEqual([]);
-      const none = onServices({ summaries: [told([])] });
+      const none = onOverview({ summaries: [told([])] });
       await none.open();
       expect(noteOf(none).textContent).toBe("No engine reported in this range");
-      const waiting = onServices({ summaries: [told([])], runs: () => new Promise(() => {}) });
+      const waiting = onOverview({ summaries: [told([])], runs: () => new Promise(() => {}) });
       await waiting.open();
       expect(noteOf(waiting).textContent).toBe("Loading");
     });
 
     test("stays as it is whatever cards the others show", async () => {
-      const page = onServices({ summaries: [told([figures()])] });
+      const page = onOverview({ summaries: [told([figures()])] });
       await page.open({ tab: "cards" });
       page.all("tile")[0].fire("mouseenter");
       expect(page.chartOf(PANEL).highlights).toEqual([]);
       await page.click(page.all("tile")[0]);
       expect(page.state.asked.at(-1)[1]).toEqual(cardKeys(0));
-      await page.show("services");
-      expect(page.state.asked.at(-1)[1]).toEqual(["engine.8000.out"]);
+      await page.show("overview");
+      expect(page.state.asked.at(-1)[1]).toEqual([TOTAL_POWER, "engine.8000.out"]);
       expect(labels(page)).toEqual(["vLLM · example-model-70b"]);
       expect(valueOf(page)).toBe("150 tokens/s");
     });
 
     test("another holder on the port gives the line its name and its look", async () => {
       const next = [holding("c:new", 8000, 0, { model: "example-org/new-model" })];
-      const page = onServices({
+      const page = onOverview({
         summaries: [told([figures()]), told([figures({ holderId: "c:new" })], { holders: { atMs: START_MS, list: next } }), told([], { holders: { atMs: START_MS, list: [] } })],
       });
       await page.open();
       await page.advance(5000);
       expect(labels(page)).toEqual(["vLLM · new-model"]);
-      expect(page.panel(PANEL).find("host-monitor-mark")[0].style.color).toBe("var(--chart-gpu-0)");
+      expect(page.panel(PANEL).find("host-monitor-legend-sample")[0].style.color).toBe("var(--chart-gpu-0)");
       // The engine is gone, and so is its port from what is asked for.
       await page.advance(5000);
       expect(labels(page)).toEqual([]);
     });
 
     test("a port that several engines had: the line has the name of the one that wrote what is drawn", async () => {
-      const page = onServices({
+      const page = onOverview({
         summaries: [told([figures()])],
         runs: (rangeS) => (rangeS === 900 ? runsReply(rangeS, [run(8000, { model: "example-org/old-model" })]) : reply(500, {})),
       });
@@ -3750,7 +3760,7 @@ describe("the engines' own figures", () => {
       const t = [780, 660, 420, 60].map((ago) => NOW_S - ago);
       const old = run(8000, { model: "example-org/old-model", usage: { tokensOutPerS: 25 } });
       const own = run(8000, { id: "c:one", firstSeenS: NOW_S - 500, lastSeenS: NOW_S - 5, endedAtS: null, cards: [1], usage: null });
-      const page = onServices({
+      const page = onOverview({
         summaries: [told([figures()])],
         runs: (rangeS) => runsReply(rangeS, [old, own, run(null, { id: "c:unread" })]),
         history: (keys) => reply(200, { t, stepS: 60, series: keys.map((key) => ({ key, avg: [20, 30, 140, 150], max: [22, 33, 145, 160], min: [18, 27, 130, 140] })) }),
@@ -3759,7 +3769,7 @@ describe("the engines' own figures", () => {
       expect(labels(page)).toEqual(["vLLM · old-model", "vLLM · example-model-70b"]);
       const drawn = page.chartOf(PANEL).inputs.at(-1).series;
       expect(drawn.map(({ values }) => values)).toEqual([[20, 30, null, null], [null, null, 140, 150]]);
-      expect(new Set(drawn.map(({ color }) => color)).size).toBe(2);
+      expect(drawn.map(({ color }) => color)).toEqual(["--chart-gpu-0", "--chart-gpu-1"]);
       // A run whose engine was not read has no row here.
       const rows = page.all("engine-run");
       const cell = (row, name) => part(row, name).textContent;
@@ -3776,23 +3786,26 @@ describe("the engines' own figures", () => {
       expect(page.one("engine-runs").hidden).toBe(true);
     });
 
-    test("the legend shows the pattern of each line, and the other panels keep their marks", async () => {
-      const same = [holding("c:one", 8000, 1), holding("c:two", 8001, 1, { model: "example-org/small-model" })];
-      const page = onServices({
+    test("one model on two ports: one colour, a pattern for each line in the legend; the other panels keep their marks", async () => {
+      const same = [holding("c:one", 8000, 1), holding("c:two", 8001, 0)];
+      const page = onOverview({
         summaries: [told([figures(), figures({ holderId: "c:two", port: 8001 })], { holders: { atMs: START_MS, list: same } })],
       });
       await page.open();
       const samples = page.panel(PANEL).find("host-monitor-legend-sample");
       expect(samples.map(({ style }) => [style.color, style.background])).toEqual([
-        ["var(--chart-gpu-1)", "repeating-linear-gradient(90deg, currentColor 0px 9px, transparent 9px 13px)"],
-        ["var(--chart-gpu-1)", "repeating-linear-gradient(90deg, currentColor 0px 3px, transparent 3px 6px)"],
+        ["var(--chart-gpu-0)", "currentColor"],
+        ["var(--chart-gpu-0)", "repeating-linear-gradient(90deg, currentColor 0px 9px, transparent 9px 13px)"],
       ]);
-      expect(page.chartOf(PANEL).inputs.at(-1).series.map(({ dash }) => dash)).toEqual([[9, 4], [3, 3]]);
+      expect(labels(page)).toEqual(["vLLM · example-model-70b, port 8000", "vLLM · example-model-70b, port 8001"]);
+      expect(page.chartOf(PANEL).inputs.at(-1).series.map(({ dash }) => dash)).toEqual([[], [9, 4]]);
+      await page.show("cards");
       expect(page.panel("gpus.util").find("host-monitor-legend-sample")).toEqual([]);
+      expect(page.panel("gpus.util").find("host-monitor-mark")).toHaveLength(2);
     });
 
     test("a pause leaves it, an answer without engines takes it away", async () => {
-      const page = onServices({
+      const page = onOverview({
         summaries: [told([figures()]), reply(200, paused({ holders: null, engines: null })), told(null)],
       });
       await page.open();
@@ -3810,7 +3823,7 @@ describe("the engines' own figures", () => {
     });
 
     test("a confirmed pause leaves no rate from before", async () => {
-      const page = onServices({
+      const page = onOverview({
         summaries: [told([figures()]), new Promise(() => {})],
         quietReplies: [reply(200, { quiet: true, quietState: "on", quietSinceMs: START_MS })],
       });
@@ -3824,7 +3837,7 @@ describe("the engines' own figures", () => {
   describe("engines that ran earlier", () => {
     test("the history of a new range waits for its runs, so that no request is made twice", async () => {
       const order = [];
-      const page = onServices({
+      const page = onOverview({
         summaries: [told([figures()])],
         runs: (rangeS) => {
           order.push("runs");
@@ -3846,10 +3859,10 @@ describe("the engines' own figures", () => {
     });
 
     test("runs that fail or do not answer hold nothing up for longer than an interval", async () => {
-      const failing = onServices({ summaries: [told([figures()])], runs: () => reply(500, {}) });
+      const failing = onOverview({ summaries: [told([figures()])], runs: () => reply(500, {}) });
       await failing.open();
       expect(failing.state.asked.length).toBe(1);
-      const silent = onServices({ summaries: [told([figures()])], runs: () => new Promise(() => {}) });
+      const silent = onOverview({ summaries: [told([figures()])], runs: () => new Promise(() => {}) });
       await silent.open();
       expect(silent.state.asked.length).toBe(0);
       await silent.advance(5000);
@@ -3861,7 +3874,7 @@ describe("the engines' own figures", () => {
       const slow = new Promise((resolve) => {
         release = resolve;
       });
-      const page = onServices({
+      const page = onOverview({
         summaries: [told([figures()]), new Promise(() => {})],
         runs: (rangeS, count) => (count === 1 ? slow : runsReply(rangeS, [])),
       });
@@ -3878,7 +3891,7 @@ describe("the engines' own figures", () => {
       const slow = new Promise((resolve) => {
         release = resolve;
       });
-      const page = onServices({ summaries: [told([figures()])], runs: () => slow });
+      const page = onOverview({ summaries: [told([figures()])], runs: () => slow });
       await page.open();
       page.state.hidden = true;
       release(runsReply(900, []));
@@ -3967,7 +3980,7 @@ describe("the disks and the network", () => {
     // The row of the server's values keeps its three.
     expect(page.all("server-value").length).toBe(3);
     page.view.close();
-    expect(page.state.charts.length).toBe(10);
+    expect(page.state.charts.length).toBe(11);
     expect(page.state.charts.every((chart) => chart.destroyed)).toBe(true);
   });
 
@@ -3982,7 +3995,7 @@ describe("the disks and the network", () => {
   test("a server from before them has none of the three, and is asked for none", async () => {
     const page = onServer();
     await page.open();
-    expect(page.all("panel").length).toBe(8);
+    expect(page.all("panel").length).toBe(9);
     expect(page.one("extra-panels").hidden).toBe(true);
     expect(page.state.asked).toEqual([[900, SERVER_KEYS]]);
   });
@@ -4060,7 +4073,7 @@ describe("the disks and the network", () => {
     await page.click(page.panel("host.net").find("host-monitor-enlarge")[0]);
     const chart = page.chartOf("host.net");
     await page.advance(5000);
-    expect(page.all("panel").length).toBe(8);
+    expect(page.all("panel").length).toBe(9);
     expect(chart.destroyed).toBe(true);
     expect(page.one("view").dataset.enlarged).toBe("false");
     expect(page.panel("host.load").contains(page.doc.activeElement)).toBe(true);
@@ -4099,7 +4112,7 @@ describe("who uses the server", () => {
     await page.open();
     const server = page.one("server");
     expect(server.children.at(-1)).toBe(page.panel(PLACE));
-    expect(page.all("panel").length).toBe(9);
+    expect(page.all("panel").length).toBe(10);
     expect(askedLast(page)).toEqual(["group.containers.cpu", "group.account-dev.cpu"]);
     expect(namesOf(page)).toEqual(["Containers", "dev"]);
     expect(page.panel(PLACE).find("host-monitor-panel-value")[0].textContent).toBe("Most 6.4 · 3f9a1c2b4d5e");
@@ -4194,7 +4207,7 @@ describe("who uses the server", () => {
     for (const own of [undefined, null]) {
       const page = onServer({ summaries: [told(own === undefined ? undefined : own, own === undefined ? { groups: undefined } : {})] });
       await page.open();
-      expect(page.all("panel").length).toBe(8);
+      expect(page.all("panel").length).toBe(9);
       expect(page.panel(PLACE)).toBeUndefined();
       expect(askedLast(page)).toEqual([]);
     }
@@ -4324,7 +4337,7 @@ describe("who uses the server", () => {
     expect([page.one("server").hidden, page.one("server-panels").hidden, page.one("gpu-panels").hidden]).toEqual([false, true, true]);
     const chart = page.chartOf(PLACE);
     await page.advance(5000);
-    expect([page.all("panel").length, chart.destroyed, page.one("view").dataset.enlarged]).toEqual([8, true, "false"]);
+    expect([page.all("panel").length, chart.destroyed, page.one("view").dataset.enlarged]).toEqual([9, true, "false"]);
     expect(page.panel("host.load").contains(page.doc.activeElement)).toBe(true);
   });
 });
@@ -4859,7 +4872,7 @@ describe("energy over time", () => {
     expect(page.one("energy-row").hidden).toBe(true);
     expect(noteOf(page)).toBe(NO_BARS);
     expect(textsOf(page, "sentence")[0]).toContain("estimate");
-    expect(page.state.charts.length).toBe(7);
+    expect(page.state.charts.length).toBe(8);
   });
 
   test("a bar per hour with its height, its name and its tooltip, and a few labels", async () => {
@@ -5010,7 +5023,7 @@ test("resize hands the new size to every chart", async () => {
   view.resize();
   await open();
   view.resize();
-  expect(state.charts.map((chart) => chart.resized)).toEqual(Array(7).fill(1));
+  expect(state.charts.map((chart) => chart.resized)).toEqual(Array(8).fill(1));
 });
 
 describe("what needs a look", () => {
@@ -5407,7 +5420,8 @@ describe("the tabs", () => {
       await page.open();
       const homes = {
         measuring: [page.one("runs")],
-        services: [page.one("holders"), page.panel(ENGINE)],
+        overview: [page.panel(ENGINE), page.one("engine-runs"), page.panel("overview.power")],
+        services: [page.one("holders")],
         cards: [page.one("tiles"), ...["gpus.util", "gpus.mem", "gpus.temp", "gpus.power"].map(page.panel)],
         server: [...["host.cpu", "host.mem", "host.load", "host.health", "gpus.energy"].map(page.panel), page.one("server-row")],
         events: [page.one("look"), page.one("events")],
@@ -5448,7 +5462,8 @@ describe("the tabs", () => {
       await settle();
       // Nor does the page scroll with it.
       expect([shown(page), page.doc.activeElement.dataset.tab, prevented]).toEqual(["measuring", "measuring", 3]);
-      expect(page.state.asked).toEqual([]);
+      // Only Overview's own history was asked for, and none of Cards.
+      expect(page.state.asked).toEqual([[900, [TOTAL_POWER, "engine.8000.out"]]]);
     });
 
     test("a press chooses and has the keyboard; the choice stays for as long as the page lives", async () => {
@@ -5489,7 +5504,7 @@ describe("the tabs", () => {
       expect(tabButton(page, "events").scrolledInto).toBe(0);
     });
 
-    test("the range is on every tab but Overview, the choice of cards where a part follows it, the time where there are charts", async () => {
+    test("the range is on every tab, the choice of cards where a part follows it, the time where there are charts", async () => {
       const page = telling();
       await page.open();
       const controls = {};
@@ -5498,10 +5513,10 @@ describe("the tabs", () => {
         controls[id] = ["ranges", "mode", "resolution", "time"].filter((name) => visible(page.one(name)));
       }
       expect(controls).toEqual({
-        overview: [],
+        overview: ["ranges", "resolution", "time"],
         // The band has a lane per chosen card.
         measuring: ["ranges", "mode"],
-        services: ["ranges", "resolution", "time"],
+        services: ["ranges"],
         cards: ["ranges", "mode", "resolution", "time"],
         server: ["ranges", "mode", "resolution", "time"],
         events: ["ranges"],
@@ -5511,9 +5526,9 @@ describe("the tabs", () => {
 
   describe("what a tab asks for", () => {
     const table = {
-      overview: { history: [], runs: 1, events: 0, energy: 0 },
+      overview: { history: [TOTAL_POWER, "engine.8000.out"], runs: 1, events: 0, energy: 0 },
       measuring: { history: [], runs: 1, events: 0, energy: 0 },
-      services: { history: ["engine.8000.out"], runs: 1, events: 0, energy: 0 },
+      services: { history: [], runs: 1, events: 0, energy: 0 },
       cards: { history: cardKeys(0, 1), runs: 1, events: 0, energy: 0 },
       server: {
         history: [...SERVER_KEYS, "health.temp.cpu", "health.temp.nvme", "health.temp.nic", "health.pressure.cpu.some", "health.pressure.memory.some", "health.pressure.memory.full", "health.pressure.io.some", "health.pressure.io.full"],
@@ -5548,8 +5563,9 @@ describe("the tabs", () => {
       expect(page.state.asked.at(-1)).toEqual([900, cardKeys(0, 1)]);
       expect(await by("server")).toEqual({ ...nothing, history: 1, energy: 1 });
       expect(await by("events")).toEqual({ ...nothing, events: 1 });
+      // It keeps what it had when it was left.
       expect(await by("overview")).toEqual(nothing);
-      expect(await by("services")).toEqual({ ...nothing, history: 1 });
+      expect(await by("services")).toEqual(nothing);
       expect(await by("measuring")).toEqual(nothing);
       // What is due by now is asked for at once, too.
       await page.show("events");
@@ -5648,7 +5664,7 @@ describe("the tabs", () => {
       test("one that was still on its way is asked for again", async () => {
         const page = telling({ history: (keys, _rangeS, count) => (count === 1 ? new Promise(() => {}) : reply(200, { t: [1], stepS: 6, series: keys.map((key) => ({ key, avg: [1] })) })) });
         await page.open({ tab: "cards" });
-        await page.show("overview");
+        await page.show("measuring");
         expect(page.state.asked.length).toBe(1);
         await page.show("cards");
         expect([page.state.asked.length, lines(page)]).toEqual([2, [[1], [1]]]);
@@ -5656,7 +5672,7 @@ describe("the tabs", () => {
 
       test("a hidden page asks for nothing on the way back, and only for what is due when it is seen again", async () => {
         const page = await oneDay();
-        await page.show("overview");
+        await page.show("measuring");
         page.state.hidden = true;
         await page.show("cards");
         page.state.hidden = false;
@@ -5702,7 +5718,7 @@ describe("the tabs", () => {
 
     test("a tab without a history waits as long as the runs of the new range do", async () => {
       const waits = (page) => [page.one("view").dataset.waiting, page.one("view").dataset.waitingRuns];
-      for (const id of ["measuring", "overview"]) {
+      for (const id of ["measuring", "services"]) {
         let release;
         const page = telling({ runs: (rangeS) => (rangeS === 900 ? runsReply(rangeS, [run("c:one")]) : new Promise((resolve) => (release = resolve))) });
         await page.open({ tab: "measuring" });
@@ -5731,7 +5747,7 @@ describe("the tabs", () => {
         });
         await page.open({ tab: "measuring" });
         await page.click(page.rangeButton("30 d"));
-        await page.show("services");
+        await page.show("overview");
         expect(note(page).textContent).toBe(overrides.engines ? "" : "Loading");
         return { page, release };
       };
@@ -5739,13 +5755,13 @@ describe("the tabs", () => {
       test("asks for the engines that the runs name as soon as they are there", async () => {
         const gone = runsReply(MONTH_S, [over("c:old", { enginePort: 9000 })]);
         const { page, release } = await pressed(gone);
-        expect(page.state.asked).toEqual([]);
+        expect(page.state.asked).toEqual([[MONTH_S, [TOTAL_POWER]]]);
         release(gone);
         await settle();
-        expect(page.state.asked).toEqual([[MONTH_S, ["engine.9000.out"]]]);
+        expect(page.state.asked.slice(1)).toEqual([[MONTH_S, [TOTAL_POWER, "engine.9000.out"]]]);
         expect([note(page).hidden, page.chartOf(ENGINE).inputs.at(-1).series.length]).toEqual([true, 1]);
         await page.advance(30_000);
-        expect(page.state.asked.length).toBe(1);
+        expect(page.state.asked.length).toBe(2);
       });
 
       test("without one it says so, and nothing is asked twice", async () => {
@@ -5753,12 +5769,12 @@ describe("the tabs", () => {
         const { page, release } = await pressed(none);
         release(none);
         await settle();
-        expect([page.state.asked, note(page).textContent]).toEqual([[], "No engine reported in this range"]);
+        expect([page.state.asked, note(page).textContent]).toEqual([[[MONTH_S, [TOTAL_POWER]]], "No engine reported in this range"]);
         // One that runs now is asked for before; the runs name no other.
         const live = await pressed(none, { holders: { atMs: START_MS, list: [holder()] }, engines: [engine] });
         live.release(none);
         await settle();
-        expect(live.page.state.asked).toEqual([[MONTH_S, ["engine.8000.out"]]]);
+        expect(live.page.state.asked).toEqual([[MONTH_S, [TOTAL_POWER, "engine.8000.out"]]]);
       });
 
       test("runs that could not be read at first bring it with the next try", async () => {
@@ -5766,17 +5782,17 @@ describe("the tabs", () => {
         const { page, release } = await pressed(gone);
         release(reply(500, {}));
         await settle();
-        expect(page.state.asked).toEqual([]);
+        expect(page.state.asked).toEqual([[MONTH_S, [TOTAL_POWER]]]);
         await page.advance(15_000);
-        expect([page.state.asked, note(page).hidden]).toEqual([[[MONTH_S, ["engine.9000.out"]]], true]);
+        expect([page.state.asked.slice(1), note(page).hidden]).toEqual([[[MONTH_S, [TOTAL_POWER, "engine.9000.out"]]], true]);
       });
     });
 
-    test("no engine to ask for: no request, and the panel says so", async () => {
+    test("no engine to ask for: none is, and the panel says so", async () => {
       const page = telling({ summaries: [reply(200, full({ engines: [] }))], runs: [] });
-      await page.open({ tab: "services" });
+      await page.open({ tab: "overview" });
       await page.advance(10_000);
-      expect(page.state.asked).toEqual([]);
+      expect(page.state.asked).toEqual(Array(3).fill([900, [TOTAL_POWER]]));
       expect(page.panel(ENGINE).find("host-monitor-chart-note")[0].textContent).toBe("No engine reported in this range");
     });
 
@@ -5818,7 +5834,7 @@ describe("the tabs", () => {
       expect([shown(page), page.panel("host.mem").scrolledInto]).toEqual(["server", 1]);
       expect(page.state.asked.at(-1)[1]).toContain("host.mem");
       await page.open({ series: ENGINE });
-      expect(shown(page)).toBe("services");
+      expect([shown(page), page.panel(ENGINE).classList.contains("is-called")]).toEqual(["overview", true]);
       // A place wins over a tab.
       await page.open({ series: "gpus.energy", tab: "events" });
       expect(shown(page)).toBe("server");
@@ -5949,7 +5965,8 @@ describe("the tabs", () => {
     await page.click(tabButton(page, "overview"));
     expect([shown(page), page.one("view").dataset.enlarged, page.one("tiles").hidden]).toEqual(["overview", "false", false]);
     expect(page.doc.activeElement).toBe(tabButton(page, "overview"));
-    expect(more(asked(page), before)).toEqual({ summary: 0, history: 0, runs: 0, events: 0, energy: 0 });
+    // Overview's own history, and nothing for the charts that are behind it.
+    expect(more(asked(page), before)).toEqual({ summary: 0, history: 1, runs: 0, events: 0, energy: 0 });
   });
 
   test("a card that was pointed at on the tab that was left is not brought forward for good", async () => {
@@ -6098,32 +6115,58 @@ describe("the tabs", () => {
     const section = (page, name) => page.one("overview-" + name);
     const rows = (page, name) => page.all("overview-" + name).filter(visible);
     const saying = (page, name) => section(page, name).find("host-monitor-overview-none").filter(visible).map((el) => el.textContent);
+    const inside = (el, name) => el.find("host-monitor-" + name)[0];
+    const nobody = { holders: { atMs: START_MS, list: [] }, engines: [] };
+    const free = reply(200, full(nobody));
+    const other = { id: "c:two", model: "example-org/other-model", enginePort: 8001 };
+    const onSecond = [{ index: 1, memoryUsedBytes: 4 * GIB, processes: 1 }];
+    // History over the whole range, as the server gives it.
+    const wholeRange = (keys, rangeS) =>
+      reply(200, { t: [NOW_S - rangeS, NOW_S - rangeS / 2, NOW_S], stepS: 6, series: keys.map((key) => ({ key, avg: [1, 2, 3] })) });
+    const lanesSay = (page) => page.lanes("runs-message").filter(visible).map((el) => el.textContent);
 
-    test("five sections in their order, each named by its heading", async () => {
+    test("its parts from top to bottom, those without a chart named by their heading", async () => {
       const page = telling();
       await page.open();
-      const sections = [page.one("reserved"), ...["cards", "running", "look", "server"].map((name) => section(page, name))];
+      const [reserved, look, server] = [page.one("reserved"), section(page, "look"), section(page, "server")];
+      const [running, lanes] = [section(page, "now"), section(page, "lanes")];
       // Behind the line that says why there is nothing to show.
-      expect(tabPanel(page, "overview").children.slice(1)).toEqual(sections);
-      const headings = sections.map((el) => el.children[0]);
-      expect(headings.map((el) => [el.tagName, el.textContent])).toEqual([
-        ["h3", "Reserved"], ["h3", "On the cards now"], ["h3", "Running now"], ["h3", "Needs a look"], ["h3", "This server"],
+      expect(tabPanel(page, "overview").children.slice(1)).toEqual([
+        reserved, running, lanes, page.one("engine-panels"), page.one("engine-runs"), page.panel("overview.power"), look, server,
       ]);
-      expect(sections.map((el) => el.getAttribute("aria-labelledby"))).toEqual(headings.map((el) => el.id));
+      const named = [reserved, running, lanes, look, server];
+      const headings = named.map((el) => el.children[0]);
+      expect(headings.map((el) => [el.tagName, el.textContent])).toEqual([
+        ["h3", "Reserved"], ["h3", "Running now"], ["h3", "What ran on the cards"], ["h3", "Needs a look"], ["h3", "This server"],
+      ]);
+      expect(named.map((el) => el.getAttribute("aria-labelledby"))).toEqual(headings.map((el) => el.id));
     });
 
-    test("a row per card in the words of its tile, which leads to the card's detail", async () => {
+    test("a column per card, which leads to the card's detail, and over it who holds it", async () => {
       const page = telling();
       await page.open();
       const [first, second] = rows(page, "card");
-      expect(["name", "model", "busy", "memory", "power", "temp", "holder"].map((name) => textOf(first.find("host-monitor-overview-" + name)[0]))).toEqual([
-        "●GPU 0", "Example GPU 48GB", "Busy0%", "Memory12 / 48 GiB", "Power100 / 300 W", "Temp50 °C", "vLLM · example-model",
+      expect(["name", "busy", "memory", "power", "temp"].map((name) => inside(first, "overview-" + name).textContent)).toEqual([
+        "GPU 0", "0%", "12 / 48 GiB", "100 / 300 W", "50 °C",
       ]);
-      expect(first.find("host-monitor-overview-holder")[0].title).toBe("vLLM · example-org/example-model");
+      expect([rows(page, "words").map((el) => el.textContent), second.contains(rows(page, "words")[0])]).toEqual([["Free"], true]);
       expect(first.getAttribute("aria-label")).toBe(
         "GPU 0, Example GPU 48GB: busy 0%, memory 12 / 48 GiB, power 100 / 300 W, temperature 50 °C, held by vLLM · example-org/example-model. Opens this card.",
       );
-      expect(textOf(second.find("host-monitor-overview-holder")[0])).toBe("Free");
+      const [head, ...others] = rows(page, "head");
+      expect(others).toEqual([]);
+      expect(["name", "beside", "cards", "tokens", "queue", "first"].map((name) => inside(head, "overview-head-" + name).textContent)).toEqual([
+        "example-model", "vLLM", "GPU 0", "150 tokens/s", "1 running, 0 waiting", "first token 0.30 s",
+      ]);
+      expect(inside(head, "overview-head-since").textContent).toMatch(/^since \d\d:\d\d:\d\d$/);
+      expect([inside(head, "overview-head-lasted").textContent, inside(head, "overview-head-note").hidden]).toEqual(["for 7 min", true]);
+      expect(inside(head, "overview-head-name").title).toBe("vLLM · example-org/example-model");
+      expect(head.getAttribute("aria-label")).toMatch(
+        /^vLLM · example-org\/example-model, on GPU 0, 150 tokens\/s, 1 running, 0 waiting, first token 0\.30 s, since .*, for 7 min\. Opens this run under Measuring\.$/,
+      );
+      // The head stands in the row above, over its one card.
+      const place = ({ style }) => [style["--column"], style["--row"]];
+      expect([place(head), head.style["--count"], place(first), place(second)]).toEqual([["1", "1"], "1", ["1", "2"], ["2", "2"]]);
       first.focus();
       await page.click(first);
       const heading = page.one("detail-title");
@@ -6131,35 +6174,38 @@ describe("the tabs", () => {
       expect([tabPanel(page, "overview").hidden, page.one("view").dataset.tab]).toEqual([true, "overview"]);
     });
 
-    test("a card that is missing from the newest reading keeps its row and says so, as its tile does", async () => {
+    test("a head and its cards stay in the page when a new reading comes, with the new figures", async () => {
+      const page = telling({ summaries: [reply(200, full()), reply(200, full({ gpus: [card(0, { utilPercent: 77 }), card(1)], engines: [{ ...engine, tokensOutPerS: 420 }] }))] });
+      await page.open();
+      const before = [...rows(page, "head"), ...rows(page, "card")];
+      await page.advance(5000);
+      expect([...rows(page, "head"), ...rows(page, "card")]).toEqual(before);
+      expect([inside(before[0], "overview-head-tokens").textContent, inside(before[1], "overview-busy").textContent, inside(before[1], "fill").style.width]).toEqual([
+        "420 tokens/s", "77%", "77%",
+      ]);
+    });
+
+    test("a card that is missing from the newest reading keeps its place and says so, as its tile does", async () => {
       const page = telling({ summaries: [reply(200, full()), reply(200, full({ gpus: [card(0)] }))] });
       await page.open();
       const before = rows(page, "card");
       await page.advance(5000);
       expect(rows(page, "card")).toEqual(before);
-      const text = textOf(before[1]);
-      expect(text).toContain("Busyn/a");
-      expect(text).toMatch(/Missing since \d\d:\d\d:\d\d$/);
+      expect(inside(before[1], "overview-busy").textContent).toBe("n/a");
+      expect(textOf(before[1])).toMatch(/Missing since \d\d:\d\d:\d\d$/);
       expect(before[1].getAttribute("aria-label")).toMatch(/held by n\/a\. Missing since .*\. Opens this card\.$/);
       expect(textOf(before[0])).not.toContain("Missing");
     });
 
-    test("the runs that go on, at most four; a press selects the run under Measuring", async () => {
-      const six = [1, 2, 3, 4, 5, 6].map((i) => run(`c:${i}`, { firstSeenS: NOW_S - 60 * i }));
-      const page = telling({ runs: six });
+    test("a press on a head selects its run under Measuring where the server sends no reference", async () => {
+      const list = [holder(), holder({ ...other, cards: onSecond })];
+      const page = telling({ summaries: [reply(200, full({ holders: { atMs: START_MS, list } }))], runs: [run("c:one"), run("c:two", { ...other, cards: [1] })] });
       await page.open();
-      expect(rows(page, "run")).toHaveLength(4);
-      const [, second] = rows(page, "run");
-      expect(textOf(second)).toMatch(/^vLLMexample-org\/example-model●GPU 0since \d\d:\d\d:\d\dfor 2 min$/);
-      expect(second.getAttribute("aria-label")).toMatch(/^vLLM, example-org\/example-model, on GPU 0, since .*, for 2 min\. Opens this run under Measuring\.$/);
-      expect(page.one("overview-more-runs").textContent).toBe("and 2 more");
-      await page.click(second);
+      expect(rows(page, "head").map((el) => inside(el, "overview-head-name").textContent)).toEqual(["example-model", "other-model"]);
+      await page.click(rows(page, "head")[1]);
       const lit = page.all("run-segment").filter((el) => el.dataset.lit === "true");
       expect([shown(page), lit.length, page.doc.activeElement === lit[0]]).toEqual(["measuring", 1, true]);
-      expect(lit[0].title).toContain("for 2 min");
-      await page.show("overview");
-      await page.click(page.one("overview-more-runs"));
-      expect([shown(page), page.doc.activeElement === tabButton(page, "measuring") || !tabPanel(page, "overview").contains(page.doc.activeElement)]).toEqual(["measuring", true]);
+      expect(lit[0].title).toContain("other-model on GPU 1");
     });
 
     test("a run on a card that the choice of cards hides is shown all the same", async () => {
@@ -6167,91 +6213,105 @@ describe("the tabs", () => {
       await page.open({ tab: "cards" });
       await page.click(page.all("tile")[1]);
       await page.show("overview");
-      await page.click(rows(page, "run")[0]);
+      // The choice is for the charts and the band of other tabs.
+      expect(page.lanes("run-card").map((el) => el.textContent)).toEqual(["GPU 0", "GPU 1"]);
+      await page.click(rows(page, "head")[0]);
       expect([shown(page), page.one("mode").value, page.doc.activeElement === page.one("run-segment")]).toEqual(["measuring", "cards", true]);
     });
 
     test("none goes on: that is said, with the last one that ended, which leads to its row", async () => {
-      const page = telling({ runs: [over("c:two")] });
+      const page = telling({ summaries: [free], runs: [over("c:two")] });
       await page.open();
-      expect(saying(page, "running")).toEqual(["No run is going on"]);
-      const [last] = rows(page, "run");
-      expect(textOf(last)).toMatch(/^Last run ended \d\d:\d\d:\d\d$/);
+      expect([saying(page, "now"), rows(page, "head")]).toEqual([["No run is going on"], []]);
+      const [last] = rows(page, "last");
+      expect(last.textContent).toMatch(/^Last run ended \d\d:\d\d:\d\d$/);
+      expect(last.getAttribute("aria-label")).toBe(`${last.textContent}. Opens this run under Measuring.`);
       await page.click(last);
       expect([shown(page), page.one("earlier").hidden, page.all("earlier-run")[0].dataset.lit]).toEqual(["measuring", false, "true"]);
-      const none = telling({ runs: [] });
+      const none = telling({ summaries: [free], runs: [] });
       await none.open();
-      expect([saying(none, "running"), rows(none, "run")]).toEqual([["No run is going on"], []]);
+      expect([saying(none, "now"), rows(none, "last"), lanesSay(none)]).toEqual([["No run is going on"], [], ["No run in this range"]]);
     });
 
     test("a run known from its record alone, with one time only, is found in the list", async () => {
       const record = { label: "16-02", kind: null, final: true, valid: true, why: [], marks: [], axis: null, value: null, reference: false, numbers: [] };
       const recorded = [{ id: "r:one", startedAtS: null, endedAtS: NOW_S - 100, container: null, record }];
-      const page = telling({ runs: (rangeS) => runsReply(rangeS, [], { recorded, recordedTruncated: false }) });
+      const page = telling({ summaries: [free], runs: (rangeS) => runsReply(rangeS, [], { recorded, recordedTruncated: false }) });
       await page.open();
-      await page.click(rows(page, "run")[0]);
+      await page.click(rows(page, "last")[0]);
       expect([shown(page), page.one("earlier").hidden, page.doc.activeElement === page.one("earlier-run")]).toEqual(["measuring", false, true]);
     });
 
     test("in a long range the runs are asked again as soon as somebody came or went, at most every 15 seconds", async () => {
-      const nobody = reply(200, full({ holders: { atMs: START_MS, list: [] } }));
       let going = [];
-      const page = telling({ summaries: [nobody, nobody, nobody, nobody, reply(200, full())], runs: (rangeS) => runsReply(rangeS, going) });
+      const page = telling({ summaries: [free, free, free, free, reply(200, full())], runs: (rangeS) => runsReply(rangeS, going) });
       await page.open({ tab: "measuring" });
       await page.click(page.rangeButton("30 d"));
       await page.show("overview");
       going = [run("c:one")];
       const before = page.state.askedRuns.length;
       await page.advance(15_000);
-      expect([page.state.askedRuns.length - before, saying(page, "running")]).toEqual([0, ["No run is going on"]]);
+      expect([page.state.askedRuns.length - before, saying(page, "now")]).toEqual([0, ["No run is going on"]]);
       await page.advance(5000);
-      expect([page.state.askedRuns.length - before, rows(page, "run").length]).toEqual([1, 1]);
+      expect([page.state.askedRuns.length - before, rows(page, "head").length]).toEqual([1, 1]);
+      expect(rows(page, "head")[0].getAttribute("aria-label")).toEndWith(" Opens this run under Measuring.");
       // Asked once for it, and then at the range's own pace.
       await page.advance(60_000);
       expect(page.state.askedRuns.length - before).toBe(1);
     });
 
-    test("runs that are not known say so: no answer, or one that is too old", async () => {
+    test("without an answer for the runs, or with one that is too old, a head leads to the holders", async () => {
       const failing = telling({ runs: () => reply(500, {}) });
       await failing.open();
-      expect(saying(failing, "running")).toEqual(["Runs are not known now"]);
+      const [head] = rows(failing, "head");
+      // Since when by its own start, 12 minutes ago.
+      expect(inside(head, "overview-head-lasted").textContent).toBe("for 12 min");
+      expect(head.getAttribute("aria-label")).toEndWith(" Opens Services.");
+      expect(lanesSay(failing)).toEqual(["The runs could not be read. Trying again."]);
+      await failing.click(head);
+      expect([shown(failing), failing.doc.activeElement === failing.one("holders")]).toEqual(["services", true]);
       const old = telling({ runs: (rangeS, count) => (count === 1 ? runsReply(rangeS, [run("c:one")]) : reply(500, {})) });
       await old.open();
-      expect([saying(old, "running"), rows(old, "run").length]).toEqual([[], 1]);
+      expect(rows(old, "head")[0].getAttribute("aria-label")).toEndWith(" Opens this run under Measuring.");
       await old.advance(50_000);
-      expect([saying(old, "running"), rows(old, "run").length]).toEqual([["Runs are not known now"], 0]);
+      expect(rows(old, "head")[0].getAttribute("aria-label")).toEndWith(" Opens Services.");
+      // What ran before is still there.
+      expect([lanesSay(old), old.lanes("run-segment").length]).toEqual([["The runs could not be read. Trying again."], 1]);
     });
 
     describe("while it is not known who holds the cards", () => {
-      const nobody = (overrides = {}) => reply(200, full({ holders: { atMs: START_MS, list: [] }, ...overrides }));
+      const NOT_KNOWN = "Who holds the cards is not known now";
+      const unheld = (overrides = {}) => reply(200, full({ ...nobody, ...overrides }));
       const resting = reply(200, paused({ holders: null, engines: null, health, watch: watch() }));
       const month = async (...summaries) => {
-        const page = telling({ summaries: [nobody(), ...summaries], runs: [] });
+        const page = telling({ summaries: [free, ...summaries], runs: [] });
         await page.open({ tab: "measuring" });
         await page.click(page.rangeButton("30 d"));
         await page.show("overview");
-        expect(saying(page, "running")).toEqual(["No run is going on"]);
+        expect(saying(page, "now")).toEqual(["No run is going on"]);
         return page;
       };
 
       test("no answer of before says that no run goes on", async () => {
-        for (const later of [resting, nobody({ holders: null }), nobody({ stale: true }), nobody({ quiet: true, quietState: "on" })]) {
+        for (const later of [resting, unheld({ holders: null }), unheld({ stale: true }), unheld({ quiet: true, quietState: "on" })]) {
           const page = await month(later);
           await page.advance(5000);
-          expect([saying(page, "running"), rows(page, "run")]).toEqual([["Runs are not known now"], []]);
+          expect([saying(page, "now"), rows(page, "head"), rows(page, "last")]).toEqual([[NOT_KNOWN], [], []]);
+          // Nor that a card is free.
+          expect(rows(page, "words").map((el) => el.textContent)).not.toContain("Free");
         }
         const silent = await month(reply(500, {}));
         await silent.advance(15_000);
-        expect(saying(silent, "running")).toEqual(["Runs are not known now"]);
+        expect(saying(silent, "now")).toEqual([NOT_KNOWN]);
       });
 
       test("a pause and its end ask for the runs again", async () => {
-        const page = await month(resting, resting, resting, resting, nobody());
+        const page = await month(resting, resting, resting, resting, free);
         const before = page.state.askedRuns.length;
         await page.advance(15_000);
         expect(page.state.askedRuns.length - before).toBe(1);
         await page.advance(10_000);
-        expect([page.state.askedRuns.length - before, saying(page, "running")]).toEqual([1, ["No run is going on"]]);
+        expect([page.state.askedRuns.length - before, saying(page, "now")]).toEqual([1, ["No run is going on"]]);
         await page.advance(5000);
         expect(page.state.askedRuns.length - before).toBe(2);
         await page.advance(60_000);
@@ -6260,24 +6320,179 @@ describe("the tabs", () => {
     });
 
     test("after a first request that failed, somebody who came is asked for once 15 seconds have passed", async () => {
-      const nobody = reply(200, full({ holders: { atMs: START_MS, list: [] } }));
       const page = telling({
-        summaries: [nobody, nobody, reply(200, full())],
+        summaries: [free, free, reply(200, full())],
         runs: (rangeS, count) => (count === 1 ? reply(500, {}) : runsReply(rangeS, [run("c:one")])),
       });
       await page.open();
       await page.advance(10_000);
-      expect([page.state.askedRuns.length, saying(page, "running")]).toEqual([1, ["Runs are not known now"]]);
+      const leads = () => rows(page, "head").map((el) => el.getAttribute("aria-label").split(". ").at(-1));
+      expect([page.state.askedRuns.length, leads()]).toEqual([1, ["Opens Services."]]);
       await page.advance(5000);
-      expect([page.state.askedRuns.length, rows(page, "run").length]).toEqual([2, 1]);
+      expect([page.state.askedRuns.length, leads()]).toEqual([2, ["Opens this run under Measuring."]]);
     });
 
-    test("a row that goes does not take the keyboard along", async () => {
-      const page = telling({ runs: (rangeS, count) => runsReply(rangeS, count === 1 ? [run("c:one")] : []) });
+    test("a head or a segment that goes does not take the keyboard along", async () => {
+      const page = telling({ summaries: [reply(200, full()), free] });
       await page.open();
-      rows(page, "run")[0].focus();
-      await page.advance(15_000);
+      rows(page, "head")[0].focus();
+      await page.advance(5000);
       expect(page.doc.activeElement).toBe(tabButton(page, "overview"));
+      const lane = telling({ runs: (rangeS, count) => runsReply(rangeS, count === 1 ? [run("c:one")] : []) });
+      await lane.open();
+      lane.lanes("run-segment")[0].focus();
+      await lane.advance(15_000);
+      expect(lane.doc.activeElement).toBe(tabButton(lane, "overview"));
+    });
+
+    describe("what ran on the cards", () => {
+      // Two on the first card one after the other, the second of them on both.
+      const two = [over("c:two", { ...other, cards: [0] }), run("c:one", { enginePort: 8000, cards: [0, 1] })];
+
+      test("a lane per card with a segment per run; a stretch that was not read lies over all of them", async () => {
+        const unknown = [{ fromS: NOW_S - 300, toS: NOW_S - 210 }];
+        const page = telling({ history: wholeRange, runs: (rangeS) => runsReply(rangeS, two, { unknown }) });
+        await page.open();
+        expect(page.lanes("run-track").map((el) => el.find("host-monitor-run-segment").length)).toEqual([2, 1]);
+        expect(page.lanes("run-label").map((el) => el.textContent)).toEqual(["vLLM · other-model", "vLLM · example-model", "vLLM · example-model"]);
+        expect(page.lanes("run-segment")[1].style.width).toBe("50%");
+        expect(page.lanes("run-gap").map((el) => el.style.width)).toEqual(["10%", "10%"]);
+        // Its key stands in the heading.
+        const [key] = page.lanes("runs-key");
+        expect([key.hidden, key.title]).toEqual([false, page.lanes("run-gap")[0].getAttribute("aria-label")]);
+        expect(page.lanes("run-edge").map((el) => el.textContent.length > 0)).toEqual([true, true]);
+        const read = telling();
+        await read.open();
+        expect(read.lanes("runs-key")[0].hidden).toBe(true);
+      });
+
+      test("a press on a segment opens the run at once, and the way back leads to that segment", async () => {
+        const page = telling({ runs: [run("c:one", { ref: "3f9a0c51d2e7", cards: [0, 1] })] });
+        await page.open();
+        const segment = page.lanes("run-segment")[1];
+        segment.focus();
+        await page.click(segment);
+        expect([page.one("view").dataset.tab, visible(page.one("detail")), page.one("detail-title").textContent]).toEqual(["overview", true, "vLLM · example-org/example-model"]);
+        page.view.goTo({ tab: "overview" });
+        await settle();
+        expect([visible(page.one("detail")), page.doc.activeElement === page.lanes("run-segment")[1]]).toEqual([false, true]);
+      });
+
+      test("from a server that sends no reference it leads to the run under Measuring", async () => {
+        const page = telling({ history: wholeRange, runs: two });
+        await page.open();
+        await page.click(page.lanes("run-segment")[0]);
+        expect([shown(page), page.doc.activeElement === page.all("run-segment")[0]]).toEqual(["measuring", true]);
+      });
+
+      test("the arrow keys go from segment to segment and from lane to lane; one of them is the stop for the Tab key", async () => {
+        const page = telling({ history: wholeRange, runs: two });
+        await page.open();
+        const segments = page.lanes("run-segment");
+        const stops = () => segments.map(({ tabIndex }) => tabIndex);
+        expect(stops()).toEqual([0, -1, -1]);
+        segments[0].focus();
+        for (const [key, to] of [["ArrowRight", 1], ["ArrowDown", 2], ["ArrowUp", 1], ["Home", 0]]) {
+          page.doc.activeElement.fire("keydown", { key });
+          expect([key, segments.indexOf(page.doc.activeElement), stops().indexOf(0)]).toEqual([key, to, to]);
+        }
+        // The band on Measuring keeps a stop of its own.
+        expect(page.all("run-segment").map(({ tabIndex }) => tabIndex)).toEqual([0, -1, -1]);
+      });
+
+      test("one cursor for the charts and the lanes", async () => {
+        const page = telling({ history: wholeRange, runs: [run("c:one", { enginePort: 8000, cards: [0, 1] })] });
+        await page.open();
+        const [line] = page.lanes("run-cursor");
+        const values = (series) => page.panel(series).find("host-monitor-legend-value").map((el) => el.textContent);
+        expect([line.hidden, values("overview.power"), values(ENGINE)]).toEqual([true, ["3 W"], ["3 tokens/s"]]);
+        for (const [from, others] of [["overview.power", ENGINE], [ENGINE, "overview.power"]]) {
+          page.chartOf(from).onCursor(NOW_S - 450, 1);
+          expect([from, line.hidden, line.style.left, page.one("time").textContent === "Values now"]).toEqual([from, false, "50%", false]);
+          expect(values(others)).toEqual([others === ENGINE ? "2 tokens/s" : "2 W"]);
+          page.chartOf(from).onCursor(null, null);
+          expect([from, line.hidden]).toEqual([from, true]);
+        }
+      });
+
+      test("they step back while the runs of another range are on their way, and wait where there were none", async () => {
+        let release;
+        const runs = (rangeS) => (rangeS === 900 ? runsReply(rangeS, two) : new Promise((resolve) => (release = resolve)));
+        const page = telling({ history: wholeRange, runs });
+        await page.open();
+        await page.click(page.rangeButton("1 h"));
+        expect([page.lanes("run-segment").length, page.one("view").dataset.waitingRuns]).toEqual([3, "true"]);
+        // The chart waits for them too: they name the engines that are gone.
+        expect(page.state.asked.length).toBe(1);
+        release(runsReply(3600, [run("c:one")]));
+        await settle();
+        expect([page.lanes("run-segment").length, page.one("view").dataset.waitingRuns, page.one("view").dataset.waiting]).toEqual([1, "false", "false"]);
+        expect(page.state.asked.slice(1)).toEqual([[3600, [TOTAL_POWER, "engine.8000.out"]]]);
+        const late = telling({ runs });
+        await late.open({ tab: "measuring" });
+        await late.click(late.rangeButton("1 h"));
+        await late.show("overview");
+        expect([lanesSay(late), late.lanes("run-lanes")[0].hidden]).toEqual([["Loading"], true]);
+      });
+    });
+
+    test("a model has one colour in the chart, in the legend, on the lanes, in the table, over its cards and on them", async () => {
+      const [EARLY, LATE] = ["var(--chart-gpu-0)", "var(--chart-gpu-1)"];
+      // Both on the first card and on one port, one after the other: neither says whose it is.
+      const early = over("c:two", { ...other, enginePort: 8000, cards: [0, 1] });
+      const t = [780, 660, 420, 60].map((ago) => NOW_S - ago);
+      const page = telling({
+        runs: [run("c:one", { enginePort: 8000 }), early],
+        history: (keys) => reply(200, { t, stepS: 60, series: keys.map((key) => ({ key, avg: [20, 30, 140, 150] })) }),
+      });
+      await page.open();
+      const drawn = page.chartOf(ENGINE).inputs.at(-1).series;
+      expect(drawn.map(({ label, color }) => [label, color])).toEqual([["vLLM · other-model", "--chart-gpu-0"], ["vLLM · example-model", "--chart-gpu-1"]]);
+      const samples = (el) => el.find("host-monitor-legend-sample").map(({ style }) => style.color);
+      expect(samples(page.panel(ENGINE))).toEqual([EARLY, LATE]);
+      expect(page.lanes("run-segment").map((el) => [el.textContent, el.style.color])).toEqual([
+        ["vLLM · other-model", EARLY], ["vLLM · example-model", LATE], ["vLLM · other-model", EARLY],
+      ]);
+      // The newest first.
+      expect(page.all("engine-run").map(samples)).toEqual([[LATE], [EARLY]]);
+      expect([samples(rows(page, "head")[0]), inside(rows(page, "card")[0], "fill").style.background]).toEqual([[LATE], LATE]);
+      // The band on Measuring keeps the colours of the cards.
+      expect(page.all("run-segment").map((el) => el.style.color)).toEqual([undefined, undefined, undefined]);
+      expect(page.all("run-track")[1].style.color).toBe("var(--chart-gpu-1)");
+    });
+
+    test("it asks for the engines' lines and the power of all cards in one request, whatever is chosen for the cards", async () => {
+      const many = range(20, (i) => ({ ...engine, holderId: `c:${i}`, port: 8000 + i }));
+      const page = telling({ summaries: [reply(200, full({ engines: many }))] });
+      await page.open();
+      expect(page.state.asked.map(([, keys]) => [keys.length, keys[0]])).toEqual([[16, TOTAL_POWER]]);
+      const one = telling();
+      await one.open({ tab: "cards" });
+      await one.click(one.all("tile")[1]);
+      await one.show("overview");
+      expect(one.state.asked.at(-1)).toEqual([900, [TOTAL_POWER, "engine.8000.out"]]);
+      expect(one.chartOf("overview.power").inputs.at(-1).series.map(({ key }) => key)).toEqual([TOTAL_POWER]);
+      // A server that reads no engine has the power alone.
+      const none = telling({ summaries: [reply(200, full({ engines: null }))] });
+      await none.open();
+      expect([none.state.asked, visible(none.one("engine-panels")), visible(none.one("engine-runs"))]).toEqual([[[900, [TOTAL_POWER]]], false, false]);
+    });
+
+    test("an enlarged chart has the room for itself, and gives it back", async () => {
+      const page = telling({ runs: [run("c:one", { enginePort: 8000 })] });
+      await page.open();
+      const parts = () => tabPanel(page, "overview").children.filter(visible);
+      const before = parts();
+      const enlarge = page.panel("overview.power").find("host-monitor-enlarge")[0];
+      await page.click(enlarge);
+      expect(parts()).toEqual([page.panel("overview.power")]);
+      // A reading that comes meanwhile brings nothing back.
+      await page.advance(5000);
+      expect(parts()).toEqual([page.panel("overview.power")]);
+      await page.click(enlarge);
+      expect([parts(), page.doc.activeElement === enlarge]).toEqual([before, true]);
+      await page.click(page.panel(ENGINE).find("host-monitor-enlarge")[0]);
+      expect(parts()).toEqual([page.one("engine-panels")]);
     });
 
     test("three of what needs a look, each to its place, then all of it", async () => {
@@ -6322,17 +6537,21 @@ describe("the tabs", () => {
     test("on a server without cards, or without an answer for runs, their sections are not there", async () => {
       const bare = telling({ summaries: [reply(200, full({ provider: "none", gpus: [], holders: null, engines: null }))] });
       await bare.open();
-      expect(["cards", "running", "look", "server"].map((name) => visible(section(bare, name)))).toEqual([false, false, true, true]);
+      expect(["now", "lanes", "look", "server"].map((name) => visible(section(bare, name)))).toEqual([false, false, true, true]);
+      expect([visible(bare.panel("overview.power")), bare.state.asked]).toEqual([false, []]);
       const older = telling({ runs: () => reply(404, {}) });
       await older.open();
-      expect(["cards", "running"].map((name) => visible(section(older, name)))).toEqual([true, false]);
+      expect(["now", "lanes"].map((name) => visible(section(older, name)))).toEqual([true, false]);
+      // Its charts do not need the runs.
+      expect([visible(older.panel("overview.power")), visible(older.panel(ENGINE))]).toEqual([true, true]);
     });
 
-    test("no chart, no table and no energy on it", async () => {
+    test("no list of earlier runs, no table of the holders and no energy on it", async () => {
       const page = telling();
       await page.open();
       const overview = tabPanel(page, "overview");
-      for (const name of ["chart", "panel", "holders-table", "earlier-table", "holder-setting"]) expect([name, overview.find("host-monitor-" + name)]).toEqual([name, []]);
+      for (const name of ["holders-table", "earlier-table", "holder-setting"]) expect([name, overview.find("host-monitor-" + name)]).toEqual([name, []]);
+      expect([overview.contains(page.panel("gpus.energy")), page.state.askedEnergy]).toEqual([false, []]);
     });
   });
 
@@ -6503,7 +6722,7 @@ describe("the details", () => {
       const page = telling();
       await page.open();
       expect([isOpen(page), sections(page)]).toEqual([false, []]);
-      await page.click(page.all("overview-run")[0]);
+      await page.click(page.all("overview-head")[0]);
       expect([isOpen(page), title(page), message(page)]).toEqual([true, "vLLM · example-org/example-model", ""]);
       expect(sections(page)).toEqual(RUN_SECTIONS);
       expect(page.one("detail-line").textContent).toBe("Seen by the Monitor; no record is known now");
@@ -7055,7 +7274,9 @@ describe("the details", () => {
       expect(page.state.spanSignals.map(({ aborted }) => aborted)).toEqual(range(12, (i) => i < 8));
       release(spanReply(keysOf(0), 60, 120));
       await settle();
-      const times = () => page.state.charts.flatMap(({ inputs }) => inputs.map(({ t: [first] }) => first));
+      // Of the details' charts: those of Overview have been in view, too.
+      const ofTabs = ({ el }) => page.all("panel").some((panel) => panel.contains(el));
+      const times = () => page.state.charts.filter((chart) => !ofTabs(chart)).flatMap(({ inputs }) => inputs.map(({ t: [first] }) => first));
       expect(new Set(times())).toEqual(new Set([FROM_S]));
       // What was given up counts as never sent: it is asked for anew.
       await goTo(page, ofRun(REF));
@@ -7275,7 +7496,7 @@ describe("the details", () => {
     test("from detail to detail, one step back each time", async () => {
       const page = telling();
       await page.open();
-      const [row] = page.all("overview-run");
+      const [row] = page.all("overview-head");
       await page.click(row);
       page.one("view").scrollTop = 70;
       await page.click(page.one("detail-card"));
@@ -7295,7 +7516,7 @@ describe("the details", () => {
     test("forward again from a run to its card: the heading gets the keyboard from the link that is gone", async () => {
       const page = telling();
       await page.open();
-      await page.click(page.all("overview-run")[0]);
+      await page.click(page.all("overview-head")[0]);
       await page.click(page.one("detail-card"));
       await goTo(page, ofRun(REF));
       expect(focusOn(page)).toBe("head card 0");
@@ -7447,16 +7668,17 @@ describe("the details", () => {
     test("Overview: a run that goes on, the last one that ended, and a card", async () => {
       const page = telling();
       await page.open();
-      const [row] = page.all("overview-run");
+      const [row] = page.all("overview-head");
       expect(row.getAttribute("aria-label")).toEndWith(". Opens this run.");
       await page.click(row);
       expect(opened(page)).toEqual([ofRun(REF), true]);
       await goTo(page, place());
       await page.click(page.all("overview-card")[1]);
       expect([opened(page), title(page)]).toEqual([[ofCard(1), true], "GPU 1"]);
-      const quiet = telling({ runs: [over("c:two")] });
+      const quiet = telling({ summaries: [reply(200, full({ holders: held() }))], runs: [over("c:two")] });
       await quiet.open();
-      await quiet.click(quiet.one("overview-run"));
+      expect(quiet.one("overview-last").getAttribute("aria-label")).toEndWith(". Opens this run.");
+      await quiet.click(quiet.one("overview-last"));
       expect(opened(quiet)).toEqual([ofRun(OTHER), true]);
     });
 
@@ -7655,8 +7877,8 @@ describe("the details", () => {
       const bare = (runs) => runs.map((each) => ({ ...each, ref: undefined }));
       const page = telling({ runs: bare(BOTH) });
       await page.open();
-      expect(page.one("overview-run").getAttribute("aria-label")).toEndWith(". Opens this run under Measuring.");
-      await page.click(page.one("overview-run"));
+      expect(page.one("overview-head").getAttribute("aria-label")).toEndWith(". Opens this run under Measuring.");
+      await page.click(page.one("overview-head"));
       expect([isOpen(page), page.state.places]).toEqual([false, [[place({ tab: "measuring" }), false]]]);
       expect(page.doc.activeElement.classList.contains("host-monitor-run-segment")).toBe(true);
       await page.click(page.all("run-segment").find((el) => el.title.includes("SGLang")));
@@ -7697,7 +7919,7 @@ describe("the details", () => {
     test("a run without a reference on a card that is not chosen: two steps, told as one", async () => {
       const page = telling({ runs: [{ ...BOTH[0], ref: undefined }] });
       await page.open({ place: place({ mode: 1 }) });
-      await page.click(page.one("overview-run"));
+      await page.click(page.one("overview-head"));
       expect(page.state.places).toEqual([[place({ tab: "measuring" }), false]]);
     });
 
@@ -8369,7 +8591,7 @@ describe("the details", () => {
       test("its link leads to what is read now, and the way back to the link", async () => {
         const page = withReads();
         await page.open();
-        await page.click(page.all("overview-run")[0]);
+        await page.click(page.all("overview-head")[0]);
         const [link] = inSection(page, "reads", "detail-link");
         expect([visible(link), link.textContent]).toEqual([true, "What the Monitor reads now"]);
         page.one("view").scrollTop = 300;
@@ -8616,7 +8838,7 @@ describe("the details", () => {
             await page.open();
             const [concern] = page.all("overview-concern");
             expect([concern.find("host-monitor-overview-text")[0].textContent, concern.getAttribute("aria-label")]).toEqual([sentence, `${sentence}. Opens Server.`]);
-            expect([server(), none("look"), none("running")]).toEqual([`1 thing on the server needed a look ${began}`, [], ["Runs are not known now"]]);
+            expect([server(), none("look"), none("now")]).toEqual([`1 thing on the server needed a look ${began}`, [], ["Who holds the cards is not known now"]]);
             expect([visible(page.one("line-look")), page.one("line-text").textContent]).toEqual([true, sentence]);
             await goTo(page, place({ tab: "events" }));
             expect([page.one("look-text").textContent, page.all("look-item").map((el) => el.textContent)]).toEqual([`1 thing needed a look ${began}`, [sentence]]);
@@ -8727,9 +8949,10 @@ describe("the details", () => {
           };
           const CARD_PANELS = [
             ["gpus.util", "GPU busy"], ["gpus.mem", "GPU memory"], ["gpus.temp", "Temperature"], ["gpus.power", "Power"], ["engines.out", "Tokens per second"],
+            ["overview.power", "Power, all cards"],
           ];
           const texts = (page, name) => page.all(name).map((el) => el.textContent);
-          const overviewBusy = (page) => page.all("overview-busy").map((el) => el.find("host-monitor-overview-value")[0].textContent);
+          const overviewBusy = (page) => texts(page, "overview-busy");
           for (const [causes, text, why] of [
             [BY_HOST, "Paused by the host", "not read while the host pauses"],
             [{ ...BY_HOST, ...BY_SWITCH }, "Paused by the host", "not read while the host pauses"],

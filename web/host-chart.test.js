@@ -278,6 +278,10 @@ describe("planChart", () => {
     expect(y.values(null, [0, 50, 100])).toEqual(["0 W", "50 W", "100 W"]);
     expect(y.size(null, ["1200000 W"])).toBeGreaterThan(y.size(null, ["1200 W"]));
     expect(y.size(null, null)).toBeGreaterThan(0);
+    // Charts that stand below each other can ask for the same least width.
+    const wide = planChart(input({ axisWidth: 72 })).options.axes[1];
+    expect([wide.size(null, ["0 W"]), wide.size(null, null)]).toEqual([72, 72]);
+    expect(wide.size(null, ["1200000000 W"])).toBeGreaterThan(72);
     for (const axis of [x, y]) {
       expect([axis.stroke, axis.grid.stroke]).toEqual(["#aaaaaa", "#333333"]);
     }

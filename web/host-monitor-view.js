@@ -25,6 +25,9 @@
 // are hidden. Beside the summary only what the shown tab needs is asked for. Which tabs
 // there are, where a part lives and the words of the line and of the first tab come from
 // web/host-monitor-tabs.js and web/host-monitor-overview.js.
+// Overview is one screen for what runs on which cards and what ran there
+// (docs/plans/2026-12-29-host-monitor-one-screen-design.md): beside the runs it asks for the
+// history of the engines' lines and of the power of all cards, in one request.
 //
 // A server whose summary has the field "slot" has a part "Reserved" first on Overview and
 // first on Measuring (docs/plans/2026-12-26-host-monitor-slot-design.md): who has reserved
@@ -477,9 +480,6 @@
       focusedRun: undefined,
       // The run whose segment in the band was pressed last, by key, or null.
       pressedRun: undefined,
-      // The segment that is the band's one stop for the Tab key: { index, key,
-      // left, width } of its lane, its run and its place; null before the first.
-      runStop: undefined,
       // Whether this server reads engines, as far as it has said.
       readsEngines: undefined,
       // The panels it has figures for beside the usual ones, and the filesystems of
@@ -682,7 +682,6 @@
       view.hoveredRun = null;
       view.focusedRun = null;
       view.pressedRun = null;
-      view.runStop = null;
       view.readsEngines = false;
       view.extras = [];
       view.volumes = [];
@@ -730,7 +729,10 @@
         extras: view.extras,
         volumes: view.volumes,
         groups: view.summary?.groups ? { panel: groupsPanel(), families: view.families } : null,
+        total: true,
       });
+    // The look of each model, the same wherever it is drawn on the tabs.
+    const looksNow = () => data.modelLooks(view.shownRuns(), view.summary);
     // Those of the shown tab's panels: only they are asked for.
     const keysHere = () => Object.entries(keysNow()).flatMap(([series, keys]) => (isHere(series) ? keys : []));
     // The lines that a later summary may bring.
@@ -1650,9 +1652,9 @@
         // The panel of the server's health while there is one.
         health: null,
         eventRows: new Map(),
-        lanes: new Map(),
-        // The lanes from top to bottom, and the keys of all earlier runs.
-        laneOrder: [],
+        // The run that the button "Last run ended" leads to, by its key, or null.
+        lastRunKey: null,
+        // The rows of the earlier runs, and the keys of all of them.
         earlierRows: new Map(),
         earlierKeys: [],
         runTexts: new Map(),
@@ -1686,13 +1688,12 @@
       view.ui.tileRow.tabIndex = -1;
       view.ui.gpuPanels = element("div", "gpu-panels");
       view.ui.gpuPanels.append(...data.PANELS.filter((panel) => !data.isServerPanel(panel)).map(view.buildPanel));
-      view.ui.enginePanels = element("div", "engine-panels");
       const parts = {
         overview: [buildEmpty("overview"), view.buildReserved("overview"), ...view.buildOverview()],
         // Who has reserved the cards is told also while there are no runs.
         measuring: [view.buildReserved("measuring"), buildEmpty("measuring"), view.buildRuns()],
         // What it says while nobody holds a card stands where the holders do.
-        services: [view.buildProduction(), buildEmpty("services"), view.buildHolders(), view.ui.enginePanels, view.buildEngineRuns()],
+        services: [view.buildProduction(), buildEmpty("services"), view.buildHolders()],
         cards: [view.ui.tileRow, view.ui.gpuPanels],
         server: [view.buildServer(), view.buildEnergy()],
         events: [buildEmpty("events"), view.buildLook(), view.buildEvents()],
@@ -1790,7 +1791,7 @@
       for (const [id, el] of view.ui.tabPanels) el.hidden = id !== view.tab || view.detail !== null;
       view.ui.detail.el.hidden = view.detail === null;
       view.ui.view.dataset.tab = view.tab;
-      view.ui.controls.hidden = view.tab === "overview" || view.detail !== null;
+      view.ui.controls.hidden = view.detail !== null;
       view.ui.mode.hidden = view.ui.view.dataset.cards === "none" || !MODE_TABS.includes(view.tab);
       view.ui.resolution.hidden = !asks().history;
       view.ui.time.hidden = !asks().history;
@@ -1817,11 +1818,11 @@
     // The keyboard was on held: when that is gone or hidden now, the shown tab gets it.
     function keepKeyboard(held) {
       if (!held || held === doc.body) return;
-      const { cards: rows, running, look } = view.ui.overview;
+      const { now: running, lanes, look } = view.ui.overview;
       const parts = [
         ...view.ui.tabPanels.values(), view.ui.detail.el, ...view.ui.tabButtons.values(), view.ui.controls, view.ui.mode,
         view.ui.lineReads, view.ui.lineCards, view.ui.lineLook, view.ui.lineMore,
-        rows.el, running.el, look.el, view.ui.moreGoing, view.ui.allConcerns,
+        running.el, view.ui.lastRun, lanes.el, look.el, view.ui.allConcerns,
       ];
       if (parts.some((part) => part.hidden && part.contains(held))) focusTab();
     }
@@ -1910,6 +1911,8 @@
       view.ui.gpuPanels.hidden = none || serverEnlarged;
       view.ui.server.hidden = view.enlarged !== null && !serverEnlarged;
       for (const [series, { el }] of view.ui.panels) el.hidden = view.enlarged !== null && view.enlarged !== series;
+      // It stands by itself on Overview, where no part around it goes with the cards.
+      if (cards().length === 0) view.ui.panels.get(data.TOTAL_POWER_PANEL.series).el.hidden = true;
       if (view.ui.health) {
         // A chart of it that is enlarged stands alone in it.
         const { el, title, factList, table, rows } = view.ui.health;
@@ -2456,7 +2459,7 @@
 
     // Those of this file that the parts call.
     share({
-      cards, groupsPanel, offered, asks, isHere, panelsHere, keysNow, askHistory, energyDue, askEnergy,
+      cards, groupsPanel, offered, asks, isHere, panelsHere, keysNow, looksNow, askHistory, energyDue, askEnergy,
       eventsHoldForMs, runsHoldForMs, runsTold, runsComing, oneRange, keepKeyboard, focusTab, drawEmpty,
       drawEmpties, openPlace, drawPlaces, focusRange, drawValues, drawControls, setMode, showTab,
       byPerson, askSpans, tellsReads, tellsRunReads, runReadsFor, askReadsWhenDue, askRunReads, openDetail,
