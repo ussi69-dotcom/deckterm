@@ -223,13 +223,16 @@ const personStatus = ({ disabled = true, source = "cloudflare_access" } = {}) =>
   roots: [],
 });
 
-// Runs with the account flag as it is after a page load, and leaves it so.
+// Runs with the account flag as it is after a page load, and leaves it so. What
+// a status answer said about Setup is taken back too: other test files run in
+// the same process.
 async function withFreshFlag(run) {
   AccessDenied.setCallerAccountOff(false);
   try {
     await run();
   } finally {
     AccessDenied.setCallerAccountOff(false);
+    AccessDenied.clearCallerMaySetup();
   }
 }
 
