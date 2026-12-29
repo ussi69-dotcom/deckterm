@@ -1709,6 +1709,20 @@ test("IDE diff tab: at a reload a tab whose side is not on the server's disk sta
       }
     }
   }
+  // The file on the disk of a working-tree diff: a deleted one is an empty side.
+  const refused = { error: "Forbidden path", reason: "no_matching_root" };
+  for (const [disk, stays] of [
+    [jsonAnswer(403, { ...refused, missing: true }), true],
+    [jsonAnswer(404, { error: "Cannot read file", reason: "not_found" }), true],
+    [jsonAnswer(403, refused), false],
+    [jsonAnswer(403, { ...refused, missing: "yes" }), false],
+    [jsonAnswer(403, null), false],
+  ]) {
+    expect([await disk.json(), await canReopen({ mode: "working" }, { HEAD: text }, disk)]).toEqual([
+      await disk.json(),
+      stays,
+    ]);
+  }
   const unread = jsonAnswer(409, { error: "Git show failed", message: NOT_HERE });
   expect(await canReopen({ mode: "conflict" }, { STAGE2: unread, STAGE3: unread })).toBe(true);
   // What the tab shows then is the test above.
