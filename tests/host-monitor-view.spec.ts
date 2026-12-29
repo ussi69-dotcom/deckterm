@@ -2224,7 +2224,7 @@ test.describe("the Monitor", () => {
       // Switched off, or not known any more: the part goes.
       groups = null;
       await expect(part).toHaveCount(0);
-      await expect(surface(page).locator(".host-monitor-panel")).toHaveCount(11);
+      await expect(surface(page).locator(".host-monitor-panel")).toHaveCount(12);
     });
 
     test("the server's health: the array, the table of temperatures and two charts side by side", async ({ page }) => {
@@ -3655,7 +3655,7 @@ test.describe("the Monitor", () => {
           title: "GPU 1",
           address: { monitor: "card", card: "1" },
           go: (page) => showTab(page, "Services"),
-          row: (page) => surface(page).locator(".host-monitor-holder").first().locator('[data-part="cards"]').getByRole("button", { name: /GPU 1/ }),
+          row: (page) => surface(page).locator(".host-monitor-holder").first().locator('[data-part="strip"]').getByRole("button", { name: /GPU 1/ }),
         },
       ];
       for (const { name, under, title, address, given, go, row } of WAYS) {
@@ -4606,7 +4606,7 @@ test.describe("the Monitor", () => {
         const holder = surface(page).locator(".host-monitor-holder").first();
         await expect(holder.locator('[data-part="who"]')).toHaveText("vLLM");
         await expect(holder.locator('[data-part="who"]').getByRole("button")).toHaveCount(0);
-        await holder.locator('[data-part="cards"]').getByRole("button", { name: /GPU 1/ }).click();
+        await holder.locator('[data-part="strip"]').getByRole("button", { name: /GPU 1/ }).click();
         await expectDetail(page, "Services", "GPU 1", { monitor: "card", card: "1", from: "services" });
         const recent = detail(page).getByRole("table", { name: "Recent runs", exact: true });
         await expect(recent.locator(".host-monitor-detail-row")).toHaveCount(1);
@@ -4754,7 +4754,7 @@ test.describe("the Monitor", () => {
       await openToolsSheet(page);
       await page.locator("#tools-sheet-monitor").tap();
       await showTab(page, "Server");
-      await expect(surface(page).locator(".host-monitor-panel")).toHaveCount(11);
+      await expect(surface(page).locator(".host-monitor-panel")).toHaveCount(12);
       const boxes = await surface(page)
         .locator(".host-monitor-extra-panels .host-monitor-panel")
         .evaluateAll((els) => els.map((el) => el.getBoundingClientRect()).map(({ top, right, bottom }) => ({ top, right, bottom })));
