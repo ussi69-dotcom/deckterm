@@ -2181,8 +2181,8 @@
     }
 
     // Shows the place that the page names; onPlace is called for it only when another one
-    // had to be taken.
-    function goTo({ tab, detail = null, rangeS = view.rangeS, mode = view.mode }, { focus = false } = {}) {
+    // had to be taken. A tab, a range or a choice of cards that it does not name stays.
+    function goTo({ tab = view.tab, detail = null, rangeS = view.rangeS, mode = view.mode }, { focus = false } = {}) {
       if (!view.ui) return;
       // Which cards and tabs there are is known with the first summary (takeSummary).
       const nextMode = view.summary === null || hasCard(mode) ? mode : "cards";
