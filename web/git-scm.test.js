@@ -1203,7 +1203,6 @@ function gitActionPanel() {
     },
     renderSyncState() {},
     renderBranches() {},
-    toggleBranches() {},
     showListedSelectionDiff() {},
   });
   return page;

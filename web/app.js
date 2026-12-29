@@ -4648,7 +4648,9 @@ class GitManager {
       this.showCommitStatus("");
       // Refresh everything
       await this.refresh();
-      this.toggleBranches(); // Hide branch list
+      // Hide the branch list, unless it is another folder's by now.
+      if ((this.state.cwd || this.currentCwd) === cwd)
+        this.panel.querySelector("#git-branches")?.classList.add("hidden");
       return { ok: true };
     } catch (err) {
       console.error("Switch branch error:", err);

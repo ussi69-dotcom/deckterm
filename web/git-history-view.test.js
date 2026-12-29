@@ -1345,3 +1345,49 @@ test("app.js: a refresh of the same folder does not stop the diff that is being 
   await settle();
   expect(shown()).toEqual(["a.txt (Working Tree)", "the patch"]);
 });
+
+test("app.js: a checkout closes the Branches list of its own folder only, and never opens one", async () => {
+  const refreshed = async ({ next }) => {
+    await next("/api/git/status", (r) => r.answer(statusOf("/x")));
+    await next("/api/git/log", (r) => r.answer({ commits: [] }));
+    await next("/api/git/stash", (r) => r.answer({ stashes: [] }));
+  };
+  for (const [name, whileRunning, closed] of [
+    ["the list is still open", async () => {}, true],
+    ["the person has closed it", async ({ host }) => host.toggleBranches(), true],
+    [
+      "the panel has moved, and shows the new folder's list",
+      async (panel) => {
+        panel.host.state.cwd = "/new";
+        void panel.host.refresh();
+        await panel.next("/api/git/status?cwd=%2Fnew", (r) => r.answer(statusOf("/new")));
+        await panel.next("/api/git/branches?cwd=%2Fnew", (r) => r.answer({ branches: ["main"], current: "main" }));
+        await panel.next("/api/git/log", (r) => r.answer({ commits: [] }));
+        await panel.next("/api/git/stash", (r) => r.answer({ stashes: [] }));
+      },
+      false,
+    ],
+    [
+      "the panel has moved, and the list is closed there",
+      async (panel) => {
+        panel.host.toggleBranches();
+        panel.host.state.cwd = "/new";
+        void panel.host.refresh();
+        await refreshed(panel);
+      },
+      true,
+    ],
+  ]) {
+    const panel = await panelWithBranches();
+    const { host, waiting, branchRows } = panel;
+    branchRows()[0].press();
+    const [checkout] = waiting.splice(0);
+    expect(checkout.url).toBe("/api/git/checkout");
+    await whileRunning(panel);
+    checkout.answer({ ok: true });
+    await settle();
+    await refreshed(panel);
+    const list = host.panel.querySelector("#git-branches");
+    expect([name, list.classList.contains("hidden"), waiting]).toEqual([name, closed, []]);
+  }
+});
