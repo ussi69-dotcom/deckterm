@@ -125,6 +125,7 @@
       writeNone(part, text);
       view.ui.lastRunKey = last?.id ?? null;
       view.ui.lastRun.hidden = last === null;
+      view.leadToRun(view.ui.lastRun, last && view.refOf(last.id));
       write(view.ui.lastRun, last?.text ?? "");
       if (last) view.ui.lastRun.setAttribute("aria-label", `${last.text}. ${opensRun(last.id)}`);
       part.list.style.setProperty("--columns", String(columns));
@@ -168,6 +169,7 @@
 
     function drawHeadOver(row, { run, count, name, beside, cards, title, token, sample, figures, since, lasted, spoken }) {
       row.run = run;
+      view.leadToRun(row.el, run === null ? null : view.refOf(run));
       row.el.style.setProperty("--count", String(count));
       row.sample.style.color = `var(${token})`;
       row.sample.style.background = sample;
@@ -185,6 +187,7 @@
     function buildCard(index) {
       const el = button("overview-card", "", () => view.openDetail({ kind: "card", index }, el));
       el.dataset.opens = `overview card ${index}`;
+      view.leadTo(el, { kind: "card", index });
       const row = { el, fill: element("span", "fill") };
       const track = element("span", "busy-bar");
       track.append(row.fill);

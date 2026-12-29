@@ -14,6 +14,7 @@
       // A tile is a button itself, so this one stands beside it.
       const more = button("tile-details", "Details", () => view.openDetail({ kind: "card", index }, more));
       more.dataset.opens = `tile ${index}`;
+      view.leadTo(more, { kind: "card", index });
       more.setAttribute("aria-label", `Details of GPU ${index}`);
       const place = element("div", "tile-place");
       place.append(el, more);

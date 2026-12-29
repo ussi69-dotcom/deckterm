@@ -345,6 +345,7 @@
       view.ui.runDetails.hidden = !leads;
       if (!leads) return;
       view.ui.runDetails.dataset.opens = `band ${pressed.key}`;
+      view.leadToRun(view.ui.runDetails, view.refOf(pressed.key));
       view.ui.runDetails.title = pressed.text;
       write(view.ui.runDetails, `Details of ${pressed.label}`);
     }
@@ -437,6 +438,7 @@
       });
       segments.forEach(({ key, left, width, row, state, before, label, text, token = null }, place) => {
         const { el, label: name } = entries[place];
+        view.leadToRun(el, view.refOf(key));
         if (token !== null) el.style.color = `var(${token})`;
         // The shortest run is still seen, also at the right edge.
         el.style.left = `min(${left}%, 100% - var(--run-least))`;
@@ -656,6 +658,7 @@
         const row = rows[place];
         write(row.open, run.started);
         row.open.title = run.text;
+        view.leadToRun(row.open, view.refOf(run.key));
         for (const part of ["label", "figure", "steady", "said"]) write(row[part], run[part]);
         row.label.hidden = !labels;
         row.said.hidden = run.said === "";

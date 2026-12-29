@@ -648,6 +648,7 @@ const showTab = async (page: Page, label: Tab) => {
 const detail = (page: Page) => surface(page).locator(".host-monitor-detail");
 const detailTitle = (page: Page) => detail(page).getByRole("heading", { level: 3 });
 const detailBack = (page: Page) => detail(page).getByRole("button", { name: "Back", exact: true });
+const detailClose = (page: Page) => detail(page).getByRole("button", { name: "Close", exact: true });
 const detailCards = (page: Page) => detail(page).locator(".host-monitor-detail-card");
 // The charts of a detail, each with its title, its lines and its legend.
 const detailCharts = (page: Page) => detail(page).locator(".host-monitor-detail-chart");
@@ -4143,6 +4144,193 @@ test.describe("the Monitor", () => {
         await expect(tabPanel(page, "Cards").locator(".host-monitor-panel canvas")).toHaveCount(4);
       });
 
+      test.describe("beside the tab's content in a wide window", () => {
+        const [WIDE_PX, NARROW_PX] = [1450, 1000];
+        const widen = (page: Page, width: number) =>
+          surfaceWindow(page).evaluate((el, px) => {
+            Object.assign((el as HTMLElement).style, { left: "20px", top: "60px", width: `${px}px`, height: "750px" });
+          }, width);
+        const openWide = async (page: Page, width = WIDE_PX) => {
+          lasting();
+          withOwnRuns();
+          await open(page);
+          await openMonitor(page);
+          await widen(page, width);
+          await expect(headsNow(page).first()).toHaveAccessibleName(/ Opens this run\.$/);
+        };
+        const expectBeside = async (page: Page, under: Tab, title: string, address: Record<string, string>) => {
+          await expect(detailTitle(page)).toHaveText(title);
+          await expect(tab(page, under)).toHaveAttribute("aria-selected", "true");
+          await expect(tabPanel(page, under)).toBeVisible();
+          await expect(surface(page).locator(".host-monitor-controls")).toBeVisible();
+          await expect.poll(() => addressOf(page)).toEqual(address);
+        };
+        const ofCard = (index: number, under = "overview") => ({ monitor: "card", card: String(index), from: under });
+        // Where the parts stand in the view, and how far each of them is scrolled.
+        const layout = (page: Page) =>
+          surface(page).evaluate((el) => {
+            const at = (selector: string) => el.querySelector(selector)!;
+            const box = (selector: string) => {
+              const { left, right, top, bottom } = at(selector).getBoundingClientRect();
+              return { left, right, top, bottom };
+            };
+            const [view, own] = [at(".host-monitor-view"), at(".host-monitor-detail")];
+            return {
+              view: box(".host-monitor-view"),
+              bar: box(".host-monitor-bar"),
+              content: box(".host-monitor-tabpanel:not([hidden])"),
+              detail: box(".host-monitor-detail"),
+              sideways: [view, own].map((each) => each.scrollWidth - each.clientWidth),
+              scrolled: [view, own].map(({ scrollTop }) => scrollTop),
+            };
+          });
+
+        // About the narrowest one that has room for both (the window's own border is not the
+        // Monitor's), and a usual one.
+        for (const width of [1110, WIDE_PX]) {
+          test(`side by side without an overlap in a window of ${width} pixels, and each scrolls by itself`, async ({ page }) => {
+            tellsSpans = true;
+            await openWide(page, width);
+            await headsNow(page).first().click();
+            await expectBeside(page, "Overview", RUN_TITLE, { monitor: "run", run: refFor("c:whole"), from: "overview" });
+            await expect(detailTitle(page)).toBeFocused();
+            await expect(detailCharts(page).locator("canvas").first()).toBeVisible();
+            const before = await layout(page);
+            expect(before.content.right).toBeLessThanOrEqual(before.detail.left);
+            expect(before.detail.right).toBeLessThanOrEqual(before.view.right + 1);
+            expect(before.detail.right - before.detail.left).toBeCloseTo(440, 0);
+            expect(Math.abs(before.detail.top - before.bar.bottom)).toBeLessThanOrEqual(1);
+            expect(before.detail.bottom).toBeLessThanOrEqual(before.view.bottom + 1);
+            expect(Math.max(...before.sideways)).toBeLessThan(2);
+            // Every chart is as wide as the place that it has now.
+            const charts = surface(page).locator(":is(.host-monitor-tabpanel:not([hidden]) .host-monitor-panel:not([hidden]), .host-monitor-detail) .host-monitor-chart");
+            await expect.poll(() =>
+              charts.evaluateAll((els) =>
+                els.filter((el) => Math.abs((el.querySelector("canvas")?.getBoundingClientRect().width ?? 0) - el.getBoundingClientRect().width) > 2).length,
+              ),
+            ).toBe(0);
+
+            await scrollToEnd(page);
+            const down = await layout(page);
+            expect(down.scrolled[0]).toBeGreaterThan(40);
+            expect([down.scrolled[1], Math.round(down.detail.top), Math.round(down.bar.top)]).toEqual([0, Math.round(before.detail.top), Math.round(before.bar.top)]);
+            await detail(page).evaluate((el) => {
+              el.scrollTop = el.scrollHeight;
+            });
+            const both = await layout(page);
+            expect(both.scrolled[1]).toBeGreaterThan(40);
+            expect([both.scrolled[0], Math.round(both.detail.top)]).toEqual([down.scrolled[0], Math.round(before.detail.top)]);
+          });
+        }
+
+        test("the tab goes on beside a detail: its requests, its cursor and its range", async ({ page }) => {
+          tellsSpans = true;
+          await openWide(page);
+          await showTab(page, "Cards");
+          await tileGroup(page).getByRole("button", { name: "Details of GPU 2", exact: true }).click();
+          await expectBeside(page, "Cards", "GPU 2", ofCard(2, "cards"));
+          await detail(page).getByRole("table", { name: "Recent runs", exact: true }).getByRole("button").first().click();
+          await expect(detailTitle(page)).toHaveText(RUN_TITLE);
+          await expect(detailCharts(page).locator("canvas")).toHaveCount(4);
+          const before = asked.length;
+          await expect.poll(() => asked.length).toBeGreaterThan(before + 2);
+
+          // The tab's cursor goes over its own charts and over none of the detail's.
+          const times = detailCharts(page).locator(".host-monitor-detail-chart-time");
+          await panel(page, "gpus.util").locator(".u-over").hover();
+          await expect(surface(page).locator(".host-monitor-view")).toHaveAttribute("data-cursor", "true");
+          await expect(times).toHaveText(["", "", "", ""]);
+          await page.mouse.move(0, 0);
+          await chooseRange(page, "1 h");
+          await expect.poll(() => asked.at(-1)?.rangeS).toBe(3600);
+          await expectBeside(page, "Cards", RUN_TITLE, { monitor: "run", run: refFor("c:second"), from: "cards", range: "3600" });
+          // One step back keeps the range that was chosen beside it.
+          await detailBack(page).click();
+          await expectBeside(page, "Cards", "GPU 2", { ...ofCard(2, "cards"), range: "3600" });
+        });
+
+        test("another card pressed in the tab is shown in the same place, and the browser's Back closes it at once", async ({ page }) => {
+          await openWide(page);
+          const [first, second] = [cardsNow(page).nth(1), cardsNow(page).nth(2)];
+          await first.click();
+          await expectBeside(page, "Overview", "GPU 1", ofCard(1));
+          await expect(first).toHaveAttribute("aria-current", "true");
+          await second.click();
+          await expectBeside(page, "Overview", "GPU 2", ofCard(2));
+          await expect(detailTitle(page)).toBeFocused();
+          await expect(first).toHaveAttribute("aria-current", "false");
+          await expect(second).toHaveAttribute("aria-current", "true");
+          expect(await second.evaluate((el) => getComputedStyle(el).boxShadow)).toContain("inset");
+          await expect(detailBack(page)).toBeHidden();
+          await page.goBack();
+          await expect(detail(page)).toBeHidden();
+          await expect(second).toBeFocused();
+          await expect.poll(() => addressOf(page)).toEqual({ monitor: "overview" });
+        });
+
+        test("Close and Escape close it and give the keyboard back to the row, and Escape an enlarged chart first", async ({ page }) => {
+          await openWide(page);
+          const row = cardsNow(page).nth(2);
+          for (const leave of [() => detailClose(page).click(), () => page.keyboard.press("Escape")]) {
+            await row.press("Enter");
+            await expectBeside(page, "Overview", "GPU 2", ofCard(2));
+            await expect(detailTitle(page)).toBeFocused();
+            await leave();
+            await expect(detail(page)).toBeHidden();
+            await expect(row).toBeFocused();
+            await expect.poll(() => addressOf(page)).toEqual({ monitor: "overview" });
+          }
+          await row.click();
+          await expectBeside(page, "Overview", "GPU 2", ofCard(2));
+          await panel(page, "overview.power").getByRole("button", { name: "Enlarge Power, all cards", exact: true }).click();
+          await expect(row).toBeHidden();
+          await expect(detailTitle(page)).toBeVisible();
+          await page.keyboard.press("Escape");
+          await expect(row).toBeVisible();
+          await expect(detailTitle(page)).toHaveText("GPU 2");
+          await page.keyboard.press("Escape");
+          await expect(detail(page)).toBeHidden();
+          await expect(surfaceWindow(page)).toBeVisible();
+        });
+
+        test("it stays open on a tab with runs and cards, and the tab stays when it is closed there; Server closes it", async ({ page }) => {
+          await openWide(page);
+          await cardsNow(page).nth(2).click();
+          await showTab(page, "Measuring");
+          await expectBeside(page, "Measuring", "GPU 2", ofCard(2, "measuring"));
+          await detailClose(page).click();
+          await expect(detail(page)).toBeHidden();
+          await expectTab(page, "Measuring");
+          await expect.poll(() => addressOf(page)).toEqual({ monitor: "measuring" });
+          await showTab(page, "Overview");
+          await cardsNow(page).nth(2).click();
+          await expectBeside(page, "Overview", "GPU 2", ofCard(2));
+          await showTab(page, "Server");
+          await expect(detail(page)).toBeHidden();
+          await expect.poll(() => addressOf(page)).toEqual({ monitor: "server" });
+        });
+
+        test("the window made narrower and wider again: the detail stays, and the tab under it stops and goes on asking", async ({ page }) => {
+          await openWide(page);
+          await showTab(page, "Cards");
+          await tileGroup(page).getByRole("button", { name: "Details of GPU 2", exact: true }).click();
+          await expectBeside(page, "Cards", "GPU 2", ofCard(2, "cards"));
+          await widen(page, NARROW_PX);
+          await expect(tabPanel(page, "Cards")).toHaveJSProperty("hidden", true);
+          await expect(detailTitle(page)).toHaveText("GPU 2");
+          await expect(detailBack(page)).toBeVisible();
+          await expect(detailClose(page)).toBeHidden();
+          await page.waitForTimeout(INTERVAL_MS);
+          const before = asked.length;
+          await summariesLater(4);
+          expect(asked.length).toBe(before);
+          await widen(page, WIDE_PX);
+          await expectBeside(page, "Cards", "GPU 2", ofCard(2, "cards"));
+          await expect.poll(() => asked.length).toBeGreaterThan(before + 1);
+          await expect(panel(page, "gpus.util").locator("canvas")).toBeVisible();
+        });
+      });
+
       test.describe("what the Monitor reads", () => {
         const COLUMNS = ["What", "How often", "State", "Last", "Times", "Failed", "Time taken"];
         const tableOf = (page: Page, name: string) => detail(page).getByRole("table", { name, exact: true });
@@ -4945,6 +5133,23 @@ test.describe("the Monitor", () => {
         await expectTab(page, "Overview");
         await expect(row).toBeFocused();
       }
+    });
+
+    test("a detail takes the place of the tab on a screen of 390 pixels, with Back alone", async ({ page }) => {
+      lasting();
+      await open(page);
+      await openMonitor(page);
+      const row = cardsNow(page).nth(2);
+      await row.tap();
+      await expectDetail(page, "Overview", "GPU 2", { monitor: "card", card: "2", from: "overview" });
+      await expect(detailClose(page)).toBeHidden();
+      await page.waitForTimeout(INTERVAL_MS);
+      const before = asked.length;
+      await summariesLater(4);
+      expect(asked.length).toBe(before);
+      await detailBack(page).tap();
+      await expectTab(page, "Overview");
+      await expect(row).toBeFocused();
     });
 
     test("a run's charts stand one below the other inside a sheet of 320 pixels, and go with the detail", async ({ page }) => {

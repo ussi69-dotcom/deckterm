@@ -11586,7 +11586,7 @@ class TerminalManager {
       },
       onPlace: (place, { added = false } = {}) =>
         this.writeMonitorAddress(place, { added }),
-      onBack: () => this.leaveMonitorDetail(),
+      onBack: (how) => this.leaveMonitorDetail(how),
     };
     try {
       return create(options);
@@ -11606,19 +11606,28 @@ class TerminalManager {
   // Writes what the Monitor shows into the page's query, or with null that it
   // is closed; every other parameter stays. added: as a new entry in the
   // browser's history, so that Back returns from it. That entry's state says
-  // that the page made it: only then is there surely a step to go back. When the
+  // that the page made it: only then is there surely a step to go back. For a
+  // detail that was opened out of another one it also says how many steps back
+  // the last entry without a detail is; 0: there is none. When the
   // browser refuses to add it, the view goes back to what the current one says.
   writeMonitorAddress(place, { added = false } = {}) {
     const address = window.HostMonitorDetail;
     if (!address) return;
+    const outOfDetail = Boolean(this.monitorPlace?.detail);
     const search = address.writeAddress(location.search, place);
     // Kept after a close too: the next opening shows the same tab.
     if (place) this.monitorPlace = address.parseAddress(search);
     if (search === location.search) return;
     const url = `${location.pathname}${search}${location.hash}`;
     try {
-      if (added) history.pushState({ monitorAdded: true }, "", url);
-      else history.replaceState(history.state, "", url);
+      if (added) {
+        const state = { monitorAdded: true };
+        if (outOfDetail) {
+          const steps = this.monitorSteps();
+          state.monitorSteps = steps === 0 ? 0 : steps + 1;
+        }
+        history.pushState(state, "", url);
+      } else history.replaceState(history.state, "", url);
     } catch {
       // Keep going: a browser may refuse many changes in a short time. But a
       // detail without an entry of its own must not stand there: Back would
@@ -11639,15 +11648,26 @@ class TerminalManager {
     return { ...last, tab, detail: home === null ? last.detail : null };
   }
 
-  // "Back" or Escape in a detail. One step in the browser where the page made
-  // the entry; popstate then shows the place. Else, as with an address opened
-  // from outside, the tab under the detail takes over the entry.
-  leaveMonitorDetail() {
+  // How many steps back in the browser the last entry without a detail is, by
+  // the shown one; 0: the page did not make them all.
+  monitorSteps() {
+    const { monitorAdded, monitorSteps = 1 } = history.state ?? {};
+    return monitorAdded === true ? monitorSteps : 0;
+  }
+
+  // "Back", "Close" or Escape in a detail. One step in the browser where the
+  // page made the entry, and as many as there are details with closes; popstate
+  // then shows the place. Else, as with an address opened from outside, the tab
+  // under the detail takes over the entry. keeps: the entry that is shown then
+  // gets the tab, the range and the choice of cards of now.
+  leaveMonitorDetail({ closes = false, keeps = false } = {}) {
     // A second press before the browser has gone back would leave the page.
     if (this.monitorGoesBack) return;
-    if (history.state?.monitorAdded === true) {
+    if (closes ? this.monitorSteps() > 0 : history.state?.monitorAdded === true) {
       this.monitorGoesBack = true;
-      history.back();
+      this.monitorKeeps = keeps;
+      if (closes) history.go(-this.monitorSteps());
+      else history.back();
       return;
     }
     this.writeMonitorAddress({ ...this.monitorPlace, detail: null });
@@ -11656,17 +11676,24 @@ class TerminalManager {
 
   // The browser went back or forward. That never opens a closed Monitor, and
   // an address without a place leaves an open one on its tab: the entry gets
-  // that place, or a reload of it would close the Monitor.
+  // that place, or a reload of it would close the Monitor. What could be changed
+  // beside the detail that was left by its own button stays (leaveMonitorDetail).
   followMonitorAddress() {
     this.monitorGoesBack = false;
+    const kept = this.monitorKeeps;
+    this.monitorKeeps = false;
     const panel = this.getMonitorPanel();
     if (!panel || panel.classList.contains("hidden")) {
       this.writeMonitorAddress(null);
       return;
     }
     const place = window.HostMonitorDetail?.parseAddress(location.search);
-    if (place) this.monitorPlace = place;
-    else this.writeMonitorAddress({ ...this.monitorPlace, detail: null });
+    if (place && !kept) this.monitorPlace = place;
+    else
+      this.writeMonitorAddress({
+        ...this.monitorPlace,
+        detail: place?.detail ?? null,
+      });
     this.monitorView?.goTo(this.monitorPlace);
   }
 
@@ -11749,6 +11776,7 @@ class TerminalManager {
     this.monitorResizeObserver?.disconnect();
     this.monitorView?.close();
     this.monitorGoesBack = false;
+    this.monitorKeeps = false;
     this.writeMonitorAddress(null);
     panel.classList.add("hidden");
     panel.setAttribute("aria-hidden", "true");

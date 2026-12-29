@@ -1299,7 +1299,8 @@ describe("the strip on a page", () => {
 });
 
 // The address and the history of one browser tab, as far as the page uses them. back()
-// is only noted: a browser goes later, and tells the page then; here that is go().
+// and go() of its history are only noted: a browser goes later, and tells the page then; here
+// that is go() of the browser.
 function fakeBrowser(url, state = null) {
   const entries = [{ url, state }];
   const browser = { entries, at: 0, calls: [], listeners: {}, refuses: false };
@@ -1335,6 +1336,7 @@ function fakeBrowser(url, state = null) {
       entries[browser.at] = entry;
     }),
     back: () => browser.calls.push(["back"]),
+    go: (steps) => browser.calls.push(["go", steps]),
   };
   browser.go = (steps) => {
     browser.at += steps;
@@ -1430,6 +1432,7 @@ describe("the Monitor's window and sheet", () => {
           "closeMonitorPanel",
           "writeMonitorAddress",
           "monitorPlaceFor",
+          "monitorSteps",
           "leaveMonitorDetail",
           "followMonitorAddress",
           "openMonitorFromAddress",
@@ -1689,6 +1692,54 @@ describe("the Monitor's window and sheet", () => {
       // Nothing was written on the way.
       expect(browser.calls).toEqual([["back"], ["back"]]);
       expect(browser.entries.map(({ url }) => url)).toEqual(["/?monitor=measuring&range=3600", RUN_URL, CARD_URL]);
+    });
+
+    test("\"Close\" leaves every detail in one step, and the entry it ends on says what is shown", async () => {
+      const { log, page, browser } = await openPage();
+      page.options.onPlace(aRun, { added: true });
+      page.options.onPlace(aCard, { added: true });
+      expect(browser.entries.map(({ state }) => state)).toEqual([null, { monitorAdded: true }, { monitorAdded: true, monitorSteps: 2 }]);
+      // Beside the detail the tab and the range could be changed.
+      page.options.onPlace({ ...aCard, tab: "cards", rangeS: 86_400 }, { added: false });
+      browser.calls.length = 0;
+      page.options.onBack({ closes: true, keeps: true });
+      page.options.onBack({ closes: true, keeps: true });
+      expect([browser.calls, log]).toEqual([[["go", -2]], []]);
+      browser.go(-2);
+      expect(log).toEqual([["view goes to", place({ tab: "cards", rangeS: 86_400 })]]);
+      expect(browser.calls.slice(1)).toEqual([["replace", "/?monitor=cards&range=86400"]]);
+      expect([browser.at, browser.entries.length]).toEqual([0, 3]);
+      // Going forward and back in the browser itself follows the entries as they are.
+      browser.go(1);
+      expect(log.at(-1)).toEqual(["view goes to", aRun]);
+      browser.go(-1);
+      expect(log.at(-1)).toEqual(["view goes to", place({ tab: "cards", rangeS: 86_400 })]);
+      expect(browser.calls).toHaveLength(2);
+    });
+
+    test("one step back to the detail before keeps the tab and the range of now as well", async () => {
+      const { log, page, browser } = await openPage();
+      page.options.onPlace(aRun, { added: true });
+      page.options.onPlace(aCard, { added: true });
+      page.options.onPlace({ ...aCard, rangeS: 86_400 }, { added: false });
+      browser.calls.length = 0;
+      page.options.onBack({ closes: false, keeps: true });
+      expect(browser.calls).toEqual([["back"]]);
+      browser.go(-1);
+      expect(log).toEqual([["view goes to", { ...aRun, rangeS: 86_400 }]]);
+      expect(browser.location.search).toContain("range=86400");
+      expect(browser.history.state).toEqual({ monitorAdded: true });
+    });
+
+    test("\"Close\" in a detail behind which there is only one from outside shows the tab, in the same entry", async () => {
+      const { log, page, browser } = await start(RUN_URL);
+      page.options.onPlace(aCard, { added: true });
+      expect(browser.history.state).toEqual({ monitorAdded: true, monitorSteps: 0 });
+      log.length = 0;
+      browser.calls.length = 0;
+      page.options.onBack({ closes: true, keeps: true });
+      expect(browser.calls).toEqual([["replace", "/?monitor=measuring&range=3600"]]);
+      expect(log).toEqual([["view goes to", place({ tab: "measuring", rangeS: 3600 })]]);
     });
 
     test("Back in a detail that was opened from outside shows the tab under it", async () => {
