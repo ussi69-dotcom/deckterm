@@ -56,7 +56,7 @@
 //       never under a minute, the shortest step of a span's answer.
 //       When to ask is said by askDue(). None when there is nothing to ask for, or no more.
 //     charts: [{ id, ask, series, title, sentence, sync, keys, mode, state, text, stale,
-//       history, summary, runs, limits }], none while empty is said.
+//       history, summary, runs, looks, limits }], none while empty is said.
 //       id: "busy", "mem", "power", "temp" or "tokens". ask: the id of its request.
 //       series, title, sentence: those of its panel, data.panelForSeries(series); only the
 //         tokens have a sentence of their own, as they are what a port answered.
@@ -68,6 +68,8 @@
 //         that is still kept. When every chart is "nothing", empty says it for all of them.
 //         A chart that is drawn from later than asked for, as what is older is no longer kept,
 //         has that in the notes.
+//       looks: the look of every model of the shown runs (data.modelLooks) for a run's chart, by
+//         which its line has the colour that the model has on the tabs; undefined for a card's.
 //       stale: "", or that the answer behind the chart is an older one and until when it
 //         reaches: the newest request failed, or the run ended and the answer until its end
 //         is not here yet. The older answer stays drawn. The notes say it where there are
@@ -613,14 +615,14 @@
   }
 
   // cards: those of this chart. summary: with these cards only. clock: clockOf().
-  function chartOf({ id, series, sentence = null }, keys, ask, { cards, summary, runs, history, clock }) {
+  function chartOf({ id, series, sentence = null }, keys, ask, { cards, summary, runs, looks, history, clock }) {
     const panel = data.panelForSeries(series);
     const last = history.get(ask.id);
     return {
       id, ask: ask.id, series, title: panel.title, sentence: sentence ?? panel.sentence, sync: SYNC_KEY, keys, mode: "cards",
       ...chartState(last, keys, clock),
       stale: staleText(last, ask, clock),
-      summary, runs, limits: limitsNow(panel, summary, cards),
+      summary, runs, looks, limits: limitsNow(panel, summary, cards),
     };
   }
 
@@ -670,7 +672,9 @@
     return { fromS: minuteOf(run.firstSeenS), toS: minuteOf(Math.max(lastS, run.firstSeenS)) + MINUTE_S, final: !going };
   }
 
-  function runTimeSection({ run, times, only, range }, { summary, history, spansIgnored }) {
+  // looks: those of the models of the shown runs (data.modelLooks), so that a model has the
+  // colour here that it has on the tabs.
+  function runTimeSection({ run, times, only, range }, { summary, history, spansIgnored, looks }) {
     const heading = "Over its time";
     if (history === null) return section("time", heading, { empty: NO_CHARTS });
     if (only) return timeSection(heading, { empty: NO_CHARTS_OF_RECORD });
@@ -686,7 +690,7 @@
     const shown = own && span.final ? { ...own, holders: null, engines: null } : own;
     const asks = drawn.map(({ series }) => askOf(keys[series], span, summary));
     const clock = clockOf(range, summary);
-    const charts = drawn.map((chart, place) => chartOf(chart, keys[chart.series], asks[place], { cards, summary: shown, runs, history, clock }));
+    const charts = drawn.map((chart, place) => chartOf(chart, keys[chart.series], asks[place], { cards, summary: shown, runs, looks, history, clock }));
     const left = run.cards.length - cards.length;
     const notes = left > 0 ? [`${left} of its ${run.cards.length} cards ${left === 1 ? "is" : "are"} not drawn: a chart has at most ${cards.length}.`] : [];
     return askedSection(heading, { asks, charts, span, history, spansIgnored, old: NO_CHARTS, clock, notes, ofSteps: [WHOLE_STEPS] });
@@ -774,7 +778,7 @@
         variedSection(told),
         againstSection({ ...told, runs, range, figure, references }),
         cardsSection(told),
-        runTimeSection(told, { summary, history, spansIgnored }),
+        runTimeSection(told, { summary, history, spansIgnored, looks: data.modelLooks(runs, summary) }),
         ...(readsTold ? [readsTold] : []),
       ],
     };

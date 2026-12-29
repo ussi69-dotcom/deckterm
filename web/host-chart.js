@@ -20,6 +20,7 @@
   const LONE_SAMPLE_S = 30;
   const DAY_S = 86400;
   const FONT_PX = 12;
+  const AXIS_PX = 40;
   const FALLBACK_FAMILY = "system-ui, sans-serif";
   const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
@@ -147,9 +148,10 @@
   // Everything the library is given for one chart: { options, data }. The
   // edges of the bands come before the lines, so no band covers a line.
   //   fontFamily, pixelRatio: optional, for the canvas.
+  //   axisWidth: optional, the least width of the vertical axis with its labels.
   function planChart(input) {
     const { width, height, t, series, format, colors } = input;
-    const { syncKey = null, highlight = null, fontFamily = FALLBACK_FAMILY, pixelRatio = 1 } = input;
+    const { syncKey = null, highlight = null, fontFamily = FALLBACK_FAMILY, pixelRatio = 1, axisWidth = AXIS_PX } = input;
     const limits = (input.limits || []).filter(({ value }) => known(value));
     // A line of another chart may be the highlighted one: nothing is dimmed.
     const highlighted = series.some(({ key }) => key === highlight) ? highlight : null;
@@ -198,7 +200,7 @@
         {
           ...axis,
           space: 28,
-          size: (_plot, labels) => Math.max(40, 14 + 7 * Math.max(0, ...(labels || []).map((label) => label.length))),
+          size: (_plot, labels) => Math.max(axisWidth, 14 + 7 * Math.max(0, ...(labels || []).map((label) => label.length))),
           values: (_plot, values) => values.map((value) => String(format(value))),
         },
       ],

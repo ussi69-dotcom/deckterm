@@ -1,5 +1,7 @@
 # Host monitor, slice 15: a line on top, six tabs and an overview: design
 
+Overview, and where the engines' chart stands, changed with [2026-12-29-host-monitor-one-screen-design.md](2026-12-29-host-monitor-one-screen-design.md).
+
 Date: 24 December 2026. Builds on the Monitor's view ([2026-12-22-host-monitor-view-design.md](2026-12-22-host-monitor-view-design.md))
 and on every part that was added to it since: the holders, the runs and their comparison, the engines, the energy, the disks, who uses
 the server, what needs a look, and the server's health.
