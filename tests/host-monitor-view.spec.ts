@@ -900,8 +900,26 @@ test.describe("the Monitor", () => {
     );
   });
 
-  // query: what the address of the page has when it is loaded.
-  const open = async (page: Page, query = "") => {
+  // The examples are about a quarter of an hour. Before any code of the page runs, that is made
+  // the range which the Monitor opens with and leaves out of the address, in place of six hours.
+  const usualRange = (page: Page, usualS: number) =>
+    page.addInitScript((seconds) => {
+      type Data = { RANGES: { seconds: number; initial?: boolean }[] };
+      let data: Data | undefined;
+      Object.defineProperty(window, "HostMonitorData", {
+        configurable: true,
+        get: () => data,
+        set: (own: Data) => {
+          for (const range of own.RANGES) range.initial = range.seconds === seconds;
+          data = own;
+        },
+      });
+    }, usualS);
+
+  // query: what the address of the page has when it is loaded. usualS: see usualRange(); null:
+  // the page as it is.
+  const open = async (page: Page, query = "", usualS: number | null = 900) => {
+    if (usualS !== null) await usualRange(page, usualS);
     await resetAppState(page, query ? new URL(query, BASE_URL).toString() : BASE_URL);
     await waitForTerminal(page);
     await expect.poll(() => summaries).toBeGreaterThan(0);
@@ -1102,6 +1120,20 @@ test.describe("the Monitor", () => {
       await expect(panel(page, "gpus.temp")).toHaveClass(/is-called/);
       await expect(surfaceWindow(page)).toHaveCount(1);
       await expect(surface(page).locator(".host-monitor-panel")).toHaveCount(9);
+    });
+
+    test("it opens with the last six hours, which the address leaves out; another range is written there", async ({ page }) => {
+      runs = exampleRuns;
+      await open(page, "", null);
+      await openMonitor(page);
+      const chosen = (name: string) => surface(page).getByRole("radio", { name, exact: true });
+      await expect(chosen("6 h")).toHaveAttribute("aria-checked", "true");
+      await expect.poll(() => askedRuns).toEqual([21_600]);
+      await expect.poll(() => new Set(asked.map(({ rangeS }) => rangeS))).toEqual(new Set([21_600]));
+      await expect.poll(() => addressOf(page)).toEqual({ monitor: "overview" });
+      await chosen("15 min").click();
+      await expect.poll(() => addressOf(page)).toEqual({ monitor: "overview", range: "900" });
+      await expect.poll(() => asked.at(-1)?.rangeS).toBe(900);
     });
 
     test("another range asks the history for that range", async ({ page }) => {

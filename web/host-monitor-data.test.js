@@ -148,7 +148,7 @@ const heldSummary = (cause, { quietState = "on", ...overrides } = {}) => {
 };
 
 describe("ranges", () => {
-  test("seven ranges from five minutes to thirty days, 15 minutes first shown", () => {
+  test("seven ranges from five minutes to thirty days, 6 hours first shown", () => {
     expect(RANGES.map(({ label, seconds }) => [label, seconds])).toEqual([
       ["5 min", 300],
       ["15 min", 900],
@@ -158,7 +158,7 @@ describe("ranges", () => {
       ["7 d", 604800],
       ["30 d", 2592000],
     ]);
-    expect(RANGES.filter((range) => range.initial).map((range) => range.seconds)).toEqual([900]);
+    expect(RANGES.filter((range) => range.initial).map((range) => range.seconds)).toEqual([21_600]);
   });
 
   // The rule of query() in backend/services/host-monitor-store.ts: samples up
