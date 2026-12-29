@@ -199,11 +199,11 @@ describe("the list", () => {
   test("nothing defined: the one sentence", () => {
     expect(view(answer([]))).toEqual({
       state: "none", line: "", muted: false, rows: [],
-      sentence: "Nothing is defined to run here yet: the host's operator keeps the list of services, and it is empty. What holds the cards now stands below.",
+      sentence: "Nothing is defined to run here yet: the host's operator keeps the list of services, and it is empty. What runs on the cards now stands above.",
     });
   });
 
-  test("nothing defined on a server without cards: no word of holders that do not stand there", () => {
+  test("nothing defined on a server without cards: no word of cards that do not stand there", () => {
     const view = clean(listView(answer([]), { nowMs: NOW, summary: { ...paused(), provider: "none" } }));
     expect([view.state, view.sentence]).toEqual([
       "none", "Nothing is defined to run here yet: the host's operator keeps the list of services, and it is empty.",
@@ -399,7 +399,7 @@ describe("the detail of a service", () => {
 
   describe("what needs a look", () => {
     const WHILE = "While a measurement is on, the host refuses both.";
-    const TO_DO = "Start it under Services, or stop it there to leave it off";
+    const TO_DO = "Start it under Defined services, or stop it there to leave it off";
     const notes = (own, overrides) => notesOf(sectionOf(detail(own, {}, overrides), "service-state"));
 
     test("each of its sentences, with the reason", () => {
@@ -1070,7 +1070,7 @@ test("the notice once the detail was left: what became of the press, and the way
 });
 
 test("the sentence of the watch: the reason decides whether it ended or failed", () => {
-  const TO_DO = "Start it under Services, or stop it there to leave it off";
+  const TO_DO = "Start it under Defined services, or stop it there to leave it off";
   for (const [reason, words] of REASON_ROWS) {
     const own = clean(serviceDownText({ name: "chat-large", part: "instance", reason }));
     if (reason === "host-restarted") expect(own).toBe(`chat-large should run and does not: the host was started anew, and nothing starts it by itself. ${TO_DO}`);

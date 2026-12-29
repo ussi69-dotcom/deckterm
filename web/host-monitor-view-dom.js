@@ -1,10 +1,14 @@
-// The Monitor's element helpers: how a button, a table, a row or a group of radio
+// The Monitor's element helpers: how a button, a menu, a table, a row or a group of radio
 // buttons is made, and how a list of elements is brought in line with its keys. They
-// hold no state. A part of web/host-monitor-view.js, which joins it with the others.
+// hold no state but which menu is open (view.openedMenu).
+// A part of web/host-monitor-view.js, which joins it with the others.
 
 // Wrapped so its helpers never leak into (or clash with) the other classic
 // <script> globals; the public surface is the exported function below.
 (function () {
+  // The room between an open menu and the edge of what it stands in.
+  const MENU_EDGE_PX = 8;
+
   function domPart(view, kit) {
     const { doc } = kit;
 
@@ -103,6 +107,122 @@
       radio.tabIndex = chosen ? 0 : -1;
     }
 
+    // A button that opens a list: of choices, of which one is chosen, or of things to do. The
+    // arrow keys open it and go through it, Home and End too; Escape gives the keyboard back
+    // to the button (closeMenu), and a press outside or the Tab key closes it. Of all of them
+    // one is open at a time.
+    //   name: that of the element. title: what is chosen, for who hears it.
+    function buildMenu(name, title) {
+      const el = element("div", "menu");
+      el.classList.toggle(`host-monitor-${name}`, true);
+      const list = element("div", "menu-list");
+      list.id = `host-monitor-${name}-list`;
+      list.hidden = true;
+      list.setAttribute("role", "menu");
+      list.setAttribute("aria-label", title);
+      const menu = { el, list, title, words: element("span", "menu-words"), rows: new Map() };
+      menu.opener = button("menu-button", "", () => (view.openedMenu === menu ? closeMenu() : openMenu(menu)));
+      menu.opener.setAttribute("aria-haspopup", "menu");
+      menu.opener.setAttribute("aria-expanded", "false");
+      menu.opener.setAttribute("aria-controls", list.id);
+      const sign = element("span", "menu-sign", "▾");
+      sign.setAttribute("aria-hidden", "true");
+      menu.opener.append(menu.words, sign);
+      el.append(menu.opener, list);
+      el.addEventListener("keydown", (event) => onMenuKey(menu, event));
+      return menu;
+    }
+
+    // entries: { id, label, choose } of each, and of a choice whether it is chosen. resting:
+    // what stands on the button while none of them is; else it is the chosen one's label.
+    function drawMenu(menu, entries, { resting = "" } = {}) {
+      const held = menu.list.contains(doc.activeElement);
+      const rows = arrange(menu.list, menu.rows, entries.map(({ id }) => String(id)), () => {
+        const row = { choose: null };
+        row.el = button("menu-item", "", () => {
+          // First, as what is chosen may take the keyboard further.
+          closeMenu({ focus: true });
+          row.choose();
+        });
+        row.el.tabIndex = -1;
+        return row;
+      });
+      entries.forEach(({ label, chosen, choose }, place) => {
+        const row = rows[place];
+        row.choose = choose;
+        write(row.el, label);
+        row.el.setAttribute("role", chosen === undefined ? "menuitem" : "menuitemradio");
+        if (chosen !== undefined) row.el.setAttribute("aria-checked", String(chosen));
+      });
+      const chosen = entries.find((entry) => entry.chosen);
+      write(menu.words, chosen?.label ?? resting);
+      menu.opener.dataset.chosen = String(chosen !== undefined);
+      menu.opener.setAttribute("aria-label", chosen ? `${menu.title}: ${chosen.label}` : menu.title);
+      // The entry that had the keyboard is gone.
+      if (held && !menu.list.contains(doc.activeElement)) closeMenu({ focus: true });
+    }
+
+    // last: the keyboard goes to the last entry; else to the chosen one, or the first.
+    function openMenu(menu, { last = false } = {}) {
+      closeMenu();
+      view.openedMenu = menu;
+      menu.list.hidden = false;
+      menu.opener.setAttribute("aria-expanded", "true");
+      doc.addEventListener("pointerdown", onPressAnywhere, true);
+      placeMenu(menu);
+      const rows = [...menu.rows.values()].map(({ el }) => el);
+      const chosen = rows.find((el) => el.getAttribute("aria-checked") === "true");
+      (last ? rows.at(-1) : (chosen ?? rows[0]))?.focus();
+    }
+
+    // focus: whether the button gets the keyboard. Says whether one was open.
+    function closeMenu({ focus = false } = {}) {
+      const menu = view.openedMenu;
+      if (menu === null) return false;
+      view.openedMenu = null;
+      menu.list.hidden = true;
+      menu.opener.setAttribute("aria-expanded", "false");
+      doc.removeEventListener("pointerdown", onPressAnywhere, true);
+      if (focus) menu.opener.focus({ preventScroll: true });
+      return true;
+    }
+
+    function onPressAnywhere(event) {
+      if (!view.openedMenu?.el.contains(event.target)) closeMenu();
+    }
+
+    // Under its button, and as far to the left of that as it needs to stay inside the tab's
+    // content, or the Monitor for one that stands on top.
+    function placeMenu({ el, list }) {
+      list.style.left = "0px";
+      const around = view.ui.tabContent.contains(el) ? view.ui.tabContent : view.ui.view;
+      const from = around.getBoundingClientRect().left;
+      const { left, right } = list.getBoundingClientRect();
+      const over = right - (from + around.clientWidth - MENU_EDGE_PX);
+      if (over > 0) list.style.left = `${-Math.min(over, Math.max(0, left - from - MENU_EDGE_PX))}px`;
+    }
+
+    function onMenuKey(menu, event) {
+      if (event.altKey || event.ctrlKey || event.metaKey) return;
+      if (view.openedMenu !== menu) {
+        if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+        event.preventDefault();
+        openMenu(menu, { last: event.key === "ArrowUp" });
+        return;
+      }
+      if (event.key === "Tab") {
+        // From the button on, as if the list had never been there.
+        closeMenu({ focus: true });
+        return;
+      }
+      const rows = [...menu.rows.values()].map(({ el }) => el);
+      const place = rows.indexOf(doc.activeElement);
+      const to = { ArrowUp: place - 1, ArrowDown: place + 1, Home: 0, End: rows.length - 1 }[event.key];
+      if (to === undefined) return;
+      event.preventDefault();
+      rows[(to + rows.length) % rows.length]?.focus();
+    }
+
     // Built like a table and told so: the layout is a grid, which would take
     // the meaning of a table away.
     function tablePart(tag, name, role) {
@@ -161,7 +281,7 @@
 
     return {
       element, button, option, icon, cardName, onPoint, arrange, write, buildRadios, markRadio,
-      tablePart, buildSection, buildTable, buildRow,
+      buildMenu, drawMenu, closeMenu, tablePart, buildSection, buildTable, buildRow,
     };
   }
 

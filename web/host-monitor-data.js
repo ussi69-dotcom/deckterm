@@ -322,9 +322,8 @@
   // this host has. ports: the engines' (enginePorts), when engines are read.
   // extras: the panels of extraPanels; volumes: the filesystems with a line.
   // groups: { panel, families }, the chosen one of GROUP_PANELS and the families
-  // the history has, when the server says who uses it. total: whether the power of all
-  // cards has a panel of its own.
-  function keysFor({ mode, cards, ports = null, extras = [], volumes = [], groups = null, total = false }) {
+  // the history has, when the server says who uses it.
+  function keysFor({ mode, cards, ports = null, extras = [], volumes = [], groups = null }) {
     const shown = mode === "cards" ? cards : [mode];
     const keysOf = (panel) => {
       if (isServerPanel(panel)) return [panel.series];
@@ -335,7 +334,6 @@
     const keys = Object.fromEntries(PANELS.map((panel) => [panel.series, keysOf(panel)]));
     for (const panel of extras) keys[panel.series] = panel.keys(volumes);
     if (groups) keys[groups.panel.series] = groups.panel.keys(groups.families);
-    if (total) keys[TOTAL_POWER_PANEL.series] = cards.length === 0 ? [] : ["gpus.power"];
     if (ports) keys[ENGINE_PANEL.series] = ports.map((port) => `engine.${port}.out`);
     return keys;
   }
@@ -443,8 +441,12 @@
   const cardsOf = (summary) => (Array.isArray(summary?.gpus) ? summary.gpus : []);
   const cardOf = (summary, index) => cardsOf(summary).find((gpu) => gpu.index === index) ?? null;
 
+  // The least room for the names of the vertical axis on Overview, so that its charts and its
+  // lanes begin at one place.
+  const TIMELINE_AXIS_PX = 72;
+
   // series: the panel's name everywhere, and the toolbar figure that leads here. all / one: the value now for all cards and for one.
-  // several: the word before a value of more than one card.
+  // several: the word before a value of more than one card. axisWidth: that room.
   const PANELS = [
     {
       series: "gpus.util",
@@ -453,6 +455,7 @@
       format: percentText,
       together: "mean",
       several: "Mean ",
+      axisWidth: TIMELINE_AXIS_PX,
       all: ({ totals }) => percentText(totals?.utilPercent),
       one: (gpu) => percentText(gpu?.utilPercent),
     },
@@ -463,6 +466,7 @@
       format: bytesText,
       together: "total",
       several: "",
+      axisWidth: TIMELINE_AXIS_PX,
       all: ({ totals }) => memoryPair(totals?.memoryUsedBytes, totals?.memoryTotalBytes),
       one: (gpu) => memoryPair(gpu?.memoryUsedBytes, gpu?.memoryTotalBytes),
     },
@@ -473,6 +477,7 @@
       format: degreesText,
       together: "the hottest",
       several: "Hottest ",
+      axisWidth: TIMELINE_AXIS_PX,
       all: ({ totals }, several) => {
         const text = degreesText(totals?.hottestC);
         const named = several && known(totals?.hottestC) !== null && known(totals?.hottestIndex) !== null;
@@ -487,6 +492,7 @@
       format: wattsText,
       together: "total",
       several: "Total ",
+      axisWidth: TIMELINE_AXIS_PX,
       all: ({ totals }) => wattsText(totals?.powerW),
       one: (gpu) => wattsText(gpu?.powerW),
     },
@@ -513,20 +519,23 @@
     },
   ];
 
-  // What all cards drew together, for the first tab: the same line as in the panel above
-  // while that shows the summary, whatever is chosen there. axisWidth: the least room for the
-  // names of the vertical axis, so that the charts and the lanes of that tab begin at one place.
-  const TIMELINE_AXIS_PX = 72;
-  const TOTAL_POWER_PANEL = {
-    series: "overview.power",
-    title: "Power, all cards",
-    sentence: "What all cards drew together.",
-    format: wattsText,
-    together: "total",
-    emptyTop: 100,
-    axisWidth: TIMELINE_AXIS_PX,
-    now: ({ totals }) => wattsText(totals?.powerW),
-  };
+  // The choice of cards as the Monitor opens: one line for all of them together.
+  const USUAL_MODE = "summary";
+  // What "The cards over time" can show, each choice with the series of its charts. The last
+  // one has all that there are; the first one is the usual.
+  const CARD_FIGURES = [
+    { id: "power", label: "Power", series: ["gpus.power"] },
+    { id: "busy", label: "Busy", series: ["gpus.util"] },
+    { id: "memory", label: "Memory", series: ["gpus.mem"] },
+    { id: "temperature", label: "Temperature", series: ["gpus.temp"] },
+    { id: "all", label: "All four", series: ["gpus.power", "gpus.util", "gpus.mem", "gpus.temp"] },
+  ];
+  const USUAL_FIGURE = CARD_FIGURES[0].id;
+  const figureNamed = (id) => CARD_FIGURES.find((figure) => figure.id === id) ?? null;
+  // The choice that shows this series alone; null: it is none of the cards' charts.
+  const figureOf = (series) => CARD_FIGURES.find((figure) => figure.series.includes(series))?.id ?? null;
+  // Is this series in view with that choice? Those that are none of the cards' charts always are.
+  const figureShows = (id, series) => figureOf(series) === null || figureNamed(id).series.includes(series);
 
   // The engines' own panel, there only while the server reads engines. Its
   // lines are the engines', whichever cards the others show.
@@ -624,8 +633,8 @@
   // the hottest of that kind. Every line is asked for, as a kind that is gone now may
   // have been there in the range; one without a value in it is not drawn.
   const HEALTH_SERIES = "host.health";
-  // Three parts that are no panel: the cards' tiles, the holders with their engines, and the
-  // services that the host defines.
+  // Three parts that are no panel: what runs now on each card, the processes on the cards with
+  // their engines, and the services that the host defines.
   const CARDS_PLACE = "cards";
   const HOLDERS_PLACE = "holders";
   const SERVICES_PLACE = "defined-services";
@@ -752,7 +761,7 @@
 
   const isServerPanel = (panel) => panel.series.startsWith("host.");
   const isCardPanel = (panel) => panel.series.startsWith("gpus.");
-  const panelForSeries = (series) => [...PANELS, TOTAL_POWER_PANEL, ENGINE_PANEL, ...EXTRA_AND_HEALTH, ...Object.values(GROUP_PANELS)].find((panel) => panel.series === series) ?? null;
+  const panelForSeries = (series) => [...PANELS, ENGINE_PANEL, ...EXTRA_AND_HEALTH, ...Object.values(GROUP_PANELS)].find((panel) => panel.series === series) ?? null;
 
   // What a panel's header has in place of a figure while the pause file holds, as heldFigure()
   // gives it, or null. The server's own go as soon as that pause is asked for; the cards' and
@@ -790,10 +799,6 @@
     "host.mem": {
       server: (summary) => summary.host?.memoryTotalBytes,
       label: (value) => `Capacity ${bytesText(value)}`,
-    },
-    "overview.power": {
-      server: (summary) => summary.totals?.powerLimitW,
-      label: (value) => `Limit ${wattsText(value)}`,
     },
   };
 
@@ -1268,41 +1273,6 @@
         };
       })
       .sort((a, b) => (a.cards[0]?.index ?? Infinity) - (b.cards[0]?.index ?? Infinity) || (a.id < b.id ? -1 : 1));
-  }
-
-  // The server's cards as one holder has them, for the strip under its row: those it
-  // holds with what they do now, the others with who has them. indexes: the cards the
-  // page knows; one that is held but in no reading is there too. Busy and power are the
-  // whole card's, the memory is this holder's own.
-  function holderStrip(summary, holderId, indexes, { missedPolls = 0 } = {}) {
-    const list = holdersOf(summary?.holders);
-    const holder = list.find(({ id }) => id === holderId);
-    if (!holder) return [];
-    const held = new Map(cardsHeld(holder).map((card) => [card.index, card]));
-    return [...new Set([...indexes, ...held.keys()])]
-      .sort((a, b) => a - b)
-      .map((index) => {
-        const gpu = cardOf(summary, index);
-        const place = { ...namedCard(index), held: held.has(index) };
-        if (!place.held) {
-          const line = holderLine(summary.holders, index, {
-            missing: !gpu,
-            memoryUsedBytes: gpu?.memoryUsedBytes,
-            utilPercent: gpu?.utilPercent,
-            powerW: gpu?.powerW,
-            unheld: unheldState(summary, index, { missedPolls }),
-          });
-          return { ...place, note: line.text, spoken: `${place.label}, not held by it: ${line.spoken}` };
-        }
-        const bytes = held.get(index).memoryUsedBytes;
-        const busy = { text: percentText(gpu?.utilPercent), share: shareOf(gpu?.utilPercent, 100) };
-        const memory = { text: bytesText(bytes), share: shareOf(bytes, gpu?.memoryTotalBytes) };
-        const power = wattsText(gpu?.powerW);
-        const others = list.filter((other) => other !== holder && cardsHeld(other).some((card) => card.index === index));
-        const note = others.length === 0 ? "" : `Shared with ${others.map((other) => holderText(other, { short: true })).join(", ")}`;
-        const spoken = `${place.label}, held by it: busy ${busy.text}, memory ${memory.text}, power ${power}${note && `. ${note}`}`;
-        return { ...place, busy, memory, power, note, spoken };
-      });
   }
 
   // ---------------------------------------------------------------- groups
@@ -2819,7 +2789,6 @@
     title: "Energy",
     sentence:
       "An estimate from the cards' own power figures at the Monitor's sampling pace, without the rest of the server. A plain figure stands for the whole time when at least nine tenths of it were read; \"at least\" is what the readings give.",
-    hint: 'Choose "Cards" above for each card\'s share.',
     apart:
       "The cards' figures do not add up to the total: a card may have been read for less of the time, or the server has a card that is not listed here.",
   };
@@ -3397,6 +3366,7 @@
 
   const HostMonitorData = {
     CARDS_PLACE,
+    CARD_FIGURES,
     CARD_STYLES,
     CUT_TEXT,
     ENERGY_PANEL,
@@ -3417,7 +3387,8 @@
     RECORDED_CUT_TEXT,
     SERVICES_PLACE,
     SUMMARY_STYLE,
-    TOTAL_POWER_PANEL,
+    USUAL_FIGURE,
+    USUAL_MODE,
     axisFor,
     barSpan,
     cardKey,
@@ -3438,6 +3409,9 @@
     enginePorts,
     engineRuns,
     eventRows,
+    figureNamed,
+    figureOf,
+    figureShows,
     eventsBehind,
     extraPanels,
     groupRows,
@@ -3451,7 +3425,6 @@
     holderName,
     holderParts,
     holderRows,
-    holderStrip,
     holderText,
     holderUsage,
     hostPauses,

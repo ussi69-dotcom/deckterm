@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   CARDS_PLACE,
+  CARD_FIGURES,
   CARD_STYLES,
   ENERGY_PANEL,
   ENGINE_PANEL,
@@ -15,7 +16,8 @@ import {
   RANGES,
   SERVICES_PLACE,
   SUMMARY_STYLE,
-  TOTAL_POWER_PANEL,
+  USUAL_FIGURE,
+  USUAL_MODE,
   axisFor,
   cardStyle,
   cardsNow,
@@ -35,13 +37,15 @@ import {
   engineRuns,
   eventRows,
   extraPanels,
+  figureNamed,
+  figureOf,
+  figureShows,
   groupRows,
   groupsSentence,
   healthFacts,
   heldValue,
   holderLine,
   holderRows,
-  holderStrip,
   holderUsage,
   isServerPanel,
   unheldState,
@@ -510,6 +514,7 @@ describe("what a chart is given", () => {
       // The name is written beside the chart: inside it, it would lie over lines.
       limits: [{ value: 300, label: "" }],
       syncKey: "host-monitor",
+      axisWidth: 72,
       highlight: "gpu.1.power",
     });
     expect(format(1500)).toBe("1.50 kW");
@@ -1201,39 +1206,24 @@ describe("the rows of the holders' table", () => {
   });
 });
 
-describe("the server's cards as one holder has them", () => {
-  const gpu = (index, overrides = {}) => ({ index, name: "Example GPU", utilPercent: 50, memoryUsedBytes: 42 * GIB, memoryTotalBytes: 82 * GIB, powerW: 300, ...overrides });
-  const free = { utilPercent: 0, memoryUsedBytes: 0 };
-  const reading = (gpus, ...list) => ({ gpus, holders: holders(...list) });
-  const strip = (summary, id = "c:3f2a9c1d7b4e", indexes = [0, 1, 2, 3]) => holderStrip(summary, id, indexes);
-  const gpus = [gpu(0), gpu(1), gpu(2, free), gpu(3)];
-
-  test("held cards say what they do now, with this holder's own memory; the others who has them", () => {
-    const places = strip(reading(gpus, holder(), plain()));
-    expect(places.map(({ index, held }) => [index, held])).toEqual([[0, true], [1, true], [2, false], [3, false]]);
-    expect(places[0]).toMatchObject({ busy: { text: "50%", share: 50 }, memory: { text: "41 GiB", share: 50 }, power: "300 W", note: "" });
-    expect(places.slice(2).map(({ note }) => note)).toEqual(["Free", "python · demo"]);
-    expect(places[3].busy).toBeUndefined();
+describe("the choice of a figure for the cards' charts", () => {
+  test("power is the usual one, for all cards together; the last choice has every chart of the cards", () => {
+    expect([USUAL_MODE, USUAL_FIGURE]).toEqual(["summary", "power"]);
+    expect(CARD_FIGURES.map(({ label }) => label)).toEqual(["Power", "Busy", "Memory", "Temperature", "All four"]);
+    const ofCards = PANELS.filter((panel) => !isServerPanel(panel)).map(({ series }) => series);
+    expect([...CARD_FIGURES.at(-1).series].sort()).toEqual(ofCards.sort());
   });
 
-  test("a card held by two is told as shared, in both rows", () => {
-    const beside = plain({ cards: [{ index: 1, memoryUsedBytes: GIB, processes: 1 }] });
-    const summary = reading(gpus, holder(), beside);
-    expect(strip(summary)[1]).toMatchObject({ held: true, note: "Shared with python · demo", memory: { text: "41 GiB" } });
-    expect(strip(summary, beside.id)[1]).toMatchObject({ held: true, note: "Shared with vLLM · example-model-70b", memory: { text: "1 GiB" } });
-  });
-
-  test("a card that is in no reading keeps its place, and nothing is called zero or free", () => {
-    const places = strip(reading([gpu(0)], holder()), undefined, [0]);
-    expect(places.map(({ index }) => index)).toEqual([0, 1]);
-    expect(places[1]).toMatchObject({ held: true, busy: { text: "n/a", share: null }, memory: { text: "41 GiB", share: null }, power: "n/a" });
-    expect(strip(reading([gpu(0)], holder()), undefined, [0, 1, 2])[2]).toMatchObject({ held: false, note: "n/a" });
-  });
-
-  test("nothing for a holder that is not listed, or while nobody knows", () => {
-    expect(strip(reading(gpus, plain()))).toEqual([]);
-    expect(strip({ gpus, holders: null })).toEqual([]);
-    expect(strip(null)).toEqual([]);
+  test("which choice shows a chart alone, and which charts are in view with a choice", () => {
+    expect(["gpus.power", "gpus.util", "gpus.mem", "gpus.temp", "host.cpu", "engines.out", "nothing"].map(figureOf)).toEqual([
+      "power", "busy", "memory", "temperature", null, null, null,
+    ]);
+    const shown = (id) => [...PANELS, ENGINE_PANEL].map(({ series }) => series).filter((series) => figureShows(id, series));
+    // The server's and the engines' charts do not follow it.
+    const others = ["host.cpu", "host.mem", "host.load", "engines.out"];
+    expect(shown("busy")).toEqual(["gpus.util", ...others]);
+    expect(shown("all")).toEqual(["gpus.util", "gpus.mem", "gpus.temp", "gpus.power", ...others]);
+    expect([figureNamed("memory")?.label, figureNamed("noise"), figureNamed(null)]).toEqual(["Memory", null, null]);
   });
 });
 
@@ -2056,31 +2046,24 @@ describe("the engines' panel", () => {
       for (const told of [ofChart, ofLegend, ofTable, ofLanes]) expect(Object.fromEntries(told)).toEqual(colourOf);
       // On both of its cards.
       expect(ofLanes.filter(([label]) => label === "vLLM · c")).toHaveLength(2);
-      // The band on Measuring keeps the colour of each lane's card.
+      // The band on Runs keeps the colour of each lane's card.
       expect(runBand(runs, { cards: [0], ...range }).lanes[0].segments[0]).not.toHaveProperty("token");
     });
   });
 
-  test("the power of all cards has a panel of its own beside the cards' one", () => {
-    expect(panelForSeries("overview.power")).toBe(TOTAL_POWER_PANEL);
-    expect(PANELS).not.toContain(TOTAL_POWER_PANEL);
-    expect(TOTAL_POWER_PANEL.sentence).toEndWith(".");
-    const keys = keysFor({ mode: 1, cards: [0, 1], ports: [8000], total: true });
-    expect([keys["overview.power"], keys["gpus.power"], keys["engines.out"]]).toEqual([["gpus.power"], ["gpu.1.power"], ["engine.8000.out"]]);
-    expect(keysFor({ mode: "cards", cards: [], total: true })["overview.power"]).toEqual([]);
-    expect(keysFor({ mode: "cards", cards: [0] })).not.toHaveProperty(["overview.power"]);
-    // The total and its limit, whatever is chosen for the other charts.
-    const s = summary({ totals: { powerW: 350, powerLimitW: 1200 } });
+  test("the cards' charts as Overview opens with them: one line for all cards, with the total and its limit", () => {
+    const POWER = panelForSeries("gpus.power");
+    const s = summary({ totals: { count: 4, powerW: 350, powerLimitW: 1200 } });
     const history = { t: [0, 60], stepS: 60, series: [line("gpus.power", [300, 350])] };
-    for (const mode of ["cards", "summary", 1]) {
-      expect(valueNow(TOTAL_POWER_PANEL, s, mode)).toBe("350 W");
-      expect(limitsFor(TOTAL_POWER_PANEL, { summary: s, mode })).toEqual([{ value: 1200, label: "Limit 1.20 kW" }]);
-      const input = chartInput(TOTAL_POWER_PANEL, { keys: ["gpus.power"], history, summary: s, mode });
-      expect(input.series.map(({ label, color, values }) => [label, color, values])).toEqual([["All cards, total", "--chart-summary", [300, 350]]]);
-      // Both charts of the first tab begin where its lanes do.
-      expect(input.axisWidth).toBe(chartInput(ENGINE_PANEL, { keys: [], history, summary: s, mode }).axisWidth);
+    expect(keysFor({ mode: "summary", cards: [0, 1], ports: [8000] })).toMatchObject({ "gpus.power": ["gpus.power"], "engines.out": ["engine.8000.out"] });
+    expect(valueNow(POWER, s, "summary")).toBe("Total 350 W");
+    expect(limitsFor(POWER, { summary: s, mode: "summary" })).toEqual([{ value: 1200, label: "Limit 1.20 kW" }]);
+    const input = chartInput(POWER, { keys: ["gpus.power"], history, summary: s, mode: "summary" });
+    expect(input.series.map(({ label, color, values }) => [label, color, values])).toEqual([["All cards, total", "--chart-summary", [300, 350]]]);
+    // All charts of Overview begin where its lanes do.
+    for (const panel of PANELS.filter((each) => !isServerPanel(each))) {
+      expect(panel.axisWidth).toBe(chartInput(ENGINE_PANEL, { keys: [], history, summary: s, mode: "summary" }).axisWidth);
     }
-    expect(valueNow(TOTAL_POWER_PANEL, summary({ totals: { powerW: null } }), "cards")).toBe("n/a");
   });
 
   describe("lines that would look the same", () => {
@@ -3086,7 +3069,7 @@ describe("what needs a look", () => {
 
   describe("a service that should run and does not", () => {
     const down = (part, reason, overrides) => concern("service-down", { service: { name: "chat-large", part, reason } }, null, overrides);
-    const TO_DO = "Start it under Services, or stop it there to leave it off";
+    const TO_DO = "Start it under Defined services, or stop it there to leave it off";
     const ANEW = `chat-large should run and does not: the host was started anew, and nothing starts it by itself. ${TO_DO}`;
     const PAST = "chat-large should have run and did not";
 

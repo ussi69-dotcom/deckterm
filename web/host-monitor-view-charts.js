@@ -106,7 +106,7 @@
       const keys = view.keysNow()[entry.panel.series];
       // Without cards their panels are hidden; without engines or filesystems
       // theirs is empty.
-      if (keys.length === 0 && (data.isCardPanel(entry.panel) || entry.panel === data.TOTAL_POWER_PANEL)) return;
+      if (keys.length === 0 && data.isCardPanel(entry.panel)) return;
       const input = data.chartInput(entry.panel, {
         keys,
         history: view.history,
@@ -251,7 +251,6 @@
     function setHighlight(index) {
       if (index === view.highlighted) return;
       view.highlighted = index;
-      view.drawMarks();
       highlightDetail();
       // Also with a detail open: the tab under it keeps its history for itself.
       if (!view.history) return;
@@ -289,8 +288,6 @@
         }
       }
       view.drawPlaces();
-      view.drawLook();
-      view.drawEvents();
       view.drawReserved();
       view.drawOverview();
       if (view.energyDue()) void view.askEnergy();
