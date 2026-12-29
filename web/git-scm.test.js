@@ -1286,6 +1286,39 @@ test("app.js: a list of branches that could not be read says why and keeps the o
   expect([line.textContent, git.state.branches.list]).toEqual(["", ["main", "new"]]);
 });
 
+test("app.js: an answer about the branches of a folder that the panel has left is ignored, an error too", async () => {
+  const page = gitActionPanel();
+  const { git, line } = page;
+  for (const [name, answer] of [
+    ["a list", () => ({ branches: ["other"], current: "other" })],
+    ["a refusal", () => ({ error: "Git branch failed" })],
+    ["no answer", () => { throw new TypeError("Failed to fetch"); }],
+  ]) {
+    git.state.cwd = "/repo";
+    git.state.branches = { current: "main", list: ["main"] };
+    line.textContent = "Commit failed";
+    page.answer = () => {
+      git.state.cwd = "/next"; // the panel moves while the server is asked
+      return answer();
+    };
+    expect([name, await git.loadBranches()]).toEqual([name, undefined]);
+    expect([name, line.textContent, git.state.branches]).toEqual([
+      name,
+      "Commit failed",
+      { current: "main", list: ["main"] },
+    ]);
+  }
+  // A refresh in the same folder meanwhile changes nothing: the answer counts.
+  git.state.cwd = "/repo";
+  git._refreshGeneration = 1;
+  page.answer = () => {
+    git._refreshGeneration += 1;
+    return { branches: ["main", "new"] };
+  };
+  expect(await git.loadBranches()).toEqual({ ok: true });
+  expect(git.state.branches.list).toEqual(["main", "new"]);
+});
+
 test("app.js: a discard that failed or got no answer reads the status again and keeps its sentence", async () => {
   const page = gitActionPanel();
   page.answer = () => ({ error: "Discard failed", message: "Some files may already be restored." });

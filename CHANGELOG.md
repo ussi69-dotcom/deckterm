@@ -27,6 +27,7 @@ release candidate.
 - Diff tabs of IDE mode, and a file's history in the Git panel: in a repository cloned with `--depth`, the diff of the oldest commit says that the history of this copy ends there. Before, it showed every file as added. For API users: `GET /api/git/show` answers 409 for a parent that is not on the server's disk. With per-user isolation this stays as it was.
 - Setup wizard: the example for the tunnel's configuration file is right also for a home folder, a public address or a port with characters that YAML reads as its own, such as a space followed by `#`. Such a value stands in quotes now; before, the file was broken.
 - Git panel, for API users: `POST /api/git/discard` looks at the disk after Git ran. An untracked file that is still there, for example because it became ignored in the meantime, is named in `kept`, as a folder already was. Before, it was listed as removed.
+- Git panel and IDE Source Control: an answer about the branches of a folder that the panel has left meanwhile is ignored. Before, its branches, or its error, were shown for the new folder.
 - Command palette: a branch in a palette that was open when the person's account was turned off sends nothing any more and leads to the card or the notice that says why.
 
 ## [1.0.0-rc.24] - 2026-12-29

@@ -4542,12 +4542,16 @@ class GitManager {
   async loadBranches() {
     if (window.AccessDenied?.callerAccountOff?.())
       return window.terminalManager?.explainAccountOff?.();
+    const cwd = this.state.cwd || this.currentCwd;
+    // The panel has moved to another folder: neither the list nor an error of
+    // this one belongs there. Nothing is handed back then.
+    const stale = () => (this.state.cwd || this.currentCwd) !== cwd;
     try {
-      const cwd = this.state.cwd || this.currentCwd;
       const res = await fetch(
         `/api/git/branches?cwd=${encodeURIComponent(cwd)}`,
       );
       const data = await res.json();
+      if (stale()) return;
 
       // The list from before stays, and the panel's line says why.
       if (!res.ok || data.error || !Array.isArray(data.branches)) {
@@ -4565,6 +4569,7 @@ class GitManager {
       this.renderBranches();
       return { ok: true };
     } catch (err) {
+      if (stale()) return;
       console.error("Load branches error:", err);
       const error = "The branches could not be read: network error";
       this.showCommitStatus(error, "error");
