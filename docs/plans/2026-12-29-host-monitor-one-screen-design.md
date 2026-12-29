@@ -11,18 +11,18 @@ throughput dipped" could not be answered on one screen, and the first tab had no
 
 | Tab | Holds |
 |---|---|
-| Overview | what runs now by card, the lanes of the cards over time, tokens per second, the cards over time, the services that the host defines, what needs a look, one line of the server |
+| Overview | what runs now by card, the lanes of the cards over time, tokens per second, the cards over time, the services that the host defines, the alerts, one line of the server |
 | Runs | every run, and the comparison by configuration; before it was called Measuring |
 | Server | the server's own figures, its health, who uses it, the processes on the cards, the energy |
 
-The events are a detail at the side: what needs a look, then what happened in the range. The charts of the cards are one place with two menus.
-Old addresses lead to the new places.
+The events are a detail at the side: the alerts, which are what needs a look now, then the event history of the range.
+The charts of the cards are one place with two menus. Old addresses lead to the new places.
 
 **Overview, from top to bottom.** *Running now*: a column per card, and above the cards of a model its name, engine, tokens per second,
 queue, beginning. *What ran on the cards*: a lane per card, coloured by model. *Tokens per second*: a line per model in the same colours,
 and below it "Which model ran when". *The cards over time*: their power together, or what its two menus choose. *Defined services*, only where
 the server tells of them. The lanes and the charts share one time axis and one cursor. The usual range is 6 hours. Who has reserved the
-cards stands above all of it where the server tells it, what needs a look and the line of the server below.
+cards stands above all of it where the server tells it, the alerts and the line of the server below.
 On a page that is not narrow, the cards, the lanes and the tokens are in view without scrolling.
 
 ## Running now, in detail
@@ -69,13 +69,13 @@ One is open at a time, and none reaches over the Monitor's edge.
 **The range** has a button each for 15 min, 1 h, 6 h and 24 h, and a menu beside them for 5 min, 7 days and 30 days; while one of these is
 chosen the menu's button says so and none of the others does. In a Monitor under 720 px one menu has all seven.
 
-**"More"** on the line on top has what is needed seldom: what the Monitor reads, and "Pause GPU sampling" for who may. While it is paused,
-"Resume" stands on the line itself. The question before either, what it says about running jobs and who may answer it stayed as they were.
+**"More"** on the line on top has what is needed seldom: "Data sources", which is what the Monitor reads, and "Pause GPU sampling" for who
+may. While it is paused, "Resume" stands on the line itself. The question before either, what it says about running jobs and who may answer it stayed as they were.
 
 ## The events, at the side
 
-- They open from the line on top (the sentence that nothing needs a look, or "+n more"), from "All n" on Overview, and from a thing that
-  needs a look and has no place of its own. The keyboard goes to the first of these things.
+- They open from the line on top ("No alerts", or "+n more"), from "All n" on Overview, and from an
+  alert that has no place of its own. The keyboard goes to the first alert.
 - They are asked for while they are open, or a card's detail is, and else not at all.
 - They are a detail as any other: an address, "Back", "Close", Escape, beside the tab or in its place, and they stay open over a change of
   tab. As the range is theirs too, its buttons stay where they cover the tab, and the range chosen there is kept on the way out.
@@ -121,11 +121,39 @@ Nothing that the Monitor told is gone.
 | Events: what needs a look, what happened, their empty sentences | the detail of the events |
 | Overview: "Power, all cards" | "The cards over time" as it opens |
 
+## The names
+
+Only what is shown or read out changed; addresses, classes, fields and the names in the code stayed.
+
+| Before | Now |
+|---|---|
+| Earlier runs; Runs compared (2 configurations) | Run history; Compare configurations (2) |
+| Holders; Who holds the cards; the column Holder | Processes on the cards; on a card's detail "Processes on this card now"; the column Process |
+| What is read; What the Monitor reads, as the title of that place | Data sources |
+| From, To, Mean, Highest of a model's run | Started, Ended, Average, Peak |
+| Mean power; "mean …, highest …" over a card's time | Average power; "average …, peak …" |
+| Middle; Lowest to highest | Median; Lowest–highest |
+| Energy so far | Energy used |
+| 4 of 4 cards held: … · 1 with no process listed | 4 of 4 cards in use: … · 1 more with no process listed |
+| Who has the cards is not known | Which cards are in use is not known |
+| Needs a look; Nothing needs a look; 2 things need a look | Alerts; No alerts; 2 alerts, and "2 alerts when last read" where that is past |
+| Events, as the name of the list of what happened | Event history |
+
+Some words stayed, as the new one would say something else:
+
+- "Mean 55%" of the cards' busy share, in the chart's value and legend and in the toolbar: that is a mean over the cards in one moment, and
+  "Average" is the word for one over time.
+- "Highest 12% · Memory" of the pressure: the highest of three lines now, not a peak over time.
+- "Who has reserved the cards": a reserved card need not be in use.
+- "Something else needs a look": the sentence for one alert of a kind that only a newer server knows.
+- "What the Monitor read meanwhile" in a run's detail: that is about one stretch of time.
+- "Its cards so far" of a run that goes on.
+
 ## One rule for a press
 
 A press opens the thing at the side: a model or a segment its run, a card the card, a moment in a chart who was on each card then.
 It never filters by itself. The page narrows only by "Only this model / card / time" in that panel, by the menu Filter, or by dragging over
-a chart; each filter is a chip that can be taken away. What runs now and what needs a look are never filtered, so that a
+a chart; each filter is a chip that can be taken away. What runs now and the alerts are never filtered, so that a
 forgotten filter cannot hide a running model. Below 1100 px the panel takes the content's place.
 
 ## A detail at the side

@@ -1,5 +1,8 @@
 # Host monitor, slice 10: energy over time: design
 
+Since 29 December 2026 the panel stands on the tab Server with a menu of its own for the cards, and tells every
+card at once: see [one screen](2026-12-29-host-monitor-one-screen-design.md).
+
 Date: 23 December 2026. Builds on the Monitor's charts
 ([2026-12-22-host-monitor-view-design.md](2026-12-22-host-monitor-view-design.md)) and follows the rules of a run's energy
 ([2026-12-22-host-monitor-run-usage-design.md](2026-12-22-host-monitor-run-usage-design.md)). Delivery record:

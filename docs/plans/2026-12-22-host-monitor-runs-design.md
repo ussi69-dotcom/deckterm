@@ -1,5 +1,8 @@
 # Host monitor, slice 4: runs over time: design
 
+Since 29 December 2026 the band stands on the tab Runs, and "Earlier runs" is "Run history": see [one
+screen](2026-12-29-host-monitor-one-screen-design.md).
+
 Date: 22 December 2026. Builds on
 [2026-12-22-host-monitor-holders-design.md](2026-12-22-host-monitor-holders-design.md) (who holds the cards
 now) and on [2026-12-22-host-monitor-view-design.md](2026-12-22-host-monitor-view-design.md) (the Monitor's

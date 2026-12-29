@@ -715,9 +715,9 @@ describe("the sign that something needs a look", () => {
     const { onGroup, onChip, tick, changes, root } = await start([watching(0), watching(1), watching(2), watching(0)]);
     expect(root.find("host-look-sign")).toEqual([]);
     await tick();
-    expect(onGroup()).toEqual(["1 thing needs a look"]);
+    expect(onGroup()).toEqual(["1 alert"]);
     await tick();
-    expect(onGroup()).toEqual(["2 things need a look"]);
+    expect(onGroup()).toEqual(["2 alerts"]);
     expect(root.find("host-look-sign")).toHaveLength(1);
     expect(root.find("host-look-sign")[0].attributes.role).toBe("img");
     await tick();
@@ -745,19 +745,19 @@ describe("the sign that something needs a look", () => {
     for (const [place, words] of ["when the host paused", "when reading paused", "when reading paused"].entries()) {
       const held = { quiet: true, quietState: "on", paused: HELD_BY[place] };
       const { onGroup, tick, root } = await start([watching(1, held), watching(2, held), watching(0, held), watching(0, { ...held, watch: null }), watching(1)]);
-      expect(onGroup()).toEqual([`1 thing needed a look ${words}`]);
-      expect(root.find("host-look-sign")[0].title).toBe(`1 thing needed a look ${words}`);
+      expect(onGroup()).toEqual([`1 alert ${words}`]);
+      expect(root.find("host-look-sign")[0].title).toBe(`1 alert ${words}`);
       await tick();
-      expect(onGroup()).toEqual([`2 things needed a look ${words}`]);
-      await tick();
-      expect(onGroup()).toEqual([]);
+      expect(onGroup()).toEqual([`2 alerts ${words}`]);
       await tick();
       expect(onGroup()).toEqual([]);
       await tick();
-      expect(onGroup()).toEqual(["1 thing needs a look"]);
+      expect(onGroup()).toEqual([]);
+      await tick();
+      expect(onGroup()).toEqual(["1 alert"]);
       // On the chip too, where there is no group.
       const chip = await start([watching(1, { ...alone, ...held })]);
-      expect(chip.onChip()).toEqual([`1 thing needed a look ${words}`]);
+      expect(chip.onChip()).toEqual([`1 alert ${words}`]);
     }
   });
 
@@ -765,7 +765,7 @@ describe("the sign that something needs a look", () => {
     const { state, root, chip, told, onGroup, onChip, tick } = await start([watching(0, alone), watching(1, alone), watching(0, alone)]);
     expect([root.hidden, told, onChip()]).toEqual([true, [true], []]);
     await tick();
-    expect([onGroup(), onChip()]).toEqual([[], ["1 thing needs a look"]]);
+    expect([onGroup(), onChip()]).toEqual([[], ["1 alert"]]);
     expect(chip.attributes["aria-describedby"]).toBe(chip.find("host-look-sign")[0].id);
     await tick();
     expect(onChip()).toEqual([]);

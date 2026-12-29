@@ -618,7 +618,7 @@ const exampleReadsWindow = (fromS: number, toS: number, countsOthers: boolean) =
     pausesCut: false,
   };
 };
-const READS_TITLE = "What the Monitor reads";
+const READS_TITLE = "Data sources";
 const READS_SECTIONS = ["The card reader", "Asks the cards' driver", "Asks the engines", "Reads files of the server", "Other parts of DeckTerm", "Pauses", "Not counted here"];
 
 const surface = (page: Page) => page.locator("#monitor-panel");
@@ -1388,9 +1388,9 @@ test.describe("the Monitor", () => {
       await showTab(page, "Overview");
       holders = null;
       await expect(words).toHaveText(["", "", "", ""]);
-      await expect(mapNow(page)).toContainText("Who holds the cards is not known now");
+      await expect(mapNow(page)).toContainText("Which processes are on the cards is not known now");
       await showTab(page, "Server");
-      await expect(section).toContainText("Who holds the cards is not known now");
+      await expect(section).toContainText("Which processes are on the cards is not known now");
       await expect(table).toBeHidden();
       holders = exampleHolders();
       await expect(table).toBeVisible();
@@ -1401,7 +1401,7 @@ test.describe("the Monitor", () => {
       await figure(page, "gpus.util").click();
       await expect(cardsNow(page)).toHaveCount(4);
       await expect(surface(page).locator(".host-monitor-overview-words").first()).toBeHidden();
-      await expect(mapNow(page)).not.toContainText("Who holds the cards");
+      await expect(mapNow(page)).not.toContainText("Which processes are on the cards");
       await showTab(page, "Server");
       await expect(surface(page).locator(".host-monitor-holders")).toBeHidden();
     });
@@ -1439,8 +1439,8 @@ test.describe("the Monitor", () => {
       expect(share(second.x + second.width)).toBeGreaterThan(0.99);
 
       // The list is closed until its line is pressed.
-      const line = band.getByRole("button", { name: "Earlier runs (2)" });
-      const table = surface(page).getByRole("table", { name: "Earlier runs" });
+      const line = band.getByRole("button", { name: "Run history (2)" });
+      const table = surface(page).getByRole("table", { name: "Run history" });
       await expect(line).toHaveAttribute("aria-expanded", "false");
       await expect(table).toBeHidden();
       await line.click();
@@ -1538,9 +1538,9 @@ test.describe("the Monitor", () => {
       await figure(page, "gpus.util").click();
       await showTab(page, "Runs");
       const band = surface(page).locator(".host-monitor-runs");
-      await expect(band.locator(".host-monitor-run-text")).toContainText("holders that share a card are each told the whole card's.");
+      await expect(band.locator(".host-monitor-run-text")).toContainText("runs that share a card are each told the whole card's.");
       await band.locator(".host-monitor-runs-toggle").click();
-      const table = surface(page).getByRole("table", { name: "Earlier runs" });
+      const table = surface(page).getByRole("table", { name: "Run history" });
       await expect(table.getByRole("columnheader")).toHaveText([
         "Run", "Model", "Cards", "Started", "Ended", "Duration", "Most memory", "Busy", "Energy",
       ]);
@@ -1548,7 +1548,7 @@ test.describe("the Monitor", () => {
       const cell = (row: number, part: string) => rows.nth(row).locator(`[data-part="${part}"]`);
       await expect(cell(0, "busy")).toHaveText("87%");
       await expect(cell(0, "energy")).toHaveText("at least 192 Wh");
-      await expect(rows.nth(0)).toHaveAttribute("title", /mean power 640 W, hottest 78 °C\. Figures for 9 of 13 min\./);
+      await expect(rows.nth(0)).toHaveAttribute("title", /average power 640 W, hottest 78 °C\. Figures for 9 of 13 min\./);
       await expect(cell(1, "busy")).toHaveText("n/a");
       await expect(cell(1, "energy")).toHaveText("n/a");
       await band.locator(".host-monitor-run-track").nth(2).locator(".host-monitor-run-segment").first().hover();
@@ -1571,7 +1571,7 @@ test.describe("the Monitor", () => {
       const configurations = (page: Page) => compare(page).locator(".host-monitor-compare-row");
       const cell = (page: Page, row: number, part: string) => configurations(page).nth(row).locator(`[data-part="${part}"]`);
       const lane = (page: Page) => tabPanel(page, "Runs").locator(".host-monitor-run-track").first().locator(".host-monitor-run-segment");
-      const openComparison = async (page: Page, name = "Runs compared (2 configurations)") => {
+      const openComparison = async (page: Page, name = "Compare configurations (2)") => {
         await open(page);
         await figure(page, "gpus.util").click();
         await showTab(page, "Runs");
@@ -1587,7 +1587,7 @@ test.describe("the Monitor", () => {
       test("two configurations of five runs, mixed in time: how far each scatters and how they lie to each other", async ({ page }) => {
         runs = exampleTrials();
         await openComparison(page);
-        const table = surface(page).getByRole("table", { name: "Runs compared, example-org/example-model-70b" });
+        const table = surface(page).getByRole("table", { name: "Compare configurations, example-org/example-model-70b" });
         await expect(table).toBeVisible();
         await expect(configurations(page)).toHaveCount(2);
         const told = async (row: number) =>
@@ -1613,7 +1613,7 @@ test.describe("the Monitor", () => {
         await expect.poll(lit).toEqual(VARIANT_RUNS);
 
         // Another figure, another reference.
-        await compare(page).getByRole("radio", { name: "Mean power" }).click();
+        await compare(page).getByRole("radio", { name: "Average power" }).click();
         await expect(cell(page, 0, "middle")).toHaveText("1,004 W");
         await compare(page).getByRole("button", { name: "max-num-seqs 256" }).click();
         await compare(page).getByRole("button", { name: "Compare against this" }).click();
@@ -1631,7 +1631,7 @@ test.describe("the Monitor", () => {
           ...trials.slice(0, -1),
           { ...trials.at(-1)!, model: "example-org/other-model", settings: [] },
         ]);
-        await openComparison(page, "Runs compared (3 configurations)");
+        await openComparison(page, "Compare configurations (3)");
         await expect(compare(page).getByRole("table")).toHaveCount(2);
         await expect(cell(page, 0, "spread")).toContainText("lowest run apart");
         const rings = compare(page).locator('.host-monitor-compare-dot[data-apart="true"]');
@@ -1647,8 +1647,8 @@ test.describe("the Monitor", () => {
         runs = exampleTrials(MIXED_RATES.map(() => null));
         await openComparison(page);
         const choice = compare(page).getByRole("radiogroup", { name: "What is compared" });
-        await expect(choice.getByRole("radio")).toHaveText(["Mean power", "Busy", "Hottest"]);
-        await expect(choice.getByRole("radio", { name: "Mean power" })).toBeChecked();
+        await expect(choice.getByRole("radio")).toHaveText(["Average power", "Busy", "Hottest"]);
+        await expect(choice.getByRole("radio", { name: "Average power" })).toBeChecked();
         await expect(compare(page)).toContainText(
           "No run here has tokens per second for its steady part (that takes a steady part, and the engines' own figures read while it lasted): power and busy share alone do not say which configuration is faster.",
         );
@@ -1659,11 +1659,11 @@ test.describe("the Monitor", () => {
         runs = exampleRecorded();
         await openComparison(page);
         const name = "example-org/example-model-70b · batch-size";
-        await expect(surface(page).getByRole("table", { name: `Runs compared, ${name}` })).toBeVisible();
+        await expect(surface(page).getByRole("table", { name: `Compare configurations, ${name}` })).toBeVisible();
         await expect(compare(page).locator(".host-monitor-compare-model-name")).toHaveText([name]);
         const choice = compare(page).getByRole("radiogroup", { name: "What is compared" });
         await expect(choice.getByRole("radio")).toHaveText([
-          "tokens per s (run record)", "first token s (run record)", "Mean power", "Busy", "Hottest",
+          "tokens per s (run record)", "first token s (run record)", "Average power", "Busy", "Hottest",
         ]);
         await expect(choice.getByRole("radio").first()).toBeChecked();
         const told = async (row: number) =>
@@ -1681,7 +1681,7 @@ test.describe("the Monitor", () => {
         await expect(compare(page).getByRole("columnheader", { name: "Label" })).toBeVisible();
         await expect(trials.locator('[data-part="label"]')).toHaveText(["warm-up", "32-01", "32-02"]);
         await expect(trials.first().locator('[data-part="said"]')).toHaveText('not counted: its record says "warm-up"');
-        await choice.getByRole("radio", { name: "Mean power" }).click();
+        await choice.getByRole("radio", { name: "Average power" }).click();
         await expect(cell(page, 1, "runs")).toHaveText("2 of 3");
         await expect(cell(page, 1, "middle")).toHaveText("1,002 W");
         await expect(trials.first().locator('[data-part="said"]')).toHaveText('not counted: its record says "warm-up"');
@@ -1700,7 +1700,7 @@ test.describe("the Monitor", () => {
       test("the list of runs shows a run's label, and its title all its record says", async ({ page }) => {
         runs = exampleRecorded();
         await openComparison(page);
-        await surface(page).getByRole("button", { name: "Earlier runs (5)" }).click();
+        await surface(page).getByRole("button", { name: "Run history (5)" }).click();
         const rows = surface(page).locator(".host-monitor-earlier-run");
         await expect(rows.locator('[data-part="who"]')).toHaveText(["16-02 · vLLM", "32-02 · vLLM", "16-01 · vLLM", "32-01 · vLLM", "warm-up · vLLM"]);
         await expect(rows.first()).toHaveAttribute("title", /Its own record: 16-02; batch-size 16 \(reference\); it counts; tokens per s 404, first token s 0\.4\./);
@@ -1709,7 +1709,7 @@ test.describe("the Monitor", () => {
 
       test("runs known from their record alone: a lane of their own, rows that say so, and a place along the axis", async ({ page }) => {
         runs = exampleMissed();
-        await openComparison(page, "Runs compared (4 configurations)");
+        await openComparison(page, "Compare configurations (4)");
         const band = surface(page).locator(".host-monitor-runs");
         await expect(band.locator(".host-monitor-run-card")).toHaveText(["●GPU 0", "■GPU 1", "▲GPU 2", "◆GPU 3", "○Recorded only"]);
         const own = band.getByRole("group", { name: "Recorded only", exact: true });
@@ -1773,7 +1773,7 @@ test.describe("the Monitor", () => {
           "from the record only: no run the Monitor recorded belongs to it; its record names no container, so the same run may also be listed as seen",
         );
         // The Monitor's own figure leaves them out.
-        await compare(page).getByRole("radio", { name: "Mean power" }).click();
+        await compare(page).getByRole("radio", { name: "Average power" }).click();
         await expect(configurations(page)).toHaveCount(2);
         await expect(cell(page, 0, "runs")).toHaveText("2");
         await expect(compare(page)).toContainText("2 runs known from their records only are not compared by this figure");
@@ -1784,14 +1784,14 @@ test.describe("the Monitor", () => {
       test("more of them than are answered: a line under the list, by the lane and in their table", async ({ page }) => {
         const answered = exampleMissed();
         runs = (rangeS) => ({ ...answered(rangeS), recordedTruncated: true });
-        await openComparison(page, "Runs compared (4 configurations)");
-        await surface(page).getByRole("button", { name: "Earlier runs (8+)" }).click();
+        await openComparison(page, "Compare configurations (4)");
+        await surface(page).getByRole("button", { name: "Run history (8+)" }).click();
         const CUT = "Not every run known from its record only is shown: choose a shorter range.";
         const note = surface(page).locator(".host-monitor-earlier-note");
         await expect(note).toHaveText(CUT);
         await expect(tabPanel(page, "Runs").locator(".host-monitor-run-note")).toHaveText(CUT);
         await expect(compare(page).locator(".host-monitor-compare-note").filter({ visible: true })).toHaveText([CUT]);
-        const [below, table] = [(await note.boundingBox())!, (await surface(page).getByRole("table", { name: "Earlier runs" }).boundingBox())!];
+        const [below, table] = [(await note.boundingBox())!, (await surface(page).getByRole("table", { name: "Run history" }).boundingBox())!];
         expect(below.y).toBeGreaterThanOrEqual(table.y + table.height - 1);
       });
 
@@ -1800,13 +1800,13 @@ test.describe("the Monitor", () => {
         runs = (rangeS) => ({ ...trials(rangeS), records: null });
         await openComparison(page);
         await expect(compare(page).locator(".host-monitor-compare-model-name")).toHaveText(["example-org/example-model-70b"]);
-        await expect(compare(page).getByRole("radio")).toHaveText(["Tokens per second", "Tokens per Wh", "Mean power", "Busy", "Hottest"]);
+        await expect(compare(page).getByRole("radio")).toHaveText(["Tokens per second", "Tokens per Wh", "Average power", "Busy", "Hottest"]);
         await configurations(page).first().getByRole("button").click();
         await expect(compare(page).locator(".host-monitor-compared-run")).toHaveCount(5);
         await expect(compare(page).getByRole("columnheader", { name: "Steady part" })).toBeVisible();
         await expect(compare(page).getByRole("columnheader", { name: "Label" })).toHaveCount(0);
         await expect(compare(page)).toContainText("Other flags, environment variables, the engine's version and the load are not seen");
-        await surface(page).getByRole("button", { name: "Earlier runs (10)" }).click();
+        await surface(page).getByRole("button", { name: "Run history (10)" }).click();
         await expect(surface(page).locator('.host-monitor-earlier-run [data-part="who"]').first()).toHaveText("vLLM");
       });
 
@@ -1863,7 +1863,7 @@ test.describe("the Monitor", () => {
       await figure(page, "gpus.util").click();
       await showTab(page, "Runs");
       await surface(page).locator(".host-monitor-runs-toggle").click();
-      const table = surface(page).getByRole("table", { name: "Earlier runs" });
+      const table = surface(page).getByRole("table", { name: "Run history" });
       await expect(table.getByRole("columnheader")).toHaveCount(7);
       await expect(surface(page).locator(".host-monitor-run-text")).not.toContainText("whole card's");
       await showTab(page, "Server");
@@ -1955,7 +1955,7 @@ test.describe("the Monitor", () => {
           await expect.poll(() => summaries).toBeGreaterThan(before + 3);
           await showTab(page, "Runs");
           await surface(page).locator(".host-monitor-runs-toggle").click();
-          const table = surface(page).getByRole("table", { name: "Earlier runs" });
+          const table = surface(page).getByRole("table", { name: "Run history" });
           await expect(table.getByRole("columnheader", { name: "Tokens/s" })).toHaveCount(0);
           await showTab(page, "Overview");
           const then = asked.length;
@@ -1979,7 +1979,7 @@ test.describe("the Monitor", () => {
         await figure(page, "gpus.util").click();
         await showTab(page, "Runs");
         await surface(page).locator(".host-monitor-runs-toggle").click();
-        const table = surface(page).getByRole("table", { name: "Earlier runs" });
+        const table = surface(page).getByRole("table", { name: "Run history" });
         await expect(table.getByRole("columnheader").last()).toHaveText("Tokens/s");
         const rows = surface(page).locator(".host-monitor-earlier-run");
         await expect(rows.nth(0).locator('[data-part="tokens"]')).toHaveText("150");
@@ -2213,7 +2213,7 @@ test.describe("the Monitor", () => {
       const cut = "Not every run of this range is shown: choose a shorter range.";
       await expect(band.locator(".host-monitor-runs-message")).toHaveText(cut);
       await expect(band.locator(".host-monitor-run-track")).toHaveCount(4);
-      await expect(surface(page).locator(".host-monitor-runs-toggle")).toHaveText("Earlier runs (1+)");
+      await expect(surface(page).locator(".host-monitor-runs-toggle")).toHaveText("Run history (1+)");
       // A card that has none of them.
       await pick(page, "Cards", "GPU 0");
       await expect(band.locator(".host-monitor-runs-message")).toHaveText(cut);
@@ -2413,7 +2413,7 @@ test.describe("the Monitor", () => {
 
       // The same sentence among all that need a look, by the keyboard too.
       await openEvents(page);
-      await expect(surface(page).locator(".host-monitor-look-text")).toHaveText("1 thing needs a look");
+      await expect(surface(page).locator(".host-monitor-look-text")).toHaveText("1 alert");
       const link = surface(page)
         .locator(".host-monitor-look")
         .getByRole("button", { name: /^The array md0 runs without 1 of its 2 devices · for 4 min$/ });
@@ -2461,10 +2461,10 @@ test.describe("the Monitor", () => {
       events = exampleEvents;
       await open(page);
       await figure(page, "gpus.util").click();
-      await expect(linePart(page, "look")).toContainText("Nothing needs a look");
+      await expect(linePart(page, "look")).toContainText("No alerts");
       await openEvents(page);
       const look = surface(page).locator(".host-monitor-look");
-      await expect(look.locator(".host-monitor-look-text")).toHaveText("Nothing needs a look");
+      await expect(look.locator(".host-monitor-look-text")).toHaveText("No alerts");
       await expect(look.locator(".host-monitor-look-item")).toHaveCount(0);
       const list = surface(page).locator(".host-monitor-events");
       await expect(list).toBeVisible();
@@ -2472,7 +2472,7 @@ test.describe("the Monitor", () => {
 
       watch = { atMs: Date.now(), concerns: [exampleConcern()] };
       const sentence = "GPU 0 is hot: 70 °C, 20 °C under where it slows down · for 4 min";
-      await expect(look.locator(".host-monitor-look-text")).toHaveText("1 thing needs a look");
+      await expect(look.locator(".host-monitor-look-text")).toHaveText("1 alert");
       await expect(look.locator(".host-monitor-look-item")).toHaveText([sentence]);
       await expect(linePart(page, "look")).toContainText(sentence);
 
@@ -2539,7 +2539,7 @@ test.describe("the Monitor", () => {
       // It fits its card: nothing of it is cut.
       expect(await lines.nth(1).evaluate((el) => el.scrollWidth - el.clientWidth)).toBeLessThanOrEqual(0);
       await openEvents(page);
-      await expect(surface(page).locator(".host-monitor-look-text")).toHaveText("1 thing needs a look");
+      await expect(surface(page).locator(".host-monitor-look-text")).toHaveText("1 alert");
       const look = surface(page).locator(".host-monitor-look");
       const link = look.getByRole("button", { name: sentence });
       await expect(link).toBeVisible();
@@ -2594,7 +2594,7 @@ test.describe("the Monitor", () => {
       expect(many.line.bottom - many.line.top).toBeLessThanOrEqual(many.height / 3 + 1);
       // All of them are with the events, and the last one can be reached.
       await openEvents(page);
-      await expect(surface(page).locator(".host-monitor-look-text")).toHaveText("16 things need a look");
+      await expect(surface(page).locator(".host-monitor-look-text")).toHaveText("16 alerts");
       const last = surface(page).locator(".host-monitor-look-item").last();
       await last.scrollIntoViewIfNeeded();
       await expect(last).toBeInViewport();
@@ -2612,7 +2612,7 @@ test.describe("the Monitor", () => {
       await resizeWindow(page, 1920, LOW_PX);
       await figure(page, "gpus.util").click();
       await expect(linePart(page, "look")).toContainText("GPU 0 is hot");
-      await expect(linePart(page, "cards")).toContainText("4 of 4 cards held");
+      await expect(linePart(page, "cards")).toContainText("4 of 4 cards in use");
       await expect(cardsNow(page)).toHaveCount(4);
       // The jump of the figure is over with the first answer.
       await expect(panel(page, "gpus.util")).not.toHaveClass(/is-called/);
@@ -2673,7 +2673,7 @@ test.describe("the Monitor", () => {
       await open(page);
       await resizeWindow(page, 1920, LOW_PX);
       await figure(page, "gpus.power").click();
-      await expect(linePart(page, "look")).toContainText("Nothing needs a look");
+      await expect(linePart(page, "look")).toContainText("No alerts");
       await expect(linePart(page, "more")).toBeHidden();
       await expect(cardsNow(page)).toHaveCount(4);
       await scrollToEnd(page);
@@ -2688,8 +2688,8 @@ test.describe("the Monitor", () => {
       await figure(page, "gpus.util").click();
       await openEvents(page);
       const part = surface(page).locator(".host-monitor-events");
-      const line = part.getByRole("button", { name: "Events (4) · not watched all the time" });
-      const table = surface(page).getByRole("table", { name: "Events" });
+      const line = part.getByRole("button", { name: "Event history (4) · not watched all the time" });
+      const table = surface(page).getByRole("table", { name: "Event history" });
       await expect(line).toHaveAttribute("aria-expanded", "true");
       await expect(table).toBeVisible();
       await line.click();
@@ -2708,7 +2708,7 @@ test.describe("the Monitor", () => {
       await expect(cells('[data-part="held"]')).toHaveText(["still", "–", "–", "2 min"]);
       await expect(cells(".host-monitor-event-detail").nth(1)).toHaveText("Its cards: busy 87% on average, 192 Wh.");
       await expect(part.locator(".host-monitor-events-message")).toHaveText(
-        /^Nothing was watched from .+ to .+: what happened then is not known\. Who held the cards was not read from .+ to .+: runs that began or ended then are told later or not at all\.$/,
+        /^Nothing was watched from .+ to .+: what happened then is not known\. The processes on the cards were not read from .+ to .+: runs that began or ended then are told later or not at all\.$/,
       );
       await expect(part.locator(".host-monitor-more-events")).toBeHidden();
       const view = surface(page).locator(".host-monitor-view");
@@ -2723,7 +2723,7 @@ test.describe("the Monitor", () => {
       await expect.poll(() => askedEvents.length).toBe(1);
       const before = summaries;
       await expect.poll(() => summaries).toBeGreaterThan(before + 1);
-      await expect(detail(page)).toContainText("This server does not tell what happened");
+      await expect(detail(page)).toContainText("This server sends no event history");
       await expect(surface(page).locator(".host-monitor-look")).toBeHidden();
       await expect(surface(page).locator(".host-monitor-events")).toBeHidden();
     });
@@ -2814,7 +2814,7 @@ test.describe("the Monitor", () => {
         "/data is 72 % full · for 4 min",
       ]);
       await expect(overview(page, "look").locator(".host-monitor-overview-all")).toContainText("All 5");
-      await expect(overview(page, "server").locator(".host-monitor-overview-server-line")).toContainText("3 things on the server need a look");
+      await expect(overview(page, "server").locator(".host-monitor-overview-server-line")).toContainText("3 alerts on the server");
 
       // Two charts, and nothing of the other tabs.
       await expect(tabPanel(page, "Overview").locator("canvas")).toHaveCount(2);
@@ -2911,7 +2911,7 @@ test.describe("the Monitor", () => {
 
       // Nobody reads who holds the cards now.
       holders = null;
-      await expect(running).toContainText("Who holds the cards is not known now");
+      await expect(running).toContainText("Which processes are on the cards is not known now");
       await expect(running).not.toContainText("No run is going on");
       await expect(running).not.toContainText("Free");
     });
@@ -2928,14 +2928,14 @@ test.describe("the Monitor", () => {
       await expect(server).toContainText("The server reads healthy");
 
       degrade();
-      await expect(server).toContainText("1 thing on the server needs a look");
+      await expect(server).toContainText("1 alert on the server");
       await expect(look.locator(".host-monitor-overview-concern")).toContainText(["The array md0 runs without 1 of its 2 devices"]);
 
       // A server that does not send its health.
       health = undefined;
       watch = { atMs: Date.now(), concerns: [] };
       await expect(server).toContainText("The server's health is not read here");
-      await expect(look).toContainText("Nothing needs a look");
+      await expect(look).toContainText("No alerts");
       await expect(look.locator(".host-monitor-overview-concern")).toHaveCount(0);
 
       // One that sends it, and does not know it now.
@@ -2949,8 +2949,8 @@ test.describe("the Monitor", () => {
       // What nobody says is not nothing.
       watch = undefined;
       await expect(server).toContainText("The server's health is not known now");
-      await expect(look).toContainText("What needs a look is not known now");
-      await expect(look).not.toContainText("Nothing needs a look");
+      await expect(look).toContainText("Whether there are alerts is not known now");
+      await expect(look).not.toContainText("No alerts");
       await expect(linePart(page, "look")).toBeHidden();
     });
 
@@ -3252,7 +3252,7 @@ test.describe("the Monitor", () => {
       await expect(mapNow(page)).toBeFocused();
 
       holders = exampleHolders();
-      await onEveryTab("4 of 4 cards held: vLLM · example-model-70b +2");
+      await onEveryTab("4 of 4 cards in use: vLLM · example-model-70b +2");
       await expect(part).toHaveAttribute(
         "title",
         "vLLM · example-org/example-model-70b on GPU 0, GPU 1; llama.cpp · example-model-q4.gguf on GPU 2; python · demo on GPU 3",
@@ -3263,7 +3263,7 @@ test.describe("the Monitor", () => {
       await expect(mapNow(page)).toBeFocused();
 
       holders = null;
-      await expect(part).toContainText("Who has the cards is not known");
+      await expect(part).toContainText("Which cards are in use is not known");
     });
 
     test("the line on top says what needs a look on every tab, and leads to its place or to the events", async ({ page }) => {
@@ -3288,7 +3288,7 @@ test.describe("the Monitor", () => {
       await expect(more).toBeHidden();
       await expect(first).toContainText("GPU 0 is hot");
       watch = { atMs: Date.now(), concerns: [] };
-      await expect(first).toContainText("Nothing needs a look");
+      await expect(first).toContainText("No alerts");
       await expect(more).toBeHidden();
       await first.click();
       await expect(detailTitle(page)).toHaveText("Events");
@@ -3424,10 +3424,10 @@ test.describe("the Monitor", () => {
       // The answer for the runs stays as it was: what the summary says decides.
       pause();
       holders = null;
-      await expect(running).toContainText("Who holds the cards is not known now");
+      await expect(running).toContainText("Which processes are on the cards is not known now");
       await expect(running).not.toContainText("No run is going on");
       await summariesLater(3);
-      await expect(running).toContainText("Who holds the cards is not known now");
+      await expect(running).toContainText("Which processes are on the cards is not known now");
       await expect(running).not.toContainText("No run is going on");
 
       // The next answer after the pause can take the 15 seconds between two of them.
@@ -3436,7 +3436,7 @@ test.describe("the Monitor", () => {
       holders = nobody();
       await expect.poll(() => askedRuns.length, { timeout: 20_000 }).toBeGreaterThan(askedBefore);
       await expect(running).toContainText("No run is going on");
-      await expect(running).not.toContainText("Who holds the cards is not known now");
+      await expect(running).not.toContainText("Which processes are on the cards is not known now");
     });
 
     test("the processes on the cards while the reader is paused: who holds the cards is not known, also with the empty list from before", async ({ page }) => {
@@ -3452,7 +3452,7 @@ test.describe("the Monitor", () => {
         holders = list;
         await summariesLater(2);
         await expect(said).toBeVisible();
-        await expect(said).toContainText("Who holds the cards is not known now");
+        await expect(said).toContainText("Which processes are on the cards is not known now");
         await expect(said).not.toContainText("No process is listed");
       }
       cards = {};
@@ -3514,12 +3514,12 @@ test.describe("the Monitor", () => {
       await expect(concerns).toHaveCount(1);
       await expect(concerns).toContainText(SENTENCE);
       await expect(concerns).toHaveAccessibleName(`${SENTENCE}. Opens Server.`);
-      await expect(server).toContainText("1 thing on the server needed a look when the host paused");
+      await expect(server).toContainText("1 alert on the server when the host paused");
       await expect(linePart(page, "look")).toContainText(SENTENCE);
-      await expect(overview(page, "now")).toContainText("Who holds the cards is not known now");
+      await expect(overview(page, "now")).toContainText("Which processes are on the cards is not known now");
 
       await openEvents(page);
-      await expect(surface(page).locator(".host-monitor-look-text")).toHaveText("1 thing needed a look when the host paused");
+      await expect(surface(page).locator(".host-monitor-look-text")).toHaveText("1 alert when the host paused");
       await expect(surface(page).locator(".host-monitor-look-item")).toHaveText([SENTENCE]);
       const row = surface(page).locator(".host-monitor-event").filter({ hasText: "/data" });
       await expect(row.locator('[data-part="what"]')).toContainText(SENTENCE);
@@ -3534,7 +3534,7 @@ test.describe("the Monitor", () => {
         await expect(look).toContainText(`Not read ${during}`);
         await expect(concerns).toHaveCount(0);
         await expect(server).toContainText(`The server is not read ${during}`);
-        await expect(tabPanel(page, "Overview")).not.toContainText(/Nothing needs a look|healthy/);
+        await expect(tabPanel(page, "Overview")).not.toContainText(/No alerts|healthy/);
         await expect(linePart(page, "look")).toBeHidden();
       }
     });
@@ -3809,7 +3809,7 @@ test.describe("the Monitor", () => {
           address: { monitor: "run", run: refFor("c:first") },
           go: async (page) => {
             await showTab(page, "Runs");
-            await surface(page).getByRole("button", { name: "Earlier runs (2)" }).click();
+            await surface(page).getByRole("button", { name: "Run history (2)" }).click();
           },
           row: (page) => earlierRuns(page).first().getByRole("button", { name: "vLLM", exact: true }),
         },
@@ -3824,7 +3824,7 @@ test.describe("the Monitor", () => {
           go: async (page) => {
             await showTab(page, "Runs");
             await chooseRange(page, "6 h");
-            await surface(page).getByRole("button", { name: "Runs compared (2 configurations)" }).click();
+            await surface(page).getByRole("button", { name: "Compare configurations (2)" }).click();
             await surface(page).locator(".host-monitor-compare").getByRole("button", { name: "max-num-seqs 256" }).click();
           },
           row: (page) => surface(page).locator(".host-monitor-compared-run").first().getByRole("button"),
@@ -3876,7 +3876,7 @@ test.describe("the Monitor", () => {
         await openMonitor(page);
         await showTab(page, "Runs");
         await chooseRange(page, "6 h");
-        await surface(page).getByRole("button", { name: "Earlier runs (8)" }).click();
+        await surface(page).getByRole("button", { name: "Run history (8)" }).click();
         await expect(earlierRuns(page)).toHaveCount(8);
 
         const inOrder = ["Result", "Valid or not, and why", "What was varied", "Against the reference", "Its cards", "Over its time"];
@@ -3935,7 +3935,7 @@ test.describe("the Monitor", () => {
         const run = detail(page).getByRole("table", { name: "Recent runs", exact: true }).getByRole("button").first();
         const expectCard = async () => {
           await expect(detailTitle(page)).toHaveText("GPU 2");
-          await expect(sections(page)).toHaveText(["Who holds it now", "After the last release", "Margins", "Recent runs"]);
+          await expect(sections(page)).toHaveText(["Processes on this card now", "After the last release", "Margins", "Recent runs"]);
           await expect(section(page, "After the last release")).toContainText("Held now");
           await expect(detail(page).getByRole("table", { name: "Recent runs", exact: true }).locator(".host-monitor-detail-row")).toHaveCount(2);
         };
@@ -3971,8 +3971,8 @@ test.describe("the Monitor", () => {
         await openMonitor(page);
         await showTab(page, "Runs");
         await chooseRange(page, "6 h");
-        await surface(page).getByRole("button", { name: "Runs compared (2 configurations)" }).click();
-        await surface(page).getByRole("button", { name: "Earlier runs (10)" }).click();
+        await surface(page).getByRole("button", { name: "Compare configurations (2)" }).click();
+        await surface(page).getByRole("button", { name: "Run history (10)" }).click();
         await expect(earlierRuns(page)).toHaveCount(10);
         const row = earlierRuns(page).last().getByRole("button");
         await scrollToEnd(page);
@@ -4095,7 +4095,7 @@ test.describe("the Monitor", () => {
         await expect(surface(page).getByRole("radio", { name: "1 h", exact: true })).toBeChecked();
         expect(addressOf(page)).toEqual(onTab);
 
-        await surface(page).getByRole("button", { name: "Earlier runs (2)" }).click();
+        await surface(page).getByRole("button", { name: "Run history (2)" }).click();
         await earlierRuns(page).first().getByRole("button").click();
         const onDetail = { example: "1", monitor: "run", run: refFor("c:first"), from: "runs", range: "3600" };
         await expectDetail(page, "Runs", RUN_TITLE, onDetail);
@@ -4308,14 +4308,14 @@ test.describe("the Monitor", () => {
         await open(page, "?monitor=card&card=3&from=overview");
         await expectDetail(page, "Overview", "GPU 3", { monitor: "card", card: "3", from: "overview" });
         await expect(sections(page)).toHaveText([
-          "Who holds it now", "After the last release", "Since its last release", "Margins", "Recent runs",
+          "Processes on this card now", "After the last release", "Since its last release", "Margins", "Recent runs",
         ]);
         const since = section(page, "Since its last release");
         const fact = (id: string) => since.locator(`[data-fact="${id}"] .host-monitor-detail-text`);
-        await expect(fact("busy")).toHaveText("mean 68%, highest 78%");
-        await expect(fact("mem")).toHaveText("mean 34 GiB, highest 39 GiB");
-        await expect(fact("power")).toHaveText("mean 510 W, highest 585 W");
-        await expect(fact("temp")).toHaveText("mean 68 °C, highest 78 °C");
+        await expect(fact("busy")).toHaveText("average 68%, peak 78%");
+        await expect(fact("mem")).toHaveText("average 34 GiB, peak 39 GiB");
+        await expect(fact("power")).toHaveText("average 510 W, peak 585 W");
+        await expect(fact("temp")).toHaveText("average 68 °C, peak 78 °C");
         await expect(detailCharts(page)).toHaveCount(4);
         await expect.poll(() => lined(detailCharts(page))).toBe(4);
         // One request for all of them, and not another one with every summary.
@@ -4565,7 +4565,7 @@ test.describe("the Monitor", () => {
           await openMonitor(page);
           await showTab(page, "Server");
           const way = menuButton(page, "More");
-          const item = inMore(page, "What is read");
+          const item = inMore(page, "Data sources");
           for (const press of [(el: Locator) => el.click(), (el: Locator) => el.press("Enter")]) {
             await press(way);
             await expect(item).toBeFocused();
@@ -4576,7 +4576,7 @@ test.describe("the Monitor", () => {
             await expect(way).toBeFocused();
           }
 
-          await pressInMore(page, "What is read");
+          await pressInMore(page, "Data sources");
           await expect(detail(page).locator(".host-monitor-detail-line")).toHaveText([
             "Reading. Nothing is paused.",
             /^Counted since the Monitor started, \d+ \w+ \d\d:\d\d\. Open pages do not change the Monitor's own counts; those of the other parts of DeckTerm follow the pages that are open\.$/,
@@ -4695,7 +4695,7 @@ test.describe("the Monitor", () => {
           await expect(detail(page).locator(".host-monitor-detail-message")).toHaveText("This server does not tell what the Monitor reads.");
           await menuButton(page, "More").click();
           await expect(inMore(page, "Pause GPU sampling")).toBeVisible();
-          await expect(inMore(page, "What is read")).toHaveCount(0);
+          await expect(inMore(page, "Data sources")).toHaveCount(0);
           await summariesLater(3);
           expect([askedReads, askedWindows]).toEqual([0, []]);
         });
@@ -4717,7 +4717,7 @@ test.describe("the Monitor", () => {
           await summariesLater(3);
           expect(askedWindows.map(({ fromS, toS }) => toS - fromS)).toEqual([270]);
 
-          const way = meanwhile.getByRole("button", { name: "What the Monitor reads now", exact: true });
+          const way = meanwhile.getByRole("button", { name: "Data sources now", exact: true });
           for (const press of [() => way.click(), () => way.press("Enter")]) {
             await press();
             await expectDetail(page, "Runs", READS_TITLE, { monitor: "reads", from: "runs" });
@@ -4734,7 +4734,7 @@ test.describe("the Monitor", () => {
           await openMonitor(page);
           await pressInMore(page, "Pause GPU sampling");
           const question = surface(page).getByRole("group", { name: "Pause GPU sampling?", exact: true });
-          const way = question.getByRole("button", { name: "What is read", exact: true });
+          const way = question.getByRole("button", { name: "Data sources", exact: true });
           await way.click();
           await expectDetail(page, "Overview", READS_TITLE, { monitor: "reads", from: "overview" });
           await expect(question).toBeVisible();
@@ -4756,9 +4756,9 @@ test.describe("the Monitor", () => {
           const theSwitch = nowLine(page).getByRole("button", { name: /GPU sampling$/ }).or(inMore(page, "Pause GPU sampling"));
           await expect(theSwitch).toHaveCount(0);
           await menuButton(page, "More").click();
-          await expect(inMore(page, "What is read")).toBeVisible();
+          await expect(inMore(page, "Data sources")).toBeVisible();
           await expect(theSwitch).toHaveCount(0);
-          await inMore(page, "What is read").click();
+          await inMore(page, "Data sources").click();
           await expectDetail(page, "Overview", READS_TITLE, { monitor: "reads", from: "overview" });
           // What is held back beside the cards, and what still runs, stand behind the first line.
           await expect(detail(page).locator(".host-monitor-detail-line")).toHaveText([
@@ -5050,7 +5050,7 @@ test.describe("the Monitor", () => {
       await page.locator("#tools-sheet-monitor").tap();
       await openEvents(page);
       await expect(surface(page).locator(".host-monitor-look-item")).toHaveCount(1);
-      await expect(surface(page).getByRole("table", { name: "Events" })).toBeVisible();
+      await expect(surface(page).getByRole("table", { name: "Event history" })).toBeVisible();
       const parts = surface(page).locator(".host-monitor-look-item, .host-monitor-event > *");
       await expect(parts).toHaveCount(13);
       const right = await parts.evaluateAll((els) => els.map((el) => el.getBoundingClientRect().right));
@@ -5072,7 +5072,7 @@ test.describe("the Monitor", () => {
       await expect(sentences).toHaveCount(16);
       await sentences.last().focus();
       watch = { atMs: Date.now(), concerns: [] };
-      await expect(surface(page).locator(".host-monitor-look-text")).toHaveText("Nothing needs a look");
+      await expect(surface(page).locator(".host-monitor-look-text")).toHaveText("No alerts");
       await expect(detailTitle(page)).toBeFocused();
       await scrollToEnd(page);
       expect(await inSight(page, ".host-monitor-line-look")).toBe(true);
@@ -5085,7 +5085,7 @@ test.describe("the Monitor", () => {
       await page.locator("#tools-sheet-monitor").tap();
       await showTab(page, "Runs");
       await pick(page, "Time range", "6 h");
-      await surface(page).getByRole("button", { name: "Runs compared (2 configurations)" }).tap();
+      await surface(page).getByRole("button", { name: "Compare configurations (2)" }).tap();
       const compare = surface(page).locator(".host-monitor-compare");
       const cards = compare.locator(".host-monitor-compare-row");
       await expect(cards).toHaveCount(2);
@@ -5126,13 +5126,13 @@ test.describe("the Monitor", () => {
       await page.locator("#tools-sheet-monitor").tap();
       await showTab(page, "Runs");
       await pick(page, "Time range", "6 h");
-      await surface(page).getByRole("button", { name: "Runs compared (2 configurations)" }).tap();
+      await surface(page).getByRole("button", { name: "Compare configurations (2)" }).tap();
       const compare = surface(page).locator(".host-monitor-compare");
       const cards = compare.locator(".host-monitor-compare-row");
       await expect(cards).toHaveCount(2);
       await cards.nth(1).getByRole("button").tap();
       await expect(compare.locator('.host-monitor-compared-run [data-part="label"]')).toHaveCount(3);
-      await surface(page).getByRole("button", { name: "Earlier runs (5)" }).tap();
+      await surface(page).getByRole("button", { name: "Run history (5)" }).tap();
       const right = await surface(page)
         .locator(
           ".host-monitor-compare-choice, .host-monitor-compare-model-name, .host-monitor-compare-row > *, .host-monitor-compared-run > *, .host-monitor-compare-sentence, .host-monitor-earlier-run > *",
@@ -5455,7 +5455,7 @@ test.describe("the Monitor", () => {
       expectInside(await edgesOf(nowLine(page).locator(":scope > *")));
 
       await way.tap();
-      await inMore(page, "What is read").tap();
+      await inMore(page, "Data sources").tap();
       await expectDetail(page, "Overview", READS_TITLE, { monitor: "reads", from: "overview" });
       await expect(detail(page).getByRole("heading", { level: 4 })).toHaveText(READS_SECTIONS);
       await expect(detail(page).getByRole("table")).toHaveCount(4);

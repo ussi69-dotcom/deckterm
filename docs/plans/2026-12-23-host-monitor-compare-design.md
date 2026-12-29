@@ -1,5 +1,8 @@
 # Host monitor, slice 12: runs compared: design
 
+Since 29 December 2026 "Runs compared" is "Compare configurations" on the tab Runs, with "Median" and
+"Lowest–highest": see [one screen](2026-12-29-host-monitor-one-screen-design.md).
+
 Date: 23 December 2026. Builds on the record of runs
 ([2026-12-22-host-monitor-runs-design.md](2026-12-22-host-monitor-runs-design.md)), on what a run used
 ([2026-12-22-host-monitor-run-usage-design.md](2026-12-22-host-monitor-run-usage-design.md)) and on the engines' own figures

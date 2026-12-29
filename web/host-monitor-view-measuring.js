@@ -8,7 +8,7 @@
 (function () {
   const RUNS_FAILED_TEXT = "The runs could not be read. Trying again.";
   const USAGE_SENTENCE =
-    "Busy and energy are the cards' figures over a run's time: holders that share a card are each told the whole card's.";
+    "Busy and energy are the cards' figures over a run's time: runs that share a card are each told the whole card's.";
 
   // The columns of each table: the part of a row and its header.
 
@@ -26,7 +26,7 @@
     ["tokens", "Tokens/s"],
     // These only on the cards of a narrow window; a wide row has them in its
     // title.
-    ["power", "Mean power"],
+    ["power", "Average power"],
     ["hottest", "Hottest"],
     ["covered", "Figures for"],
     ["wrote", "Wrote"],
@@ -38,8 +38,8 @@
   const COMPARE_COLUMNS = [
     ["who", "Configuration"],
     ["runs", "Runs"],
-    ["middle", "Middle"],
-    ["range", "Lowest to highest"],
+    ["middle", "Median"],
+    ["range", "Lowest–highest"],
     ["spread", "Spread"],
     ["against", "Against the reference"],
     // Its head has the two ends of the scale.
@@ -78,7 +78,7 @@
       view.ui.earlier = element("div", "earlier");
       view.ui.earlier.id = "host-monitor-earlier";
       view.ui.runsToggle.setAttribute("aria-controls", view.ui.earlier.id);
-      const { table, list, heads } = buildTable("earlier", "earlier-cell", "Earlier runs", RUN_COLUMNS);
+      const { table, list, heads } = buildTable("earlier", "earlier-cell", "Run history", RUN_COLUMNS);
       Object.assign(view.ui, { earlierList: list, earlierHeads: heads });
       view.ui.moreRuns = button("more-runs", "Show more", showMoreRuns);
       view.ui.earlierNote = element("p", "earlier-note", data.RECORDED_CUT_TEXT);
@@ -112,7 +112,7 @@
       // Without a model: runs that are known from their records alone.
       const name = [model ?? "Model not known", axis].filter((part) => part !== null).join(" · ");
       const el = element("section", "compare-model");
-      const { table, list, heads } = buildTable("compare", "compare-cell", `Runs compared, ${name}`, COMPARE_COLUMNS);
+      const { table, list, heads } = buildTable("compare", "compare-cell", `Compare configurations, ${name}`, COMPARE_COLUMNS);
       const scale = buildScaleEnds();
       heads.strip.append(scale.el);
       // The cells beside it say the same in words.
@@ -489,7 +489,7 @@
     // of those known from their record alone. usage, tokens: whether the answer says what
     // a run used and what its engine wrote.
     function drawEarlier(all, { truncated = false, recordedTruncated = false, usage = false, tokens = false }) {
-      write(view.ui.runsToggleText, `Earlier runs (${all.length}${truncated || recordedTruncated ? "+" : ""})`);
+      write(view.ui.runsToggleText, `Run history (${all.length}${truncated || recordedTruncated ? "+" : ""})`);
       view.ui.earlierNote.hidden = !recordedTruncated;
       view.ui.earlierKeys = all.map(({ key }) => key);
       // Newer runs do not push the row with the focus off the list.

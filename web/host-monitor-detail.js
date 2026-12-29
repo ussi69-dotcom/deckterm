@@ -459,7 +459,7 @@
     const count = reference.statistics?.count ?? 0;
     let note = `Not compared: ${own.why}.`;
     if (own.why === null) {
-      const distance = own.difference === null ? "" : `${own.difference} from the middle of the reference, `;
+      const distance = own.difference === null ? "" : `${own.difference} from the median of the reference, `;
       if (own.place === null) {
         note = `Not compared: no run of the reference counts${lacking ? ` ${AMONG_ANSWERED}` : ""}.`;
       } else {
@@ -476,7 +476,7 @@
             fact("value", "This run", own.text),
             fact("reference", "Reference", reference.label, isReference ? "this run is one of its own" : ""),
             fact("count", "Its runs that count", String(count)),
-            fact("middle", "Their middle", reference.middle),
+            fact("middle", "Their median", reference.middle),
             fact("range", "Their range", count === 1 ? "one run" : reference.range),
           ],
           [note],
@@ -508,7 +508,7 @@
           "",
           [
             fact("busy", "Busy", busy),
-            fact("power", "Mean power", power),
+            fact("power", "Average power", power),
             fact("energy", "Energy", energy),
             fact("hottest", "Hottest", hottest),
             // Empty when it is (nearly) all of what was seen of the run.
@@ -558,7 +558,7 @@
   const WHOLE_STEPS =
     "The steps of these charts are whole minutes, or whole quarters of an hour: the first and the last can reach beyond the run.";
   const BEFORE_RELEASE =
-    "The first step of these charts, and the highest values, can include up to a quarter of an hour from before the release.";
+    "The first step of these charts, and the peaks, can include up to a quarter of an hour from before the release.";
   const ONLY_30_DAYS = "Only the last 30 days are drawn: the history is kept no longer.";
   const NOT_BEGUN = "The first whole minute since then has not begun yet.";
   const FOUND_GONE = "Nobody saw the release itself: this counts from when the run was found gone.";
@@ -732,13 +732,13 @@
   const partRead = (coveredS, { fromS, toS }) =>
     data.usageFigures({ firstSeenS: fromS, startedAtS: null, usage: { coveredS, lengthS: toS - fromS } }).covered;
 
-  // The mean and the highest value of a line, as the server worked them out.
+  // The average and the peak of a line over the time, as the server worked them out.
   function figuresFact({ id, series, title, keys: [key] }, answer) {
     const figures = lineIn(answer, key)?.figures ?? null;
     if (figures === null) return fact(id, title, null);
     const { format } = data.panelForSeries(series);
     const read = partRead(figures.coveredS, answer);
-    return fact(id, title, `mean ${format(figures.avg)}, highest ${format(figures.max)}`, read ? `read for ${read}` : "");
+    return fact(id, title, `average ${format(figures.avg)}, peak ${format(figures.max)}`, read ? `read for ${read}` : "");
   }
 
   // released: what lastRelease() gives. null: there is no such section.
@@ -837,7 +837,7 @@
     const held = data.holderRows(summary.holders).filter(({ cards }) => cards.some((card) => card.index === index));
     if (held.length > 0) return told("held", line.text, { title: line.title, held });
     if (!gpu) return told("missing", MISSING);
-    if (line === null) return told("unknown", "This server does not say who holds its cards");
+    if (line === null) return told("unknown", "This server does not say which processes are on its cards");
     if (!holdersKnown) return told("unknown", NOT_NOW);
     // As the line on top counts it: not free by its own figures, or by what the server
     // still says of it.
@@ -845,7 +845,7 @@
   }
 
   function holdersSection(now, index, { runs, told }) {
-    const build = (content) => section("holders", "Who holds it now", content);
+    const build = (content) => section("holders", "Processes on this card now", content);
     if (now.state !== "held") return build({ empty: now.title || now.text });
     const rows = now.held.map(({ id, who, model, cards, running }) => {
       const run = told(id) ? runsIn(runs).find((each) => each.id === id && known(each.endedAtS) === null) : undefined;
@@ -965,7 +965,7 @@
           "",
           [fact("released", "Released", row.ended), fact("now", "Reads now", now.text)],
           [
-            ...(unread ? ["Who held the cards was not read all the time since then."] : []),
+            ...(unread ? ["The processes on the cards were not read all the time since then."] : []),
             busyNote(index, sinceS, { summary, runs, events, missedPolls }),
           ],
         ),

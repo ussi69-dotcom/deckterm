@@ -109,10 +109,10 @@
     free: "",
   };
   const RUNS_SENTENCE =
-    "From the list of holders, read every few seconds: times are that exact, and a very short run can be missing.";
+    "From the list of processes on the cards, read every few seconds: times are that exact, and a very short run can be missing.";
   const NO_ANSWER_TEXT = "The switch got no answer from the server. Try again.";
   // Leads to the place of that, on top and in the question of the switch.
-  const READS_TEXT = "What is read";
+  const READS_TEXT = "Data sources";
   // The causes of a pause (data.pauseCause) that the switch cannot end.
   const HOST_CAUSES = ["host", "both", "unchecked", "first-look"];
 

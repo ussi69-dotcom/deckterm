@@ -8,7 +8,7 @@
 (function () {
   const EVENTS_FAILED_TEXT = "The events could not be read. Trying again.";
   const NO_EVENT_TEXT = "No event in this range";
-  const EVENTS_OLD_TEXT = "What happened is not known now.";
+  const EVENTS_OLD_TEXT = "The event history is not known now.";
 
   // The columns of the table of what happened: the part of a row and its header.
   const EVENT_COLUMNS = [
@@ -35,14 +35,14 @@
     function buildLook() {
       view.ui.look = element("section", "look");
       view.ui.look.hidden = true;
-      view.ui.look.setAttribute("aria-label", "What needs a look");
+      view.ui.look.setAttribute("aria-label", "Alerts");
       const line = element("p", "look-line");
       view.ui.lookMark = element("span", "look-mark");
       view.ui.lookMark.setAttribute("aria-hidden", "true");
       view.ui.lookText = element("span", "look-text");
       line.append(view.ui.lookMark, view.ui.lookText);
       view.ui.lookList = element("ul", "look-list");
-      view.ui.lookList.setAttribute("aria-label", "Things that need a look");
+      view.ui.lookList.setAttribute("aria-label", "Alerts");
       view.ui.look.append(line, view.ui.lookList);
       return view.ui.look;
     }
@@ -51,7 +51,7 @@
     function buildEvents() {
       view.ui.events = element("section", "events");
       view.ui.events.hidden = true;
-      view.ui.events.setAttribute("aria-label", "Events");
+      view.ui.events.setAttribute("aria-label", "Event history");
       view.ui.eventsToggle = button("events-toggle", "", () => {
         view.eventsOpen = !view.eventsOpen;
         drawEvents();
@@ -62,7 +62,7 @@
       view.ui.eventsBox.id = "host-monitor-events";
       view.ui.eventsToggle.setAttribute("aria-controls", view.ui.eventsBox.id);
       view.ui.eventsMessage = element("p", "events-message");
-      const { table, list } = buildTable("events", "event-head", "Events", EVENT_COLUMNS);
+      const { table, list } = buildTable("events", "event-head", "Event history", EVENT_COLUMNS);
       Object.assign(view.ui, { eventsTable: table, eventsList: list });
       view.ui.moreEvents = button("more-events", "Show more", showMoreEvents);
       view.ui.eventsBox.append(view.ui.eventsMessage, table, view.ui.moreEvents);
@@ -122,7 +122,7 @@
     // Why there is neither of the two parts.
     function eventsMessage() {
       if (!view.ui.look.hidden || !view.ui.events.hidden) return "";
-      if (view.summary && view.noEvents) return "This server does not tell what happened";
+      if (view.summary && view.noEvents) return "This server sends no event history";
       return view.summary === null ? data.stateLine(null, { missedPolls: view.missed }).text : "Loading";
     }
 
@@ -150,7 +150,7 @@
       const unwatched = data.unwatchedText(told, { rangeS: view.eventsRangeS });
       const mark = old ? "not known" : data.unwatchedMark(told, { rangeS: view.eventsRangeS });
       const count = told ? ` (${all.length}${told.truncated ? "+" : ""})` : "";
-      write(view.ui.eventsToggleText, `Events${count}${mark ? ` · ${mark}` : ""}`);
+      write(view.ui.eventsToggleText, `Event history${count}${mark ? ` · ${mark}` : ""}`);
       view.ui.eventsToggle.setAttribute("aria-expanded", String(view.eventsOpen));
       view.ui.eventsBox.hidden = !view.eventsOpen;
       view.ui.events.dataset.waiting = String(view.events !== null && view.eventsRangeS !== view.rangeS);
