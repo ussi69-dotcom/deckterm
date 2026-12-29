@@ -1674,7 +1674,7 @@ test("IDE diff tab: a side that could not be read is told in place of the diff, 
   expect([gone.drawn, gone.shown]).toEqual([[], [["p", "muted", "Commit not found"]]]);
 });
 
-test("IDE diff tab: at a reload a tab whose side is not on the server's disk stays; one that is refused goes", async () => {
+test("IDE diff tab: at a reload it goes only on a malformed reference or a refusal; after any other answer, or none, it stays", async () => {
   const EditorTabs = require("./editor-tabs.js");
   const text = textAnswer("x");
   const canReopen = (ref, answers, disk = text) => {
@@ -1699,8 +1699,10 @@ test("IDE diff tab: at a reload a tab whose side is not on the server's disk sta
         [NO_FILE, true],
         [jsonAnswer(400, { error: "Git show failed" }), false],
         [jsonAnswer(403, USER_DISABLED), false],
-        [jsonAnswer(500, {}), false],
-        [null, false],
+        [jsonAnswer(401, {}), false],
+        [jsonAnswer(429, {}), true],
+        [jsonAnswer(500, {}), true],
+        [null, true],
       ]) {
         const answers = Object.fromEntries(commits.map((commit) => [commit, text]));
         expect([ref.mode, failing, answer?.status, await canReopen(ref, { ...answers, [failing]: answer })]).toEqual([
@@ -1720,6 +1722,8 @@ test("IDE diff tab: at a reload a tab whose side is not on the server's disk sta
     [jsonAnswer(403, refused), false],
     [jsonAnswer(403, { ...refused, missing: "yes" }), false],
     [jsonAnswer(403, null), false],
+    [jsonAnswer(400, { error: "Not a file" }), false],
+    [jsonAnswer(500, {}), true],
   ]) {
     expect([await disk.json(), await canReopen({ mode: "working" }, { HEAD: text }, disk)]).toEqual([
       await disk.json(),
@@ -1728,6 +1732,8 @@ test("IDE diff tab: at a reload a tab whose side is not on the server's disk sta
   }
   const unread = jsonAnswer(409, { error: "Git show failed", message: NOT_HERE });
   expect(await canReopen({ mode: "conflict" }, { STAGE2: unread, STAGE3: unread })).toBe(true);
+  // One side without an answer does not outweigh the refusal of the other.
+  expect(await canReopen({ mode: "staged" }, { INDEX: jsonAnswer(403, USER_DISABLED) })).toBe(false);
   // What the tab shows then is the test above.
 });
 

@@ -17829,8 +17829,8 @@ class TerminalManager {
       // Persist descriptors only (never content). Debounced via settingsStore.
       // Also notify the SCM History view so file-scoped (6b) history follows the
       // active editor file when the active tab changes.
-      // Restoring is not a change: tabs that could not be opened again while
-      // the server was away must not be saved as closed.
+      // Restoring is not a change: a tab that the check at a reload left out
+      // must not be saved as closed.
       onChange: (state) => {
         if (!this.restoringEditorTabs)
           this.settingsStore?.set(
@@ -18296,9 +18296,9 @@ class TerminalManager {
   // layer. We attempt the SAME gated load(s) the body mount would do. A file tab
   // is dropped only when the answer says that the file is not there (404) or
   // that the person may not open it (403); after any other failure, no answer
-  // among them, it stays, and opening it says why. A diff tab has rules of its
-  // own (canReopenDiffTab), and no answer drops it. The probe never renders — it
-  // only validates access + existence.
+  // among them, it stays, and opening it says why. A diff tab has a rule of its
+  // own (canReopenDiffTab). The probe never renders — it only validates access +
+  // existence.
   async canReopenTab(tab) {
     // Settings tabs: always restorable — no network probe needed (Codex fix 1,
     // type-scoped restore). filterRestoredTabs handles deduplication.
@@ -18312,45 +18312,44 @@ class TerminalManager {
       );
       return ![403, 404].includes(res.status);
     } catch {
-      return tab.type !== window.EditorTabs.TAB_DIFF;
+      return true;
     }
   }
 
   // Diff-tab revalidation. A diff renders through one or two GATED endpoints
   // depending on its mode; every probe it needs must be "renderable" or the tab
-  // is dropped. Renderable = HTTP 200 OR 404 (a 404 is a legitimate add/delete
-  // side of a diff — e.g. a tracked-but-deleted working file, or a file that
-  // doesn't exist on one of the two compared refs), and 409/502: git could not
-  // read the side (a file that is not on the server's disk, for example), and
-  // the tab says why, as one opened by hand. For the file on the disk a 403 with
-  // `missing` is that 404 where per-user isolation is off (gitDiskSide in
-  // git-error.js). NOT renderable = any other 401/403
-  // (access denied → root no longer authorized), 400 (malformed ref), any other
-  // 5xx (server error), or a network throw — all DROP. We require ALL probes to be
-  // renderable, so an access-denied git side drops even if the working file is
-  // still readable.
+  // is dropped. NOT renderable = 400 (malformed ref) and 401/403 (access denied →
+  // root no longer authorized). Everything else is renderable, no answer too: a
+  // 404 is a legitimate add/delete side of a diff (a file that doesn't exist on
+  // one of the two compared refs), and after any other failure the tab says why,
+  // as one opened by hand. For the file on the disk a 403 with `missing` is that
+  // 404 where per-user isolation is off (gitDiskSide in git-error.js). We require
+  // ALL probes to be renderable, so an access-denied git side drops even if the
+  // working file is still readable.
   async canReopenDiffTab(tab) {
     const r = tab.ref || {};
     const cwd = (r.cwd || this.currentCwd || "").replace(/\/$/, "");
     const mode = r.mode || "working";
 
-    // 200 → fine; 404 → meaningful add/delete side; 409, 502 → the tab says
-    // why the side could not be read; everything else drops.
-    const renderable = (res) => res.ok || [404, 409, 502].includes(res.status);
-    const showProbe = async (commit) =>
-      renderable(
-        await fetch(
-          `/api/git/show?${new URLSearchParams({ cwd, commit, path: r.relPath }).toString()}`,
-        ),
+    // Probe a gated endpoint. `missing`: a 403 that says so is a deleted file.
+    const probe = async (url, { missing = false } = {}) => {
+      const res = await fetch(url).catch(() => null);
+      if (missing && res?.status === 403)
+        return (await res.json().catch(() => null))?.missing === true;
+      return ![400, 401, 403].includes(res?.status);
+    };
+    const showProbe = (commit) =>
+      probe(
+        `/api/git/show?${new URLSearchParams({ cwd, commit, path: r.relPath }).toString()}`,
       );
     const fileProbe = async () => {
       // No guessed place: keep the tab; opening it says git is busy.
       if (await this.gitRepoRootUnknown(cwd)) return true;
       const root = await this.gitRepoRoot(cwd);
       const abs = gitTopFilePath(cwd, r.relPath, root);
-      const res = await fetch(`/api/files/content?path=${encodeURIComponent(abs)}`);
-      if (res.status !== 403) return renderable(res);
-      return (await res.json().catch(() => null))?.missing === true;
+      return probe(`/api/files/content?path=${encodeURIComponent(abs)}`, {
+        missing: true,
+      });
     };
 
     // Map mode → the exact (endpoint, ref) probes the diff actually renders.

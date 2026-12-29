@@ -1366,7 +1366,7 @@ test("a refused read in front of a write sends nothing and keeps the change", as
 test("restoring the editor tabs writes nothing, also when no tab could be opened again", async () => {
   const EditorTabs = require("./editor-tabs.js");
   const { page, sets } = await editorTabsPage(EditorTabs, { "layout.editorTabs": ANN_TABS });
-  page.canReopenTab = async () => false; // the server does not answer
+  page.canReopenTab = async () => false; // the server refuses every one
   await page.restoreEditorTabs();
   expect(page.editorTabs.model.state.tabs).toEqual([]);
   page.canReopenTab = async () => true;
