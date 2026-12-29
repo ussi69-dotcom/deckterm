@@ -730,8 +730,8 @@ const linePart = (page: Page, part: "cards" | "look" | "more") => nowLine(page).
 // What runs now, on Overview: a column for each card, and over them a head for each holder.
 const cardsNow = (page: Page) => surface(page).locator(".host-monitor-overview-card");
 const headsNow = (page: Page) => surface(page).locator(".host-monitor-overview-head");
-// What these stand in, which takes the focus from what leads to the cards.
-const mapNow = (page: Page) => surface(page).getByRole("group", { name: "Running now", exact: true });
+// What these stand in, which takes the focus from what leads to the cards: named by its heading.
+const mapNow = (page: Page) => surface(page).getByRole("region", { name: "Running now", exact: true });
 // Low enough for a tab to be longer than the window.
 const LOW_PX = 560;
 
@@ -1843,7 +1843,8 @@ test.describe("the Monitor", () => {
           await page.keyboard.press("Enter");
           // The oldest run but one of ten.
           if (refs) {
-            const address = { monitor: "run", run: refFor("c:trial-1"), from: "runs", range: "21600" };
+            // With the figure of the toolbar that opened the Monitor.
+            const address = { monitor: "run", run: refFor("c:trial-1"), from: "runs", range: "21600", figure: "busy" };
             await expectDetail(page, "Runs", "vLLM · example-org/example-model-70b", address);
             return;
           }
@@ -2342,7 +2343,7 @@ test.describe("the Monitor", () => {
       // Switched off, or not known any more: the part goes.
       groups = null;
       await expect(part).toHaveCount(0);
-      await expect(surface(page).locator(".host-monitor-panel")).toHaveCount(12);
+      await expect(surface(page).locator(".host-monitor-panel")).toHaveCount(11);
     });
 
     test("the server's health: the array, the table of temperatures and two charts side by side", async ({ page }) => {
@@ -2779,7 +2780,7 @@ test.describe("the Monitor", () => {
       await openMonitor(page);
       await expectTab(page, "Overview");
       await expect(surface(page).locator(".host-monitor-view")).toHaveAttribute("data-tab", "overview");
-      const headings = ["Running now", "What ran on the cards", "Tokens per second", "The cards over time", "Power", "Needs a look", "This server"];
+      const headings = ["Running now", "What ran on the cards", "Tokens per second", "The cards over time", "Power", "Alerts", "This server"];
       await expect(tabPanel(page, "Overview").getByRole("heading", { level: 3 })).toHaveText(headings);
       for (const [part, place] of [["now", 0], ["lanes", 1], ["look", 5], ["server", 6]] as const) {
         await expect(overview(page, part)).toHaveAccessibleName(headings[place]);
@@ -3967,7 +3968,7 @@ test.describe("the Monitor", () => {
         everything();
         runs = exampleTrials();
         await open(page);
-        await resizeWindow(page, 1920, LOW_PX);
+        await resizeWindow(page, 1060, LOW_PX);
         await openMonitor(page);
         await showTab(page, "Runs");
         await chooseRange(page, "6 h");
@@ -4011,7 +4012,7 @@ test.describe("the Monitor", () => {
             return route.fallback();
           },
         );
-        await resizeWindow(page, 1920, LOW_PX);
+        await resizeWindow(page, 1060, LOW_PX);
         const ref = refFor("c:trial-0");
         const address = { monitor: "run", run: ref, from: "runs" };
         await open(page, `?monitor=run&run=${ref}&from=runs`);
