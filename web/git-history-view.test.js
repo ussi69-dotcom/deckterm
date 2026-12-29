@@ -523,7 +523,7 @@ test("a failed file list of the folder before is not carried over to the new fol
 function gitManagerHost() {
   const { readFileSync } = require("node:fs");
   const scm = require("./git-scm.js");
-  const { formatGitError } = require("./git-error.js");
+  const { formatGitError, gitDiskSide, gitShowSide } = require("./git-error.js");
   const app = readFileSync(new URL("./app.js", import.meta.url), "utf8");
   const src = app.slice(app.indexOf("class GitManager {"));
   const bodies = [
@@ -534,6 +534,14 @@ function gitManagerHost() {
     "  renderStashes() {",
     "  renderHistory() {",
     "  clearTimeline() {",
+    "  clearDiff() {",
+    "  async showDiff(path) {",
+    "  async showPatchDiff(path) {",
+    "  async fetchDiffSource(source, relPath, options) {",
+    "  async fetchRevisionContent(ref, relPath, options) {",
+    "  async renderMergeDiff(original, modified, relPath) {",
+    "  async buildMergeView(container, original, modified, relPath) {",
+    "  async showTimelineDiff(index) {",
     "  async showTimeline(path) {",
     "  renderTimeline(path) {",
     "  toggleBranches() {",
@@ -545,7 +553,9 @@ function gitManagerHost() {
       const start = src.indexOf("\n" + signature + "\n");
       return start < 0
         ? ""
-        : src.slice(start, src.indexOf("\n  }\n", start)) + "\n  }";
+        : src
+            .slice(start, src.indexOf("\n  }\n", start))
+            .replace('import("/vendor/codemirror.js")', "loadEditor()") + "\n  }";
     })
     .filter(Boolean);
   const waiting = [];
@@ -561,6 +571,10 @@ function gitManagerHost() {
   const globals = {
     ...scm,
     formatGitError,
+    gitDiskSide,
+    gitShowSide,
+    // The diff editor's code, asked for with the first diff.
+    loadEditor: () => fetchStub("the diff editor"),
     fetch: fetchStub,
     window: { GitTimeline: require("./git-timeline.js") },
     console: { error() {} },
@@ -605,6 +619,7 @@ function gitManagerHost() {
     },
     _refreshGeneration: 0,
     _timelineRequest: 0,
+    _diffRequest: 0,
     panel: {
       classList: { add() {}, remove() {}, toggle() {}, contains: () => false },
       querySelector(sel) {
@@ -613,6 +628,12 @@ function gitManagerHost() {
       },
     },
     getAllFiles: () => [{ path: "a.txt" }],
+    findFile: (path) => ({ path, status: "M" }),
+    statusAbsPath: (path) => `${host.state.root}/${path}`,
+    getDiffLayout: () => "inline",
+    showDiffContent(text) {
+      this.panel.querySelector("#git-diff").innerHTML = text;
+    },
     escapeHtml: (text) => String(text ?? ""),
     truncateMessage: (text) => text,
     formatDate: () => "",
@@ -811,7 +832,7 @@ test("app.js: the file timeline belongs to the file and the folder shown", async
   expect(timeline()).not.toContain("commit of a");
 
   // The folder changes while a history is loading: neither the rows nor the
-  // late answer stay, and a file still selected is asked for in the new one.
+  // late answer stay, and no file is selected until one is picked in the new one.
   host.state.selectedPath = "a.txt";
   void host.showTimeline("a.txt");
   const [late] = waiting.splice(0);
@@ -822,6 +843,10 @@ test("app.js: the file timeline belongs to the file and the folder shown", async
   await settle();
   expect(timeline()).not.toContain("commit of old a");
   await next("/api/git/status?cwd=%2Fnew", (r) => r.answer(statusOf("/new")));
+  await next("/api/git/log?cwd=%2Fnew&limit=30", (r) => r.answer({ commits: [] }));
+  await next("/api/git/stash", (r) => r.answer({ stashes: [] }));
+  expect([waiting, timeline()]).toEqual([[], expect.stringContaining("Select a file")]);
+  void host.showTimeline("a.txt");
   await next("/api/git/log?cwd=%2Fnew&path=a.txt", (r) =>
     r.answer({ commits: [commitNamed("commit of new a", "d")] }),
   );
@@ -1220,4 +1245,103 @@ test("app.js: the IDE's Branches section is cleared at once, and read in place o
   await next("/api/git/status", (r) => r.answer(statusOf("/new")));
   expect(calls).toEqual(["cleared", "read"]);
   expect(waiting.map((r) => r.url)).toEqual(["/api/git/log?cwd=%2Fnew&limit=30"]);
+});
+
+// ── The diff pane of the Git panel after a change of folder ─────────────────
+
+// The panel in /old after its status, with no file chosen.
+async function panelInOldFolder() {
+  const panel = gitManagerHost();
+  const { host, next } = panel;
+  void host.refresh();
+  await next("/api/git/status", (r) => r.answer(statusOf("/old")));
+  await next("/api/git/log", (r) => r.answer({ commits: [] }));
+  await next("/api/git/stash", (r) => r.answer({ stashes: [] }));
+  const pane = host.panel.querySelector("#git-diff");
+  const title = host.panel.querySelector("#git-diff-title");
+  return { ...panel, pane, title, shown: () => [title.textContent, pane.innerHTML] };
+}
+
+test("app.js: another folder empties the diff pane and forgets the selected file; the same folder changes nothing of them", async () => {
+  const { host, next, shown } = await panelInOldFolder();
+  Object.assign(host.state, {
+    selectedPath: "a.txt",
+    selectedIndex: 3,
+    selectedUntracked: true,
+    diffMode: "commit",
+    selectedCommit: "abc",
+  });
+  let ended = 0;
+  host._mergeView = { destroy: () => void ended++ };
+  host.panel.querySelector("#git-diff-title").textContent = "a.txt @ abc";
+  host.panel.querySelector("#git-diff").innerHTML = "text of the old folder";
+
+  void host.refresh();
+  await next("/api/git/status", (r) => r.answer(statusOf("/old")));
+  await next("/api/git/log", (r) => r.answer({ commits: [] }));
+  await next("/api/git/stash", (r) => r.answer({ stashes: [] }));
+  expect(shown()).toEqual(["a.txt @ abc", "text of the old folder"]);
+  expect([host.state.selectedPath, host.state.selectedCommit, ended]).toEqual(["a.txt", "abc", 0]);
+
+  host.state.cwd = "/new";
+  void host.refresh();
+  const empty = { selectedPath: null, selectedIndex: -1, selectedUntracked: false, diffMode: "working", selectedCommit: null };
+  // At once, and after the status, also when it lists a file of the same name.
+  expect(shown()).toEqual(["Diff", ""]);
+  expect(host.state).toMatchObject(empty);
+  await next("/api/git/status", (r) => r.answer(statusOf("/new")));
+  expect(shown()).toEqual(["Diff", ""]);
+  expect(host.state).toMatchObject(empty);
+  expect([host._mergeView, ended]).toEqual([null, 1]);
+});
+
+test("app.js: a diff of the folder before that comes late is not drawn, and asks nothing more", async () => {
+  const side = (r) => r.answer({ content: "old" });
+  const press = {
+    file: (host) => void host.showDiff("a.txt"),
+    history: (host) => {
+      host.state.timelineEntries = [{ hash: "c2", shortHash: "c2" }, { hash: "c1", shortHash: "c1" }];
+      host.state.timelinePath = "a.txt";
+      void host.showTimelineDiff(0);
+    },
+  };
+  const unreadable = (r) => r.answer({ error: "Binary file cannot be edited" }, 415);
+  // What is answered before the panel moves, and what comes after it.
+  for (const [name, open, before, late] of [
+    ["the two sides", press.file, [], side],
+    ["a side that would fall back to the patch", press.file, [], unreadable],
+    ["the patch", press.file, [unreadable, unreadable], (r) => r.answer({ diff: "old patch" })],
+    ["a patch that failed", press.file, [unreadable, unreadable], (r) => r.answer({ error: "Git diff failed" }, 400)],
+    ["a patch without an answer", press.file, [unreadable, unreadable], (r) => r.fail()],
+    ["the diff editor", press.file, [side, side], (r) => r.answer({})],
+    ["an editor that did not load", press.file, [side, side], (r) => r.fail()],
+    ["a revision", press.history, [], side],
+    ["a revision that failed", press.history, [], (r) => r.answer({ error: "Git show failed" }, 502)],
+  ]) {
+    const { host, waiting, shown } = await panelInOldFolder();
+    open(host);
+    for (const answer of before) answer(waiting.shift());
+    await settle();
+    const pending = waiting.splice(0);
+    expect([name, pending.length > 0]).toEqual([name, true]);
+    host.state.cwd = "/new";
+    void host.refresh();
+    for (const request of pending) late(request);
+    await settle();
+    expect([name, ...shown()]).toEqual([name, "Diff", ""]);
+    expect([name, waiting.map((r) => r.url)]).toEqual([name, ["/api/git/status?cwd=%2Fnew"]]);
+  }
+});
+
+test("app.js: a refresh of the same folder does not stop the diff that is being read", async () => {
+  const { host, waiting, shown } = await panelInOldFolder();
+  void host.showDiff("a.txt");
+  const pending = waiting.splice(0);
+  void host.refresh();
+  for (const request of pending) request.answer({ error: "Binary file cannot be edited" }, 415);
+  await settle();
+  const patch = waiting.find((r) => r.url.startsWith("/api/git/diff?"));
+  patch.answer({ diff: "the patch" });
+  await settle();
+  expect(shown()).toEqual(["a.txt (Working Tree)", "the patch"]);
 });

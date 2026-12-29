@@ -4033,6 +4033,8 @@ class GitManager {
     this._refreshGeneration = 0;
     // Counts the timeline requests: only the newest one's answer is shown.
     this._timelineRequest = 0;
+    // The same for the diff pane.
+    this._diffRequest = 0;
     this.init();
   }
 
@@ -4758,8 +4760,8 @@ class GitManager {
     const generation = ++this._refreshGeneration;
     const stale = () => generation !== this._refreshGeneration;
 
-    // The commit list, the stashes, the file timeline and the branches belong to
-    // one folder: another folder starts with empty ones, not with the rows of the one before.
+    // The commit list, the stashes, the file timeline, the branches, the selected
+    // file and its diff belong to one folder: another folder starts without them.
     if (this.state.historyCwd !== cwd) {
       this.state.historyCwd = cwd;
       this.state.commits = [];
@@ -4774,6 +4776,14 @@ class GitManager {
       this.renderStashes();
       this.clearTimeline();
       this.renderBranches();
+      this.state.selectedPath = null;
+      this.state.selectedIndex = -1;
+      this.state.selectedUntracked = false;
+      this.state.selectedCommit = null;
+      this.state.diffMode = "working";
+      this.updateDiffModeUI();
+      this.highlightSelectedFile();
+      this.clearDiff();
       tm?.scmView?.clearBranches?.();
     }
 
@@ -4966,12 +4976,7 @@ class GitManager {
     this.renderSyncState();
     this.renderStashes();
     this.renderHistory();
-    const diffTitle = this.panel.querySelector("#git-diff-title");
-    if (diffTitle) diffTitle.textContent = "Diff";
-    const diffEl = this.panel.querySelector("#git-diff");
-    if (diffEl) diffEl.innerHTML = "";
-    this._mergeView?.destroy?.();
-    this._mergeView = null;
+    this.clearDiff();
     this.panel.querySelector("#git-files").innerHTML = notRepository
       ? notRepositoryStateHtml(cwd, (t) => this.escapeHtml(t))
       : `<p class="error">${this.escapeHtml(this.state.error)}</p>`;
@@ -5742,9 +5747,26 @@ class GitManager {
     return "..." + path.slice(-maxLen + 3);
   }
 
+  // Empties the diff pane, as before a file is chosen; a diff still on its way
+  // is dropped when it comes.
+  clearDiff() {
+    this._diffRequest += 1;
+    const diffTitle = this.panel.querySelector("#git-diff-title");
+    if (diffTitle) diffTitle.textContent = "Diff";
+    const diffEl = this.panel.querySelector("#git-diff");
+    if (diffEl) {
+      diffEl.innerHTML = "";
+      // Without a file the timeline view has no diff pane (updateRightViewUI).
+      diffEl.classList.toggle("hidden", this.state.rightView === "timeline");
+    }
+    this._mergeView?.destroy?.();
+    this._mergeView = null;
+  }
+
   async showDiff(path) {
     if (window.AccessDenied?.callerAccountOff?.())
       return window.terminalManager?.explainAccountOff?.();
+    const request = ++this._diffRequest;
     const mode = this.state.diffMode || "working";
     this.state.selectedPath = path || this.state.selectedPath;
     const resolvedPath = path || this.state.selectedPath;
@@ -5779,6 +5801,8 @@ class GitManager {
         }),
         this.fetchDiffSource(sources.modified, resolvedPath),
       ]);
+      // Another diff or another folder is shown by now.
+      if (request !== this._diffRequest) return;
       if (original === null || modified === null) {
         // Binary/unreadable on either side — the unified patch still renders,
         // or says why it cannot.
@@ -5787,6 +5811,7 @@ class GitManager {
       }
       await this.renderMergeDiff(original, modified, resolvedPath);
     } catch (err) {
+      if (request !== this._diffRequest) return;
       console.warn("Merge diff failed, falling back to patch:", err);
       await this.showPatchDiff(resolvedPath);
     }
@@ -5797,6 +5822,7 @@ class GitManager {
     // The top folder of the status this path was listed by, read here before
     // any wait: a status that arrives meanwhile must not change it (gitTopBody).
     const seenTop = this.state.root;
+    const request = this._diffRequest;
     try {
       const cwd = this.state.cwd || this.currentCwd;
       const mode = this.state.diffMode || "working";
@@ -5813,6 +5839,7 @@ class GitManager {
 
       const res = await fetch(`/api/git/diff?${params.toString()}`);
       const data = await res.json();
+      if (request !== this._diffRequest) return;
 
       if (data.error) {
         // formatGitError adds the server's reason (a refused path call says
@@ -5825,6 +5852,7 @@ class GitManager {
 
       this.showDiffContent(data.diff, path || "");
     } catch (err) {
+      if (request !== this._diffRequest) return;
       console.error("Diff error:", err);
       this.panel.querySelector("#git-diff").innerHTML =
         '<p class="error">Failed to load diff</p>';
@@ -5887,6 +5915,10 @@ class GitManager {
 
   async renderMergeDiff(original, modified, relPath) {
     const container = this.panel.querySelector("#git-diff");
+    // The first diff waits for the editor's code.
+    const request = this._diffRequest;
+    this.cm ||= await import("/vendor/codemirror.js");
+    if (request !== this._diffRequest) return;
     this._mergeView?.destroy?.();
     this._mergeView = null;
     this._mergeView = await this.buildMergeView(
@@ -6078,6 +6110,7 @@ class GitManager {
       return;
     }
 
+    const request = ++this._diffRequest;
     const diffEl = this.panel.querySelector("#git-diff");
     if (diffEl) diffEl.classList.remove("hidden");
     diffEl.innerHTML = '<p class="muted">Loading…</p>';
@@ -6094,6 +6127,7 @@ class GitManager {
         this.fetchRevisionContent(prevRef, path, { noCommitIsEmpty: !prevEntry }),
         this.fetchRevisionContent(ref, path),
       ]);
+      if (request !== this._diffRequest) return;
       const error = original.error || modified.error;
       if (error) {
         diffEl.innerHTML = `<p class="error">${this.escapeHtml(error)}</p>`;
@@ -6101,6 +6135,7 @@ class GitManager {
       }
       await this.renderMergeDiff(original.text, modified.text, path);
     } catch (err) {
+      if (request !== this._diffRequest) return;
       console.error("Timeline diff error:", err);
       diffEl.innerHTML = '<p class="error">Failed to load revision diff</p>';
     }

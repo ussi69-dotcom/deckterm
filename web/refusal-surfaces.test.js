@@ -1026,7 +1026,7 @@ test("a press in an open Git panel sends nothing while the account is turned off
       commitWith: [{ message: "one" }],
     };
     const git = buildMethods(
-      [...Object.keys(presses), "refresh", "showPatchDiff", "fetchDiffSource", "fetchRevisionContent", "statusAbsPath", "renderStatusFailure"],
+      [...Object.keys(presses), "refresh", "showPatchDiff", "fetchDiffSource", "fetchRevisionContent", "statusAbsPath", "renderStatusFailure", "clearDiff"],
       {
         ...GitScm,
         formatGitError,
@@ -1077,6 +1077,7 @@ test("a press in an open Git panel sends nothing while the account is turned off
           timelineEntries: [{ hash: "abc", shortHash: "abc" }],
         };
         git._timelineRequest = 0;
+        git._diffRequest = 0;
         asked.length = 0;
         explained = 0;
         const result = await git[name](...args);
@@ -1470,6 +1471,7 @@ function historyDiff(answers, asked) {
   );
   const drawn = [];
   Object.assign(git, {
+    _diffRequest: 0,
     panel: { querySelector: () => element },
     state: {
       cwd: "/x",
@@ -1546,6 +1548,7 @@ async function panelDiff(mode, answers, { disk = textAnswer("disk"), file = { pa
     APP.indexOf("\nclass GitManager {"),
   );
   Object.assign(git, {
+    _diffRequest: 0,
     panel: { querySelector: () => element },
     state: { cwd: "/x", root: "/x", diffMode: mode, selectedCommit: commit },
     findFile: () => file,
