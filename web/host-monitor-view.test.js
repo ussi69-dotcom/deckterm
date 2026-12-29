@@ -459,7 +459,9 @@ function harness({ summaries = [reply(200, answer())], history = null, quietRepl
   const pressOn = (target) => {
     for (const fn of [...pressed]) fn({ target });
   };
-  const rangeButton = (label) => all("range").find((el) => el.textContent === label);
+  // The button of a range, or its entry in the menu that has those without one.
+  const rangeButton = (label) =>
+    [...all("range"), ...one("other-ranges").find("host-monitor-menu-item")].find((el) => el.textContent === label);
   const chartOf = (series) => state.charts.find((chart) => panel(series).contains(chart.el));
   return { state, doc, root, view, advance, one, all, lanes, panel, click, open, show, pick, chosenIn, pressed, pressOn, rangeButton, chartOf };
 }
@@ -483,6 +485,16 @@ const toEvents = async (page) => {
 const cardsOf = (page) => page.all("overview-card");
 const busyOf = (page) => page.all("overview-busy").map((el) => el.textContent);
 const cardNotes = (page) => page.all("overview-note").map((el) => el.textContent);
+// A menu's button, and an entry by its label: undefined while the menu has none like that.
+const menuButton = (page, menu) => page.one(menu).find("host-monitor-menu-button")[0];
+const entryIn = (page, menu, label) => page.one(menu).find("host-monitor-menu-item").find((el) => el.textContent === label);
+const readsEntry = (page) => entryIn(page, "more", "What is read");
+// The switch for the reader: "Resume" on the line while it is paused, else in the menu "More".
+const switchOf = (page) => (page.one("resume").hidden ? entryIn(page, "more", "Pause GPU sampling") : page.one("resume"));
+const switchText = (page) => {
+  const el = switchOf(page);
+  return el && (el.getAttribute("aria-label") ?? el.textContent);
+};
 const spokenOf = (page) => cardsOf(page).map((el) => el.getAttribute("aria-label").replace(/ Opens this card\.$/, ""));
 
 const SERVER_KEYS = ["host.cpu", "host.mem", "host.load"];
@@ -534,7 +546,7 @@ describe("asking the server", () => {
     await open();
     for (const [label, seconds, refreshMs] of [
       ["24 h", 86_400, 60_000],
-      ["7 d", 604_800, 300_000],
+      ["7 days", 604_800, 300_000],
     ]) {
       state.asked.length = 0;
       await click(rangeButton(label));
@@ -562,7 +574,7 @@ describe("asking the server", () => {
     await wake();
     expect([state.summaries, state.timers.size]).toEqual([0, 0]);
     await open();
-    await click(rangeButton("30 d"));
+    await click(rangeButton("30 days"));
     state.hidden = true;
     state.summaries = 0;
     state.asked.length = 0;
@@ -713,7 +725,7 @@ describe("when the server says no", () => {
     expect(first.root.textContent).toBe("The Monitor is not available for this sign-in.");
     const second = onCharts({ summaries: [reply(200, paused())], quietReplies: [reply(403, {})] });
     await second.open();
-    await second.click(second.one("quiet-button"));
+    await second.click(switchOf(second));
     await second.click(second.one("confirm-pause"));
     expect(second.root.textContent).toBe("The Monitor is not available for this sign-in.");
   });
@@ -1160,7 +1172,7 @@ describe("who holds the cards", () => {
       quietReplies: [reply(200, { quiet: true, quietState: "on", quietSinceMs: START_MS })],
     });
     await page.open();
-    await page.click(page.one("quiet-button"));
+    await page.click(switchOf(page));
     await page.click(page.one("confirm-pause"));
     expect(lines(page)).toEqual(Array(4).fill("held by n/a."));
     expect([rowsOf(page), noneOf(page)]).toEqual([[], "Who holds the cards is not known now"]);
@@ -1172,7 +1184,7 @@ describe("who holds the cards", () => {
       quietReplies: [reply(200, { quiet: true, quietState: "on", quietSinceMs: START_MS })],
     });
     await page.open();
-    await page.click(page.one("quiet-button"));
+    await page.click(switchOf(page));
     await page.click(page.one("confirm-pause"));
     expect(lines(page)).toEqual([".", "."]);
     expect(page.one("holders").hidden).toBe(true);
@@ -1345,7 +1357,7 @@ describe("runs over time", () => {
       // Also in a range whose history is asked for once in five minutes.
       const long = withRuns((rangeS) => (rangeS === 900 ? runsReply(rangeS, []) : reply(500, {})));
       await long.open();
-      await long.click(long.rangeButton("7 d"));
+      await long.click(long.rangeButton("7 days"));
       await long.advance(15_000);
       expect(long.state.askedRuns).toEqual([900, 604_800, 604_800]);
     });
@@ -1426,7 +1438,7 @@ describe("runs over time", () => {
           { history: (keys) => reply(200, { t, stepS: 3600, series: keys.map((key) => ({ key, avg: t.map(() => 1) })) }) },
         );
         await page.open();
-        await page.click(page.rangeButton("30 d"));
+        await page.click(page.rangeButton("30 days"));
         return page;
       };
 
@@ -1764,9 +1776,10 @@ describe("runs over time", () => {
       test("nothing takes the focus that was elsewhere", async () => {
         const page = changing([running], []);
         await page.open();
-        page.one("range-menu").focus();
+        const elsewhere = menuButton(page, "all-ranges");
+        elsewhere.focus();
         await page.advance(15_000);
-        expect(place(page)).toBe("range-menu");
+        expect(page.doc.activeElement).toBe(elsewhere);
       });
 
       test("newer rows do not push the focused one off the list", async () => {
@@ -1782,7 +1795,7 @@ describe("runs over time", () => {
         expect(page.one("more-runs").hidden).toBe(true);
         // Left again, it is a row like the others.
         last.fire("blur", {}, false);
-        page.one("range-menu").focus();
+        menuButton(page, "all-ranges").focus();
         await page.advance(15_000);
         expect(rowsOf(page)).toHaveLength(10);
       });
@@ -1814,9 +1827,10 @@ describe("runs over time", () => {
         }
         const elsewhere = withRuns((rangeS, count) => (count === 1 ? runsReply(rangeS, [running]) : reply(404, {})), four);
         await elsewhere.open();
-        elsewhere.one("quiet-button").focus();
+        const more = menuButton(elsewhere, "more");
+        more.focus();
         await elsewhere.advance(15_000);
-        expect(place(elsewhere)).toBe("quiet-button");
+        expect(elsewhere.doc.activeElement).toBe(more);
       });
 
       test("the line itself goes with the last ended run", async () => {
@@ -2949,34 +2963,45 @@ describe("runs over time", () => {
 });
 
 describe("ranges and the cursor", () => {
-  test("the range is a group of buttons on wide windows and a menu on narrow ones, kept in step", async () => {
-    const { state, open, one, all, click, rangeButton } = onCharts();
+  test("the usual ranges are a group of buttons with a menu for the others; a narrow window has one menu for all, kept in step", async () => {
+    const page = onCharts();
+    const { state, open, one, all, click, pick, chosenIn, rangeButton } = page;
     await open();
-    expect(one("ranges").getAttribute("role")).toBe("radiogroup");
+    expect([one("ranges").getAttribute("role"), one("ranges").getAttribute("aria-label")]).toEqual(["radiogroup", "Time range"]);
     const checked = () => all("range").filter((el) => el.getAttribute("aria-checked") === "true").map((el) => el.textContent);
-    expect(all("range").length).toBe(7);
-    expect(checked()).toEqual(["15 min"]);
+    const labels = (menu) => one(menu).find("host-monitor-menu-item").map((el) => el.textContent);
+    // What is chosen in the group, on the menu beside it and how that is told, and in the one for all.
+    const told = () => [checked(), chosenIn("other-ranges"), menuButton(page, "other-ranges").getAttribute("aria-label"), chosenIn("all-ranges")];
+    expect(all("range").map((el) => el.textContent)).toEqual(["15 min", "1 h", "6 h", "24 h"]);
+    expect(labels("other-ranges")).toEqual(["5 min", "7 days", "30 days"]);
+    expect(labels("all-ranges")).toEqual(["5 min", "15 min", "1 h", "6 h", "24 h", "7 days", "30 days"]);
+    expect(told()).toEqual([["15 min"], "Other", "Other time range", "15 min"]);
+    expect(menuButton(page, "all-ranges").getAttribute("aria-label")).toBe("Time range: 15 min");
     await click(rangeButton("1 h"));
-    expect(checked()).toEqual(["1 h"]);
-    expect(one("range-menu").value).toBe("3600");
-    one("range-menu").value = "300";
-    one("range-menu").fire("change");
+    expect(told()).toEqual([["1 h"], "Other", "Other time range", "1 h"]);
+    expect(menuButton(page, "other-ranges").dataset.chosen).toBe("false");
+
+    // One of the menu: its button says so, and the group is still one stop for the Tab key.
+    await pick("other-ranges", "7 days");
+    expect(told()).toEqual([[], "7 days", "Other time range: 7 days", "7 days"]);
+    expect([menuButton(page, "other-ranges").dataset.chosen, state.asked.at(-1)[0]]).toEqual(["true", 604_800]);
+    expect(all("range").map((el) => el.tabIndex)).toEqual([0, -1, -1, -1]);
+    await pick("all-ranges", "24 h");
+    expect(told()).toEqual([["24 h"], "Other", "Other time range", "24 h"]);
+    expect(state.asked.at(-1)[0]).toBe(86_400);
+    // The arrows move inside the group.
+    expect(all("range").map((el) => el.tabIndex)).toEqual([-1, -1, -1, 0]);
+    all("range")[3].fire("keydown", { key: "ArrowRight" });
     await settle();
-    expect(checked()).toEqual(["5 min"]);
-    expect(state.asked.at(-1)[0]).toBe(300);
-    // One stop for the Tab key; the arrows move inside the group.
-    expect(all("range").map((el) => el.tabIndex)).toEqual([0, -1, -1, -1, -1, -1, -1]);
-    all("range")[0].fire("keydown", { key: "ArrowLeft" });
-    await settle();
-    expect(checked()).toEqual(["30 d"]);
+    expect([checked(), page.doc.activeElement === all("range")[0]]).toEqual([["15 min"], true]);
   });
 
   test("opened without a range it shows the last six hours", async () => {
-    const { state, view, all, one } = onOverview({ runs: () => reply(200, { fromS: 0, toS: 1, runs: [], truncated: false, unknown: [] }) });
+    const { state, view, all, chosenIn } = onOverview({ runs: () => reply(200, { fromS: 0, toS: 1, runs: [], truncated: false, unknown: [] }) });
     view.open();
     await settle();
     expect(all("range").filter((el) => el.getAttribute("aria-checked") === "true").map((el) => el.textContent)).toEqual(["6 h"]);
-    expect([one("range-menu").value, state.asked, state.askedRuns]).toEqual(["21600", [[21_600, [TOTAL_POWER]]], [21_600]]);
+    expect([chosenIn("all-ranges"), state.asked, state.askedRuns]).toEqual(["6 h", [[21_600, [TOTAL_POWER]]], [21_600]]);
     // Nobody chose it: the page has nothing to write into its address.
     expect(state.places).toEqual([]);
   });
@@ -3202,10 +3227,10 @@ describe("the quiet switch", () => {
       quietReplies: [slow],
     });
     await h.open();
-    const button = h.one("quiet-button");
-    expect(button.textContent).toBe("Pause GPU sampling");
+    expect([switchText(h), h.one("resume").hidden]).toEqual(["Pause GPU sampling", true]);
     expect(h.one("confirm").hidden).toBe(true);
-    await h.click(button);
+    await h.click(menuButton(h, "more"));
+    await h.click(switchOf(h));
     expect(h.state.quiet).toEqual([]);
     expect(h.one("confirm").hidden).toBe(false);
     expect(h.one("confirm-text").textContent).toBe(
@@ -3215,13 +3240,16 @@ describe("the quiet switch", () => {
     await h.click(h.one("confirm-pause"));
     expect(h.state.quiet).toEqual([true]);
     expect(h.one("confirm").hidden).toBe(true);
-    expect(button.disabled).toBe(true);
+    // Nobody can press it again before the answer.
+    expect(switchOf(h)).toBeUndefined();
     // Nothing is called paused before the server says so.
     expect(h.one("state-text").textContent).toBe("Live · 3 s ago");
     release(done());
     await settle();
-    expect(button.disabled).toBe(false);
-    expect(button.textContent).toBe("Resume GPU sampling");
+    // "Resume" stands on the line while it is paused, and has the keyboard now.
+    const resume = h.one("resume");
+    expect([resume.hidden, resume.disabled, resume.textContent, resume.getAttribute("aria-label")]).toEqual([false, false, "Resume", "Resume GPU sampling"]);
+    expect([switchOf(h) === resume, h.doc.activeElement === resume]).toEqual([true, true]);
     expect(h.one("state-text").textContent).toBe("GPU sampling paused");
     expect(h.state.summaries).toBe(2);
   });
@@ -3237,7 +3265,7 @@ describe("the quiet switch", () => {
     };
     expect(drawn.busy()).toEqual(["100%", "10%"]);
     expect(drawn.values()[0]).toBe("Mean 55%");
-    await h.click(h.one("quiet-button"));
+    await h.click(switchOf(h));
     await h.click(h.one("confirm-pause"));
     expect(h.state.summaries).toBe(2);
     return { ...h, ...drawn };
@@ -3270,11 +3298,17 @@ describe("the quiet switch", () => {
   test("Cancel and Escape ask nothing and give the focus back", async () => {
     const h = harness();
     await h.open();
-    await h.click(h.one("quiet-button"));
+    await h.click(switchOf(h));
     await h.click(h.one("confirm-cancel"));
     expect(h.one("confirm").hidden).toBe(true);
-    expect(h.doc.activeElement).toBe(h.one("quiet-button"));
-    await h.click(h.one("quiet-button"));
+    // To the menu that has it, or to "Resume" itself.
+    expect(h.doc.activeElement).toBe(menuButton(h, "more"));
+    const resuming = harness({ summaries: [reply(200, paused())] });
+    await resuming.open();
+    await resuming.click(switchOf(resuming));
+    await resuming.click(resuming.one("confirm-cancel"));
+    expect(resuming.doc.activeElement).toBe(resuming.one("resume"));
+    await h.click(switchOf(h));
     expect(h.one("confirm").fire("keydown", { key: "Escape" }).stopped).toBe(true);
     expect(h.one("confirm").hidden).toBe(true);
     expect(h.state.quiet).toEqual([]);
@@ -3291,7 +3325,7 @@ describe("the quiet switch", () => {
     const open = async (body, quietReplies = [started()]) => {
       const h = harness({ summaries: [reply(200, body)], quietReplies });
       await h.open();
-      await h.click(h.one("quiet-button"));
+      await h.click(switchOf(h));
       return h;
     };
 
@@ -3331,7 +3365,7 @@ describe("the quiet switch", () => {
       const bodies = [answer({ holders: holding }), answer({ gpus: idle, holders: null }), answer({ gpus: idle, holders: nobody })];
       const h = harness({ summaries: bodies.map((body) => reply(200, body)) });
       await h.open();
-      await h.click(h.one("quiet-button"));
+      await h.click(switchOf(h));
       expect(asked(h)).toBe(RUNNING);
       for (const words of [UNKNOWN, ""]) {
         await h.advance(5000);
@@ -3350,7 +3384,7 @@ describe("the quiet switch", () => {
         const still = reply(200, paused(overrides));
         const h = harness({ summaries: [still, still, reply(200, answer())], quietReplies: [started()] });
         await h.open();
-        await h.click(h.one("quiet-button"));
+        await h.click(switchOf(h));
         expect(h.state.quiet).toEqual([]);
         expect(h.one("confirm").getAttribute("aria-label")).toBe("Resume GPU sampling?");
         expect([h.one("confirm-text").textContent, asked(h)]).toEqual(["This starts the GPU readings again for everyone.", words]);
@@ -3362,14 +3396,14 @@ describe("the quiet switch", () => {
         await h.click(h.one("confirm-pause"));
         expect(h.state.quiet).toEqual([false]);
         expect(h.one("confirm").hidden).toBe(true);
-        expect(h.one("quiet-button").textContent).toBe("Pause GPU sampling");
+        expect(switchText(h)).toBe("Pause GPU sampling");
       });
     }
 
     test("a question that somebody else answered meanwhile goes away", async () => {
       const h = harness({ summaries: [reply(200, paused({ holders: holding })), reply(200, answer({ holders: holding }))] });
       await h.open();
-      await h.click(h.one("quiet-button"));
+      await h.click(switchOf(h));
       await h.advance(5000);
       expect(h.one("confirm").hidden).toBe(true);
     });
@@ -3385,14 +3419,14 @@ describe("the quiet switch", () => {
       ],
     });
     await h.open();
-    await h.click(h.one("quiet-button"));
+    await h.click(switchOf(h));
     await h.click(h.one("confirm-pause"));
     expect(h.one("state-text").textContent).toBe("GPU sampling paused");
     expect(h.one("state-error").textContent).toBe(error);
     expect(h.state.states.at(-1)).toMatchObject({ kind: "paused", error });
     await h.advance(10_000);
     expect(h.one("state-error").textContent).toBe(error);
-    await h.click(h.one("quiet-button"));
+    await h.click(switchOf(h));
     await h.click(h.one("confirm-pause"));
     expect(h.one("state-error").textContent).toBe("");
   });
@@ -3400,10 +3434,10 @@ describe("the quiet switch", () => {
   test("no answer at all: the switch stays where it was and says so", async () => {
     const h = harness({ summaries: [reply(200, paused())], quietReplies: [new Error("offline")] });
     await h.open();
-    await h.click(h.one("quiet-button"));
+    await h.click(switchOf(h));
     await h.click(h.one("confirm-pause"));
-    expect(h.one("quiet-button").disabled).toBe(false);
-    expect(h.one("quiet-button").textContent).toBe("Resume GPU sampling");
+    expect(switchOf(h).disabled).toBe(false);
+    expect(switchText(h)).toBe("Resume GPU sampling");
     expect(h.one("state-error").textContent).toBe("The switch got no answer from the server. Try again.");
   });
 
@@ -3414,21 +3448,21 @@ describe("the quiet switch", () => {
     });
     const h = harness({ quietReplies: [slow] });
     await h.open();
-    await h.click(h.one("quiet-button"));
+    await h.click(switchOf(h));
     await h.click(h.one("confirm-pause"));
-    expect(h.one("quiet-button").disabled).toBe(true);
+    expect(switchOf(h)).toBeUndefined();
     giveUp();
     await settle();
     expect(h.one("state-error").textContent).toBe("The switch got no answer from the server. Try again.");
-    expect(h.one("quiet-button").disabled).toBe(false);
-    expect(h.one("quiet-button").textContent).toBe("Pause GPU sampling");
+    expect(switchText(h)).toBe("Pause GPU sampling");
+    expect(h.doc.activeElement).toBe(menuButton(h, "more"));
   });
 
   test("someone who may no longer use it loses the open question and the open menu", async () => {
     const lost = { summaries: [reply(200, answer()), reply(200, answer({ mayQuiet: false }))] };
     const asked = harness(lost);
     await asked.open();
-    await asked.click(asked.one("quiet-button"));
+    await asked.click(switchOf(asked));
     expect(asked.one("confirm").hidden).toBe(false);
     await asked.advance(5000);
     expect(asked.one("confirm").hidden).toBe(true);
@@ -3438,10 +3472,12 @@ describe("the quiet switch", () => {
 
     const menu = harness(lost);
     await menu.open();
-    await menu.click(menu.one("more"));
+    await menu.click(menuButton(menu, "more"));
+    expect(menu.doc.activeElement).toBe(switchOf(menu));
     await menu.advance(5000);
-    expect(menu.one("quiet").dataset.menu).toBe("closed");
-    expect(menu.one("more").getAttribute("aria-expanded")).toBe("false");
+    // Nothing is left in it: it goes, and the keyboard to the shown tab.
+    expect([menu.one("more").hidden, menuButton(menu, "more").getAttribute("aria-expanded"), menu.pressed.size]).toEqual([true, "false", 0]);
+    expect(menu.doc.activeElement.id).toBe("host-monitor-tab-overview");
   });
 
   test("a summary asked for before the switch does not turn it back", async () => {
@@ -3452,7 +3488,7 @@ describe("the quiet switch", () => {
     const h = harness({ summaries: [reply(200, answer()), old, reply(200, paused())], quietReplies: [done()] });
     await h.open();
     await h.advance(5000);
-    await h.click(h.one("quiet-button"));
+    await h.click(switchOf(h));
     await h.click(h.one("confirm-pause"));
     release(reply(200, answer()));
     await settle();
@@ -3463,24 +3499,28 @@ describe("the quiet switch", () => {
     for (const overrides of [{ mayQuiet: false }, { provider: "none", gpus: [] }]) {
       const h = harness({ summaries: [reply(200, answer(overrides))] });
       await h.open();
-      expect(h.one("quiet").hidden).toBe(true);
+      expect([switchOf(h), h.one("more").hidden, h.one("resume").hidden]).toEqual([undefined, true, true]);
     }
   });
 
-  test("on a narrow window it sits in a menu that Escape closes", async () => {
-    const h = onCharts();
+  test("the menu \"More\" has the pause, and while it is paused \"Resume\" stands on the line in its place", async () => {
+    const h = onCharts({ summaries: [reply(200, answer()), reply(200, paused())], quietReplies: [done()] });
     await h.open();
-    const more = h.one("more");
-    expect(more.getAttribute("aria-expanded")).toBe("false");
+    const more = menuButton(h, "more");
+    const labels = () => h.one("more").find("host-monitor-menu-item").map((el) => el.textContent);
+    expect([more.getAttribute("aria-label"), more.getAttribute("aria-expanded"), labels()]).toEqual(["More", "false", ["Pause GPU sampling"]]);
+    // What it has are things to do, of which none is chosen.
+    expect(entryIn(h, "more", "Pause GPU sampling").getAttribute("role")).toBe("menuitem");
     await h.click(more);
     expect(more.getAttribute("aria-expanded")).toBe("true");
-    expect(h.one("quiet").dataset.menu).toBe("open");
-    expect(h.one("quiet-button").fire("keydown", { key: "Escape" }).stopped).toBe(true);
-    expect(more.getAttribute("aria-expanded")).toBe("false");
-    // A press elsewhere closes it too.
-    await h.click(more);
-    await h.click(h.one("overview-now"));
-    expect(more.getAttribute("aria-expanded")).toBe("false");
+    expect(switchOf(h).fire("keydown", { key: "Escape" }).stopped).toBe(true);
+    expect([more.getAttribute("aria-expanded"), h.doc.activeElement === more]).toEqual(["false", true]);
+
+    await h.click(switchOf(h));
+    await h.click(h.one("confirm-pause"));
+    expect(h.one("line").children.filter((el) => !el.hidden && el.contains(switchOf(h)))).toEqual([h.one("resume")]);
+    // This server does not tell what is read, so nothing is left for the menu.
+    expect([labels(), h.one("more").hidden]).toEqual([[], true]);
   });
 });
 
@@ -3613,7 +3653,7 @@ describe("states", () => {
       summaries: [reply(200, answer({ gpus: [card(0)] })), reply(200, answer())],
     });
     await h.open();
-    await h.click(h.rangeButton("7 d"));
+    await h.click(h.rangeButton("7 days"));
     h.state.asked.length = 0;
     await h.advance(5000);
     expect(cardsOf(h).length).toBe(2);
@@ -3667,7 +3707,7 @@ describe("states", () => {
       await h.advance(5000);
       expect(h.state.asked.map(([rangeS]) => rangeS)).toEqual([86_400]);
       // The next range that fails gets its own empty time axis.
-      await h.click(h.rangeButton("7 d"));
+      await h.click(h.rangeButton("7 days"));
       const laterS = h.state.nowMs / 1000;
       expect(h.chartOf(first).inputs.at(-1).t).toEqual([laterS - 604_800, laterS]);
     }
@@ -3983,7 +4023,7 @@ describe("the engines' own figures", () => {
         quietReplies: [reply(200, { quiet: true, quietState: "on", quietSinceMs: START_MS })],
       });
       await page.open();
-      await page.click(page.one("quiet-button"));
+      await page.click(switchOf(page));
       await page.click(page.one("confirm-pause"));
       expect(valueOf(page)).toBe("n/a");
     });
@@ -4004,7 +4044,7 @@ describe("the engines' own figures", () => {
         },
       });
       await page.open();
-      await page.click(page.rangeButton("30 d"));
+      await page.click(page.rangeButton("30 days"));
       expect(order).toEqual(["runs", "engine.8000.out,engine.9000.out", "runs", "engine.8000.out,engine.9001.out"]);
       // The run that is gone names its port's line.
       expect(labels(page)).toEqual(["vLLM · example-model-70b, port 8000", "vLLM · example-model-70b, port 9001"]);
@@ -4479,7 +4519,7 @@ describe("who uses the server", () => {
   test("a pause of the cards leaves it", async () => {
     const page = onServer({ summaries: [told()], quietReplies: [reply(200, { quiet: true, quietState: "on", quietSinceMs: START_MS })] });
     await page.open();
-    await page.click(page.one("quiet-button"));
+    await page.click(switchOf(page));
     await page.click(page.one("confirm-pause"));
     expect(rowsOf(page)).toHaveLength(4);
   });
@@ -4622,7 +4662,7 @@ describe("the server's health", () => {
     const nic = sensor("nic-0", "nic", "Network card 1", 55, 105);
     const page = onServer({ summaries: [told(null), told(null), told(), told(health({ temperatures: [CPU, DISK, nic] }))] });
     await page.open();
-    await page.click(page.rangeButton("30 d"));
+    await page.click(page.rangeButton("30 days"));
     await page.advance(5000);
     expect(askedFrom(page)).toEqual([]);
     await page.advance(5000);
@@ -4664,7 +4704,7 @@ describe("the server's health", () => {
   test("a pause of the cards leaves it", async () => {
     const page = onServer({ summaries: [told()], quietReplies: [reply(200, { quiet: true, quietState: "on", quietSinceMs: START_MS })] });
     await page.open();
-    await page.click(page.one("quiet-button"));
+    await page.click(switchOf(page));
     await page.click(page.one("confirm-pause"));
     expect(facts(page)).toHaveLength(2);
     expect(rows(page)).toHaveLength(2);
@@ -4833,7 +4873,7 @@ describe("energy over time", () => {
   const bars = (page) => page.panel(PLACE)?.find("host-monitor-energy-bar") ?? [];
   const names = (page) => bars(page).map((el) => el.getAttribute("aria-label"));
   const noteOf = (page) => textsOf(page, "energy-note")[0];
-  const NO_BARS = "Choose 24 h for a bar per hour, 7 d or 30 d for a bar per day.";
+  const NO_BARS = "Choose 24 h for a bar per hour, 7 days or 30 days for a bar per day.";
   const FAILED = "The energy could not be read. Trying again.";
   const day = async (options) => {
     const page = onServer(options);
@@ -4870,14 +4910,14 @@ describe("energy over time", () => {
       expect(await askedIn(15_000)).toBe(3);
       await page.click(page.rangeButton("6 h"));
       expect([await askedIn(55_000), await askedIn(5000)]).toEqual([0, 1]);
-      for (const label of ["24 h", "7 d", "30 d"]) {
+      for (const label of ["24 h", "7 days", "30 days"]) {
         await page.click(page.rangeButton(label));
         expect([await askedIn(25_000), await askedIn(5000), await askedIn(60_000)]).toEqual([0, 1, 2]);
       }
       // Rarer samples do not make it more often than that.
       const slow = onServer({ summaries: [reply(200, answer({ intervalMs: 20_000 }))] });
       await slow.open();
-      await slow.click(slow.rangeButton("7 d"));
+      await slow.click(slow.rangeButton("7 days"));
       const before = slow.state.askedEnergy.length;
       await slow.advance(120_000);
       expect(slow.state.askedEnergy.length - before).toBe(3);
@@ -4937,7 +4977,7 @@ describe("energy over time", () => {
       await settle();
       expect([valueOf(page), bars(page).length]).toEqual(["Total 4.75 kWh", 25]);
       // One that comes after the Monitor was closed changes nothing.
-      await page.click(page.rangeButton("7 d"));
+      await page.click(page.rangeButton("7 days"));
       page.view.close();
       waiting[2]();
       await settle();
@@ -4969,7 +5009,7 @@ describe("energy over time", () => {
       await page.open();
       await page.click(page.rangeButton("24 h"));
       expect(bars(page)).toHaveLength(25);
-      await page.click(page.rangeButton("7 d"));
+      await page.click(page.rangeButton("7 days"));
       expect([valueOf(page), bars(page).length, noteOf(page), textsOf(page, "legend-entry")]).toEqual(["n/a", 0, FAILED, []]);
       // Back to one that can be: no word of the failure.
       await page.click(page.rangeButton("24 h"));
@@ -5102,7 +5142,7 @@ describe("energy over time", () => {
     expect(bars(page)).toHaveLength(25);
     expect(bars(page)[3]).toBe(before[3]);
     expect(page.doc.activeElement).toBe(before[3]);
-    await page.click(page.rangeButton("7 d"));
+    await page.click(page.rangeButton("7 days"));
     expect(bars(page)).toHaveLength(8);
     expect(names(page)[1]).toMatch(/^\w{3} \d+ \w{3}: 4\.80 kWh$/);
     expect(page.one("energy-row").getAttribute("aria-label")).toBe("Energy per day");
@@ -5784,7 +5824,7 @@ describe("the tabs", () => {
       test("is asked for at once when the range or the choice of cards is another one", async () => {
         const page = await oneDay();
         await page.show("runs");
-        await page.click(page.rangeButton("7 d"));
+        await page.click(page.rangeButton("7 days"));
         expect(page.state.asked).toEqual([]);
         let release;
         const linesOf = (...cards) => [604_800, [...cardKeys(...cards), "engine.8000.out"]];
@@ -5798,7 +5838,7 @@ describe("the tabs", () => {
         // Until the new one is here the old lines step back.
         const slow = await oneDay({ history: (keys, rangeS) => (rangeS === 604_800 ? new Promise((resolve) => (release = () => resolve(reply(200, { t: [1, 2], stepS: 6, series: keys.map((key) => ({ key, avg: [7, 8] })) })))) : reply(200, { t: [1, 2, 3], stepS: 6, series: keys.map((key) => ({ key, avg: [1, 2, 3] })) })) });
         await slow.show("runs");
-        await slow.click(slow.rangeButton("7 d"));
+        await slow.click(slow.rangeButton("7 days"));
         await slow.show("overview");
         expect([slow.one("view").dataset.waiting, lines(slow)[0]]).toEqual(["true", [1, 2, 3]]);
         release();
@@ -5889,7 +5929,7 @@ describe("the tabs", () => {
           runs: (rangeS, count) => (rangeS === 900 ? runsReply(rangeS, []) : count > 2 ? answers : new Promise((resolve) => (release = resolve))),
         });
         await page.open({ tab: "runs" });
-        await page.click(page.rangeButton("30 d"));
+        await page.click(page.rangeButton("30 days"));
         await page.show("overview");
         expect(note(page).textContent).toBe(overrides.engines ? "" : "Loading");
         return { page, release };
@@ -6169,7 +6209,7 @@ describe("the tabs", () => {
       await page.open();
       const line = page.one("line");
       expect([line.getAttribute("role"), line.getAttribute("aria-label")]).toEqual(["group", "Now"]);
-      expect(line.children.map((el) => el.className.replace("host-monitor-", ""))).toEqual(["status", "quiet", "line-reads", "line-cards", "line-services", "line-look", "line-more"]);
+      expect(line.children.map((el) => el.className.replace("host-monitor-", ""))).toEqual(["status", "resume", "menu host-monitor-more", "line-cards", "line-services", "line-look", "line-more"]);
       for (const id of IDS) {
         await page.show(id);
         expect([id, visible(line)]).toEqual([id, true]);
@@ -6389,7 +6429,7 @@ describe("the tabs", () => {
       let going = [];
       const page = telling({ summaries: [free, free, free, free, reply(200, full())], runs: (rangeS) => runsReply(rangeS, going) });
       await page.open({ tab: "runs" });
-      await page.click(page.rangeButton("30 d"));
+      await page.click(page.rangeButton("30 days"));
       await page.show("overview");
       going = [run("c:one")];
       const before = page.state.askedRuns.length;
@@ -6430,7 +6470,7 @@ describe("the tabs", () => {
       const month = async (...summaries) => {
         const page = telling({ summaries: [free, ...summaries], runs: [] });
         await page.open({ tab: "runs" });
-        await page.click(page.rangeButton("30 d"));
+        await page.click(page.rangeButton("30 days"));
         await page.show("overview");
         expect(saying(page, "now")).toEqual(["No run is going on"]);
         return page;
@@ -7001,7 +7041,7 @@ describe("the details", () => {
       const nobody = reply(200, full({ holders: held() }));
       const page = telling({ summaries: [nobody, nobody, nobody, nobody, reply(200, full())], runs: [] });
       await page.open({ tab: "runs" });
-      await page.click(page.rangeButton("30 d"));
+      await page.click(page.rangeButton("30 days"));
       await goTo(page, ofCard(0, { tab: "runs", rangeS: 2_592_000 }));
       expect((await asking(page, () => page.advance(15_000))).runs).toBe(0);
       expect((await asking(page, () => page.advance(5000))).runs).toBe(1);
@@ -7782,12 +7822,13 @@ describe("the details", () => {
       await page.click(page.panel("gpus.power").find("host-monitor-enlarge")[0]);
       expect([escape(), page.one("view").dataset.enlarged, page.state.backs]).toEqual([true, "false", 0]);
       await page.click(cardsOf(page)[0]);
-      await page.click(page.one("quiet-button"));
+      await page.click(switchOf(page));
       expect(page.one("confirm").hidden).toBe(false);
       expect([escape(), page.one("confirm").hidden, page.state.backs]).toEqual([true, true, 0]);
-      await page.click(page.one("more"));
-      expect(page.one("quiet").dataset.menu).toBe("open");
-      expect([escape(), page.one("quiet").dataset.menu, page.state.backs]).toEqual([true, "closed", 0]);
+      const more = menuButton(page, "more");
+      await page.click(more);
+      expect(more.getAttribute("aria-expanded")).toBe("true");
+      expect([escape(), more.getAttribute("aria-expanded"), page.state.backs]).toEqual([true, "false", 0]);
       expect([escape(), page.state.backs, isOpen(page)]).toEqual([true, 1, true]);
       await goTo(page, place());
       expect([escape(), page.state.backs]).toEqual([false, 1]);
@@ -8205,7 +8246,7 @@ describe("the details", () => {
       expect(rows.some((row) => lead(row).tabIndex === -1)).toBe(false);
       // Left again, it is a row like the others.
       name.fire("blur", {}, false);
-      page.one("range-menu").focus();
+      menuButton(page, "all-ranges").focus();
       await page.advance(15_000);
       expect(page.all("earlier-run")).toHaveLength(10);
     });
@@ -8387,7 +8428,7 @@ describe("the details", () => {
       const page = telling();
       await page.open({ place: place({ rangeS: 3600, mode: 1 }) });
       expect([page.state.asked, page.state.askedRuns]).toEqual([[[3600, ["gpu.1.power"]]], [3600]]);
-      expect([page.one("view").dataset.tab, page.chosenIn("cards-menu"), page.one("range-menu").value]).toEqual(["overview", "GPU 1", "3600"]);
+      expect([page.one("view").dataset.tab, page.chosenIn("cards-menu"), page.chosenIn("all-ranges")]).toEqual(["overview", "GPU 1", "1 h"]);
       expect(page.state.places).toEqual([]);
       // Opened anew without one it is as always.
       page.view.close();
@@ -8666,7 +8707,7 @@ describe("the details", () => {
         const inForce = { by: "switch", askedMs: START_MS, stoppedMs: START_MS, endedMs: null, endUnseen: false };
         const after = () => readsReply({ quietState: "on", paused: pausedAs(BY_SWITCH), pauses: [inForce] });
         const press = async (page) => {
-          await page.click(page.one("quiet-button"));
+          await page.click(switchOf(page));
           await page.click(page.one("confirm-pause"));
           await settle();
         };
@@ -8714,7 +8755,7 @@ describe("the details", () => {
             reads: (count) => [before(), slow][count - 1] ?? reply(500, {}),
           });
           const press = async () => {
-            await page.click(page.one("quiet-button"));
+            await page.click(switchOf(page));
             await page.click(page.one("confirm-pause"));
             await settle();
           };
@@ -8735,7 +8776,7 @@ describe("the details", () => {
           reads: (count) => (count === 1 ? slow : reply(500, {})),
         });
         await early.open({ place: READS });
-        await early.click(early.one("quiet-button"));
+        await early.click(switchOf(early));
         await early.click(early.one("confirm-pause"));
         await settle();
         expect([early.state.askedReads, early.state.readsSignals[0].aborted]).toEqual([2, true]);
@@ -8778,18 +8819,18 @@ describe("the details", () => {
     });
 
     describe("the ways in", () => {
-      test("the button on top, on every tab and also for who may not pause; the way back gives it the keyboard", async () => {
+      test("the menu \"More\" on top, on every tab and also for who may not pause; the way back gives it the keyboard", async () => {
         for (const mayQuiet of [true, false]) {
           const page = withReads({ summaries: [told({ mayQuiet })] });
           await page.open();
-          const way = page.one("line-reads");
-          expect([way.tagName, way.textContent, page.one("quiet").hidden]).toEqual(["button", "What is read", !mayQuiet]);
-          expect(way.title).toBe(describeAction("monitor-reads"));
+          const way = menuButton(page, "more");
+          expect(page.one("more").find("host-monitor-menu-item").map((el) => el.textContent)).toEqual(["What is read", ...(mayQuiet ? ["Pause GPU sampling"] : [])]);
+          expect(readsEntry(page).title).toBe(describeAction("monitor-reads"));
           for (const tab of ["overview", "runs", "server"]) {
             await goTo(page, place({ tab }));
             expect([tab, visible(way)]).toEqual([tab, true]);
-            way.focus();
             await page.click(way);
+            await page.click(readsEntry(page));
             expect([title(page), opened(page)]).toEqual([TITLE, [place({ tab, detail: { kind: "reads" } }), true]]);
             expect(page.doc.activeElement).toBe(page.one("detail-title"));
             await goTo(page, place({ tab }));
@@ -8801,10 +8842,10 @@ describe("the details", () => {
       test("pressed again while the place is open it leads to its beginning", async () => {
         const page = withReads();
         await page.open();
-        await page.click(page.one("line-reads"));
+        await page.click(readsEntry(page));
         page.one("view").scrollTop = 200;
-        page.one("line-reads").focus();
-        await page.click(page.one("line-reads"));
+        await page.click(menuButton(page, "more"));
+        await page.click(readsEntry(page));
         expect([page.one("view").scrollTop, focusOn(page), page.state.places.length, page.state.askedReads]).toEqual([0, "detail-title", 1, 1]);
       });
 
@@ -8814,7 +8855,7 @@ describe("the details", () => {
         page.one("view").scrollTop = 240;
         await page.click(page.all("overview-card")[0]);
         page.one("detail").scrollTop = 70;
-        await page.click(page.one("line-reads"));
+        await page.click(readsEntry(page));
         expect([title(page), page.one("view").dataset.beside, tabPanel(page, "overview").hidden]).toEqual([TITLE, "false", true]);
         expect([visible(page.one("detail-back")), page.one("view").scrollTop, opened(page)]).toEqual([true, 0, [READS, true]]);
         expect((await asking(page, () => page.advance(5000))).history).toBe(0);
@@ -8829,7 +8870,7 @@ describe("the details", () => {
       test("the link in the question of the switch, which stays open meanwhile", async () => {
         const page = withReads();
         await page.open();
-        await page.click(page.one("quiet-button"));
+        await page.click(switchOf(page));
         const way = page.one("confirm-reads");
         expect([visible(way), way.tagName, way.textContent]).toEqual([true, "button", "What is read"]);
         way.focus();
@@ -8846,7 +8887,7 @@ describe("the details", () => {
       test("Back and Escape ask the page, and the place stays until it answers", async () => {
         const page = withReads();
         await page.open();
-        await page.click(page.one("line-reads"));
+        await page.click(readsEntry(page));
         await page.click(page.one("detail-back"));
         expect([page.state.backs, isOpen(page)]).toEqual([1, true]);
         expect([escape(page), page.state.backs, isOpen(page)]).toEqual([true, 2, true]);
@@ -8865,8 +8906,8 @@ describe("the details", () => {
       test("from an older server there is none, and it is not asked", async () => {
         const page = withReads({ summaries: [reply(200, full())] });
         await page.open({ place: ofRun(OTHER) });
-        expect([visible(page.one("line-reads")), sections(page)]).toEqual([false, RUN_SECTIONS]);
-        await page.click(page.one("quiet-button"));
+        expect([readsEntry(page) !== undefined, sections(page)]).toEqual([false, RUN_SECTIONS]);
+        await page.click(switchOf(page));
         expect([page.one("confirm").hidden, visible(page.one("confirm-reads"))]).toEqual([false, false]);
         await goTo(page, READS);
         expect([title(page), message(page), sections(page)]).toEqual([TITLE, "This server does not tell what the Monitor reads.", []]);
@@ -8878,7 +8919,7 @@ describe("the details", () => {
         const page = withReads({ reads: null, readsWindow: null });
         await page.open({ place: place({ detail: { kind: "reads" } }) });
         expect([isOpen(page), page.one("view").dataset.tab, page.state.places]).toEqual([false, "overview", [[place(), false]]]);
-        expect(visible(page.one("line-reads"))).toBe(false);
+        expect(readsEntry(page) !== undefined).toBe(false);
         await goTo(page, ofRun(OTHER));
         expect(sections(page)).toEqual(RUN_SECTIONS);
       });
@@ -9063,7 +9104,7 @@ describe("the details", () => {
       test("a page that can ask only for what is read now has no such section", async () => {
         const page = withReads({ readsWindow: null });
         await page.open({ place: ofRun(OTHER) });
-        expect([sections(page), visible(page.one("line-reads"))]).toEqual([RUN_SECTIONS, true]);
+        expect([sections(page), readsEntry(page) !== undefined]).toEqual([RUN_SECTIONS, true]);
       });
     });
 
@@ -9085,26 +9126,26 @@ describe("the details", () => {
           const page = withReads({ summaries: [resting(causes), told()] });
           await page.open();
           expect(state(page)).toMatch(words);
-          expect([visible(page.one("quiet")), visible(page.one("line-reads"))]).toEqual([false, true]);
+          expect([switchOf(page) !== undefined, readsEntry(page) !== undefined]).toEqual([false, true]);
           await page.advance(5000);
-          expect([visible(page.one("quiet")), page.one("quiet-button").textContent]).toEqual([true, "Pause GPU sampling"]);
+          expect([switchOf(page) !== undefined, switchText(page)]).toEqual([true, "Pause GPU sampling"]);
         }
       });
 
       test("a pause of the page keeps its button", async () => {
         const page = withReads({ summaries: [resting(BY_SWITCH)] });
         await page.open();
-        expect([state(page), visible(page.one("quiet-button")), page.one("quiet-button").textContent]).toEqual(["GPU sampling paused", true, "Resume GPU sampling"]);
+        expect([state(page), visible(switchOf(page)), switchText(page)]).toEqual(["GPU sampling paused", true, "Resume GPU sampling"]);
       });
 
       test("one that begins while a question is open closes it, and the keyboard goes to what stands beside it", async () => {
         for (const [first, causes] of [[told(), BY_HOST], [resting(BY_SWITCH), { ...BY_HOST, ...BY_SWITCH }]]) {
           const page = withReads({ summaries: [first, resting(causes)] });
           await page.open();
-          await page.click(page.one("quiet-button"));
+          await page.click(switchOf(page));
           expect([page.one("confirm").hidden, page.doc.activeElement === page.one("confirm-cancel")]).toEqual([false, true]);
           await page.advance(5000);
-          expect([page.one("confirm").hidden, page.doc.activeElement === page.one("line-reads"), page.state.quiet]).toEqual([true, true, []]);
+          expect([page.one("confirm").hidden, page.doc.activeElement === menuButton(page, "more"), page.state.quiet]).toEqual([true, true, []]);
         }
       });
 
@@ -9115,17 +9156,17 @@ describe("the details", () => {
           quietReplies: [reply(409, { error: SENTENCE, quiet: false, quietState: "off", quietSinceMs: null })],
         });
         await page.open();
-        await page.click(page.one("quiet-button"));
+        await page.click(switchOf(page));
         await page.click(page.one("confirm-pause"));
         const error = () => page.one("state-error").textContent;
         expect([page.state.quiet, error(), page.one("confirm").hidden]).toEqual([[false], SENTENCE, true]);
-        expect([state(page), page.one("quiet-button").textContent]).toEqual(["GPU sampling paused", "Resume GPU sampling"]);
+        expect([state(page), switchText(page)]).toEqual(["GPU sampling paused", "Resume GPU sampling"]);
         // The summary is asked for at once, and has the cause.
         release(resting({ ...BY_HOST, ...BY_SWITCH }));
         await settle();
-        expect([state(page), visible(page.one("quiet")), error()]).toEqual(["Paused by the host and on this page", false, SENTENCE]);
+        expect([state(page), switchOf(page) !== undefined, error()]).toEqual(["Paused by the host and on this page", false, SENTENCE]);
         await page.advance(5000);
-        expect([state(page), visible(page.one("quiet")), error()]).toEqual(["GPU sampling paused", true, ""]);
+        expect([state(page), switchOf(page) !== undefined, error()]).toEqual(["GPU sampling paused", true, ""]);
       });
 
       test("the sentence of a 409 goes with the next summary also when that pause was over before any had it", async () => {
@@ -9135,13 +9176,13 @@ describe("the details", () => {
           quietReplies: [reply(409, { error: SENTENCE, quiet: false, quietState: "off", quietSinceMs: null })],
         });
         await page.open();
-        await page.click(page.one("quiet-button"));
+        await page.click(switchOf(page));
         await page.click(page.one("confirm-pause"));
         const error = () => page.one("state-error").textContent;
         expect(error()).toBe(SENTENCE);
         release(resting(BY_SWITCH));
         await settle();
-        expect([state(page), visible(page.one("quiet")), error()]).toEqual(["GPU sampling paused", true, ""]);
+        expect([state(page), switchOf(page) !== undefined, error()]).toEqual(["GPU sampling paused", true, ""]);
       });
 
       describe("the server's own figures", () => {
@@ -9325,13 +9366,13 @@ describe("the details", () => {
             const page = withReads({ summaries: [reply(200, before), never(), reply(200, before)], quietReplies: [reply(409, refusal)] });
             await page.open({ tab: "server" });
             expect([partsThere(page), legend(), reserved()]).toEqual([[true, true], "3%", "Nobody has reserved the cards"]);
-            await page.click(page.one("quiet-button"));
+            await page.click(switchOf(page));
             await page.click(page.one("confirm-pause"));
             await settle();
             // The summary behind it is asked for and does not come.
             expect([page.state.quiet, page.state.summaries]).toEqual([[false], 2]);
             expect([state(page), page.one("state-error").textContent]).toEqual([words, SENTENCE]);
-            expect([visible(page.one("quiet")), page.one("confirm").hidden, page.doc.activeElement === page.one("line-reads")]).toEqual([false, true, true]);
+            expect([switchOf(page) !== undefined, page.one("confirm").hidden, page.doc.activeElement === menuButton(page, "more")]).toEqual([false, true, true]);
             expect([rowOf(page), partsThere(page), unread(page)]).toEqual([Array(3).fill("Paused by the host"), [false, false], GENERAL]);
             expect([headerOf(page, "host.volumes").textContent, legend()]).toEqual(["Paused by the host", "n/a"]);
             expect(reserved()).toBe("Who has reserved the cards is not known now");
@@ -9831,7 +9872,7 @@ describe("the services that the host defines", () => {
     test("nothing but a press on that button sends an action", async () => {
       const others = [
         "detail-back", "press-cancel", "press-again", "press-line", "press-verb", "detail-heading", "detail-title", "detail-card", "ground", "tab",
-        "line-cards", "more", "quiet-button", "press",
+        "line-cards", "menu-button", "menu-item", "resume", "press",
       ];
       for (const name of others) {
         const page = await onPreview();

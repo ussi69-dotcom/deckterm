@@ -1224,7 +1224,7 @@ test("the room for what stays on top belongs to what is scrolled to, never to th
     expect(resolve(`.host-monitor-content ${control}`, "scroll-margin-top", () => true)).toBe("var(--host-monitor-top, 96px)");
   }
   const margins = rules.filter(({ decls }) => Object.keys(decls).some((name) => name.startsWith("scroll-margin")));
-  expect(margins.flatMap(({ selectors }) => selectors).filter((selector) => /monitor-(bar|look$|range|quiet|confirm|mode)/.test(selector))).toEqual([]);
+  expect(margins.flatMap(({ selectors }) => selectors).filter((selector) => /monitor-(bar|look$|range|other-ranges|all-ranges|resume|more$|menu|confirm)/.test(selector))).toEqual([]);
 });
 
 // The room above a part of the Monitor's content when it is scrolled to, from every

@@ -66,6 +66,12 @@ The Monitor opens with the power of all together.
 through it, Home and End too; Escape gives the keyboard back to the button, before it closes anything else; Tab or a press outside closes it.
 One is open at a time, and none reaches over the Monitor's edge.
 
+**The range** has a button each for 15 min, 1 h, 6 h and 24 h, and a menu beside them for 5 min, 7 days and 30 days; while one of these is
+chosen the menu's button says so and none of the others does. In a Monitor under 720 px one menu has all seven.
+
+**"More"** on the line on top has what is needed seldom: what the Monitor reads, and "Pause GPU sampling" for who may. While it is paused,
+"Resume" stands on the line itself. The question before either, what it says about running jobs and who may answer it stayed as they were.
+
 ## The events, at the side
 
 - They open from the line on top (the sentence that nothing needs a look, or "+n more"), from "All n" on Overview, and from a thing that
@@ -159,7 +165,7 @@ in the lanes, the chart and the table; cards are told apart by number and place.
 1. Overview gets the map of the cards, the lanes, the tokens and the power, with the range, which is 6 hours when the Monitor is opened.
    All tabs stay.
 2. The detail at the side of the content on a wide page. It ships alone: before it the tab under a detail was always hidden and asked for
-   nothing. The Monitor's window opens 960 px wide, so the panel is at the side once somebody makes it wider.
+   nothing.
 3. Three tabs, the menus, plainer labels, old addresses, and the choice of busy, memory and temperature beside the power, which was a part
    of step 5: the tab Cards could not go without it.
 4. Filters, and a stretch of time chosen in a chart.

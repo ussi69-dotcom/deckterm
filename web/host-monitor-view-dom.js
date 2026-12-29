@@ -26,12 +26,6 @@
       return el;
     }
 
-    function option(value, text) {
-      const el = element("option", "option", text);
-      el.value = String(value);
-      return el;
-    }
-
     function icon(name, fallback) {
       const el = element("i", "icon", fallback);
       el.setAttribute("data-lucide", name);
@@ -133,8 +127,9 @@
       return menu;
     }
 
-    // entries: { id, label, choose } of each, and of a choice whether it is chosen. resting:
-    // what stands on the button while none of them is; else it is the chosen one's label.
+    // entries: { id, label, choose } of each, of a choice whether it is chosen, and with title
+    // more to say of it. resting: what stands on the button while none of them is chosen; else
+    // it is the chosen one's label.
     function drawMenu(menu, entries, { resting = "" } = {}) {
       const held = menu.list.contains(doc.activeElement);
       const rows = arrange(menu.list, menu.rows, entries.map(({ id }) => String(id)), () => {
@@ -147,9 +142,10 @@
         row.el.tabIndex = -1;
         return row;
       });
-      entries.forEach(({ label, chosen, choose }, place) => {
+      entries.forEach(({ label, chosen, choose, title = "" }, place) => {
         const row = rows[place];
         row.choose = choose;
+        row.el.title = title;
         write(row.el, label);
         row.el.setAttribute("role", chosen === undefined ? "menuitem" : "menuitemradio");
         if (chosen !== undefined) row.el.setAttribute("aria-checked", String(chosen));
@@ -158,8 +154,9 @@
       write(menu.words, chosen?.label ?? resting);
       menu.opener.dataset.chosen = String(chosen !== undefined);
       menu.opener.setAttribute("aria-label", chosen ? `${menu.title}: ${chosen.label}` : menu.title);
-      // The entry that had the keyboard is gone.
+      // The entry that had the keyboard is gone, or every one of them.
       if (held && !menu.list.contains(doc.activeElement)) closeMenu({ focus: true });
+      if (entries.length === 0 && view.openedMenu === menu) closeMenu();
     }
 
     // last: the keyboard goes to the last entry; else to the chosen one, or the first.
@@ -280,7 +277,7 @@
     }
 
     return {
-      element, button, option, icon, cardName, onPoint, arrange, write, buildRadios, markRadio,
+      element, button, icon, cardName, onPoint, arrange, write, buildRadios, markRadio,
       buildMenu, drawMenu, closeMenu, tablePart, buildSection, buildTable, buildRow,
     };
   }

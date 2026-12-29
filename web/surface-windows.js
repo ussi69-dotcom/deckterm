@@ -222,7 +222,9 @@ const OVERLAY_SURFACE_WINDOWS = Object.freeze({
   monitor: Object.freeze({
     title: "Monitor",
     icon: "∿",
-    sizePx: Object.freeze({ width: 960, height: 680 }),
+    // Wide enough for a detail beside the tab's content at once (BESIDE_FROM_PX in
+    // host-monitor-view.js).
+    sizePx: Object.freeze({ width: 1240, height: 780 }),
     bounds: Object.freeze({ x: 16, y: 8, width: 68, height: 82 }),
     minWidthPx: 420,
     minHeightPx: 360,

@@ -269,13 +269,13 @@ test("planSurfaceOpenCloses: desktop windows coexist, phone sheets keep today's 
   ]);
 });
 
-test("overlayWindowBounds: the Monitor opens at 960 x 680, centred, whatever the screen", () => {
+test("overlayWindowBounds: the Monitor opens at 1240 x 780, centred, whatever the screen", () => {
   const { monitor, setup } = OVERLAY_SURFACE_WINDOWS;
-  expect(overlayWindowBounds(monitor, { width: 1920, height: 1000 })).toEqual({
+  expect(overlayWindowBounds(monitor, { width: 2480, height: 1000 })).toEqual({
     x: 25,
-    y: 16,
+    y: 11,
     width: 50,
-    height: 68,
+    height: 78,
   });
   // A smaller layer keeps a margin around the window.
   expect(overlayWindowBounds(monitor, { width: 900, height: 500 })).toEqual({
