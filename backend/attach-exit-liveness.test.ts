@@ -559,6 +559,68 @@ test.skipIf(!TMUX_AVAILABLE)(
 );
 
 test.skipIf(!TMUX_AVAILABLE)(
+  "the journal has one line for every terminal that ends, and it tells an end that was asked for from a session that went by itself",
+  async () => {
+    const h = await startHarness();
+    const linesOf = (id: string) =>
+      h.output
+        .join("")
+        .split("\n")
+        .filter((line) => line.startsWith("[sessions] ") && line.includes(id));
+    const [asked, exited, missing, killed] = [
+      await createTerminal(h),
+      await createTerminal(h),
+      await createTerminal(h),
+      await createTerminal(h),
+    ];
+
+    expect(
+      (await fetch(`http://127.0.0.1:${h.port}/api/terminals/${asked}`, { method: "DELETE" })).status,
+    ).toBe(200);
+
+    const ws = await attachWs(h, exited);
+    await expectShellRoundTrip(ws);
+    ws.ws.send(JSON.stringify({ type: "input", data: "exit\r" }));
+    await waitFor(() => linesOf(exited).length > 0, "the line of the shell that exited");
+
+    // The attach client goes and nobody is there; then the session goes too,
+    // so only the next look for it finds out.
+    await tmux(h, ["set-option", "-g", "exit-empty", "off"]);
+    const client = await attachClientPid(h, missing);
+    process.kill(client, "SIGKILL");
+    await waitFor(
+      () => h.output.join("").includes(`[lifecycle] attach client for ${missing} exited`),
+      "the detach",
+    );
+    expect((await tmux(h, ["kill-session", "-t", `=${sessionName(h, missing)}`])).code).toBe(0);
+    await waitFor(async () => {
+      await listTerminals(h);
+      return dbStatus(h, missing) === "ended";
+    }, "the row of the missing session to end");
+
+    const serverPid = Number.parseInt((await tmux(h, ["display-message", "-p", "#{pid}"])).out, 10);
+    expect(serverPid).toBeGreaterThan(0);
+    process.kill(serverPid, "SIGKILL");
+    await waitFor(() => linesOf(killed).length > 0, "the line of the session whose tmux server died");
+
+    // No second line comes late.
+    await Bun.sleep(500);
+    expect(linesOf(asked)).toEqual([`[sessions] Ended terminal ${asked}, as its person asked`]);
+    expect(linesOf(exited)).toEqual([
+      `[sessions] Terminal ${exited} is gone, not ended by DeckTerm (tmux client exited: code 0, signal none)`,
+    ]);
+    expect(linesOf(missing)).toHaveLength(1);
+    expect(linesOf(missing)[0]).toStartWith(
+      `[sessions] Terminal ${missing} is gone, not ended by DeckTerm (`,
+    );
+    expect(linesOf(killed)).toEqual([
+      `[sessions] Terminal ${killed} is gone, not ended by DeckTerm (tmux client exited: code 1, signal none)`,
+    ]);
+  },
+  60_000,
+);
+
+test.skipIf(!TMUX_AVAILABLE)(
   "a dead tmux server (stale socket) still sends exit and ends the row",
   async () => {
     const h = await startHarness();

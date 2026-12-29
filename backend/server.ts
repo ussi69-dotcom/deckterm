@@ -2859,7 +2859,9 @@ async function restoreRecordedTmuxSessionNow(
   }
   tmuxLivenessUnknownWarnedAt.delete(id);
   if (liveness === "missing") {
+    const wasActive = getTerminalSession(state.db, id)?.status === "active";
     markTerminalSessionEnded(state.db, id);
+    if (wasActive) logSessionGone(id, "its tmux session was missing when it was to be opened again");
     forgetTmuxReattach(id);
     return null;
   }
@@ -11009,6 +11011,13 @@ function markTerminalSessionEnded(db: Database, id: string) {
   takenDownSessionNames.delete(id);
 }
 
+/** The journal's line for a session that went although DeckTerm did not end
+ *  it. Whether its program exited, was killed, or tmux went with all of its
+ *  sessions is not known here, so the line does not say it. */
+function logSessionGone(id: string, how: string): void {
+  console.log(`[sessions] Terminal ${id} is gone, not ended by DeckTerm (${how})`);
+}
+
 /** The session list's `endFailed`: DeckTerm could not end this session yet and
  *  tries again. */
 function automaticEndIsRetried(state: FoundationState, id: string): boolean {
@@ -13369,7 +13378,14 @@ async function createManagedTerminal({
       void trackShutdownWrite(getFoundationState()
         .then((state) => {
           if (keptAtExit || rowsKeptForRevocation.has(id)) return;
+          const wasActive = getTerminalSession(state.db, id)?.status === "active";
           markTerminalSessionEnded(state.db, id);
+          if (wasActive) {
+            logSessionGone(
+              id,
+              `${activeSessionName ? "tmux client" : "program"} exited: code ${exitCode}, signal ${signalCode ?? "none"}`,
+            );
+          }
         })
         .catch((err) => logFailure("sessions", `failed to mark session ${id} ended`, err)));
     }
@@ -19217,6 +19233,15 @@ export function createWebApp(
         : undefined,
     });
     if (result.ok) {
+      console.log(
+        `[sessions] Ended terminal ${id}, as ${endedBySomeoneElse ? "another person" : "its person"} asked${
+          result.outcome === "kept_for_view"
+            ? " (its tmux session goes on in another terminal)"
+            : result.outcome === "already_gone"
+              ? " (its session was gone already)"
+              : ""
+        }`,
+      );
       return c.json({
         ok: true,
         // Another view of the same tmux session is open: only this terminal

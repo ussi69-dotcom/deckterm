@@ -22,6 +22,7 @@ release candidate.
 - Libraries are updated. On the server: `hono` 4.13.27 to 4.13.28 and `@hono/cloudflare-access` 0.4.1 to 0.4.2. In the page: the icon set (Lucide 1.94 to 1.96), of which every icon the page uses is drawn exactly as before, and the fallback diff view (diff2html 3.8.17 to 3.8.24), whose style sheet is unchanged.
 - Monitor: three tabs instead of six. Overview has the charts of the cards, the tokens per second and the defined services, Runs was called Measuring, and Server has the processes on the cards. The events open at the side. Menus choose the figure, the cards and the rarer time ranges, and "More" on top has the data sources and the pause. Old links lead to the new places. The Monitor's window opens larger, with 1240 by 780 pixels.
 - Monitor: it opens with the last 6 hours instead of 15 minutes. For API users nothing changes. Design: `docs/plans/2026-12-29-host-monitor-one-screen-design.md`.
+- Service log: a terminal that somebody ended has a line in the journal now, and so has one that went without DeckTerm, for example because its shell exited. The lines have the terminal's id and no name. Before, both ended without a line. What they say: `docs/operations-guide.md`, "Which terminals ended, and why".
 
 ### Fixed
 

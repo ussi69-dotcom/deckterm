@@ -371,6 +371,22 @@ Failures print as one error line each, `[tag] what failed: ErrorName: message`, 
 `OPENCODE_WEB_DEBUG=1` is set; a failure that repeats prints once a minute with a count of the ones held back. The list
 is in the plan note above. `OPENCODE_WEB_DEBUG=1` adds only traffic and lifecycle detail.
 
+### Which terminals ended, and why
+
+One line each, with the terminal's id and no name:
+
+- `[sessions] Ended terminal <id>, as its person asked`, or `as another person asked`: somebody pressed End.
+- `[sessions] Terminal <id> is gone, not ended by DeckTerm (tmux client exited: code 0, signal none)`: the session ended
+  in tmux. Its shell exited or was killed; DeckTerm cannot tell which. The kernel's log names a program that was
+  killed for want of memory (`journalctl -k`).
+- The same line with `code 1`: the tmux server itself went, and every session in it with it.
+- `... (its tmux session was missing when it was to be opened again)`: it went while no terminal was attached to it.
+- `[reconciliation] Closed zombie session <id> ...`: it went while DeckTerm did not run.
+- The lines of the timers and of a linked view: see the next part.
+
+A session that ends because its person's access is taken away by a request has a `terminal.revoked` row in the audit log
+and no line here.
+
 ### When a session cannot be ended
 
 Three timers end sessions: closed tabs (`DECKTERM_TAB_CLOSE_GRACE_MS`), idle open terminals
