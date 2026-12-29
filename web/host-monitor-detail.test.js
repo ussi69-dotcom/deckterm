@@ -559,7 +559,7 @@ describe("the detail of a run", () => {
       expect(notesOf(against(3, [...three, trial(3, 1015, more)]))[0]).toEndWith("+0.5 % from the median of the reference, within the range of the reference's runs.");
       const own = against(0, three);
       expect(own.parts[0].facts[2].detail).toBe("this run is one of its own");
-      expect(notesOf(own)[0]).toContain("−1.0 % from the middle");
+      expect(notesOf(own)[0]).toContain("−1.0 % from the median");
     });
 
     test("the figure and the reference that are chosen under Runs", () => {
