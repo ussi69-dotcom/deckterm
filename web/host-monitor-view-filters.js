@@ -95,7 +95,8 @@
 
     // The keyboard goes to the chip behind the one that goes, else to the menu.
     function removeChip(id) {
-      const ids = [...view.ui.chips.rows.keys()].filter((each) => each !== "all");
+      // In the order in which they stand, and not in the one in which they were chosen.
+      const ids = filters.chips(filterNow(), now()).map((chip) => chip.id);
       const next = ids[ids.indexOf(id) + 1];
       const removals = { model: () => view.setModel(null), card: () => view.setMode(data.USUAL_MODE), time: () => view.setTime(null) };
       removals[id]();

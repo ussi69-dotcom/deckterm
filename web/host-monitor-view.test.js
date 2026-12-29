@@ -2207,6 +2207,8 @@ describe("runs over time", () => {
       expect([rowsOf(page).length, more.hidden]).toEqual([25, true]);
       // The button is gone: the keyboard goes on at the first new row.
       expect(page.doc.activeElement).toBe(rowsOf(page)[20]);
+      // A press takes the keyboard to the button; on its row it would keep that one in the list.
+      page.rangeButton("1 h").focus();
       await page.click(page.rangeButton("1 h"));
       expect([rowsOf(page).length, more.hidden]).toEqual([10, false]);
     });
@@ -8554,6 +8556,20 @@ describe("the details", () => {
         await page.pick("filter-menu", "other-model");
         expect(page.state.places.slice(1)).toEqual([[place({ model: OTHER_MODEL }), false], [place(), false]]);
         expect([inMenu(page), chips(page), page.one("chips").hidden]).toEqual([free, [], true]);
+      });
+
+      test("the arrow keys go through it as it stands, also past a model that came later", async () => {
+        const page = filtering();
+        await page.open();
+        menuButton(page, "filter-menu").focus();
+        const press = (key) => {
+          page.doc.activeElement.fire("keydown", { key });
+          return page.doc.activeElement.textContent;
+        };
+        // The model of now is known with the first summary, the other one only with the runs.
+        const order = ["other-model", "example-model", "GPU 0", "GPU 1"];
+        expect([...order, order[0]].map(() => press("ArrowDown"))).toEqual([...order, order[0]]);
+        expect([press("End"), press("Home")]).toEqual(["GPU 1", "other-model"]);
       });
 
       test("the card is the choice of cards that the other menus have", async () => {

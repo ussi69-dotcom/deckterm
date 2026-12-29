@@ -174,6 +174,10 @@
       row.sample.style.background = sample;
     }
 
+    // The entries from top to bottom. One that came later can stand before the others, and
+    // menu.rows has it last.
+    const entriesOf = (menu) => [...menu.list.children];
+
     // last: the keyboard goes to the last entry; else to the chosen one, or the first.
     function openMenu(menu, { last = false } = {}) {
       closeMenu();
@@ -182,7 +186,7 @@
       menu.opener.setAttribute("aria-expanded", "true");
       doc.addEventListener("pointerdown", onPressAnywhere, true);
       placeMenu(menu);
-      const rows = [...menu.rows.values()].map(({ el }) => el);
+      const rows = entriesOf(menu);
       const chosen = rows.find((el) => el.getAttribute("aria-checked") === "true");
       (last ? rows.at(-1) : (chosen ?? rows[0]))?.focus();
     }
@@ -227,7 +231,7 @@
         closeMenu({ focus: true });
         return;
       }
-      const rows = [...menu.rows.values()].map(({ el }) => el);
+      const rows = entriesOf(menu);
       const place = rows.indexOf(doc.activeElement);
       const to = { ArrowUp: place - 1, ArrowDown: place + 1, Home: 0, End: rows.length - 1 }[event.key];
       if (to === undefined) return;
