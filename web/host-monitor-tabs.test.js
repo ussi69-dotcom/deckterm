@@ -131,7 +131,7 @@ describe("the tab of a place", () => {
       ["host.mem", "server"],
       ["host.load", "server"],
     ]);
-    expect(tabsOf([data.ENGINE_PANEL])).toEqual([["engines.out", "services"]]);
+    expect(tabsOf([data.ENGINE_PANEL, data.TOTAL_POWER_PANEL])).toEqual([["engines.out", "overview"], ["overview.power", "overview"]]);
     // Its series is named as the cards' are.
     expect(tabsOf([data.ENERGY_PANEL])).toEqual([["gpus.energy", "server"]]);
     const ofServer = [...data.EXTRA_PANELS, ...data.HEALTH_PANELS, ...Object.values(data.GROUP_PANELS)];
@@ -147,9 +147,9 @@ describe("the tab of a place", () => {
 test("what each tab asks for beside the summary", () => {
   const asked = (tab) => Object.entries(asksOf(tab)).filter(([, wanted]) => wanted).map(([what]) => what);
   expect(Object.fromEntries(ALL.map((tab) => [tab, asked(tab)]))).toEqual({
-    overview: ["runs"],
+    overview: ["history", "runs"],
     measuring: ["runs"],
-    services: ["history", "runs", "services"],
+    services: ["runs", "services"],
     cards: ["history", "runs"],
     server: ["history", "runs", "energy"],
     events: ["events"],

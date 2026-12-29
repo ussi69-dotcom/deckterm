@@ -36,14 +36,15 @@
     return TABS.map(({ id }) => id).filter((id) => !summary || (offered[id]?.() ?? true));
   }
 
-  // The parts that are none of the cards' and the server's panels, and the two panels
-  // that stand on another tab than their series says.
+  // The parts that are none of the cards' and the server's panels, and the panels that
+  // stand on another tab than their series says.
   const TAB_OF_PART = new Map([
     [data.CARDS_PLACE, "cards"],
     [data.HOLDERS_PLACE, "services"],
     [data.SERVICES_PLACE, "services"],
     [data.HEALTH_SERIES, "server"],
-    [data.ENGINE_PANEL.series, "services"],
+    [data.ENGINE_PANEL.series, "overview"],
+    [data.TOTAL_POWER_PANEL.series, "overview"],
     [data.ENERGY_PANEL.series, "server"],
   ]);
 
@@ -57,9 +58,9 @@
 
   // Beside the summary, which every tab asks for.
   const ASKS = new Map([
-    ["overview", ["runs"]],
+    ["overview", ["history", "runs"]],
     ["measuring", ["runs"]],
-    ["services", ["history", "runs", "services"]],
+    ["services", ["runs", "services"]],
     ["cards", ["history", "runs"]],
     ["server", ["history", "runs", "energy"]],
     ["events", ["events"]],
