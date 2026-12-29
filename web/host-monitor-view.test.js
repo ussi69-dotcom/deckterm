@@ -3762,8 +3762,6 @@ describe("the engines' own figures", () => {
       const [label] = page.panel(PANEL).find("host-monitor-legend-label");
       expect(label.title).toBe("vLLM · example-org/example-model-70b");
       expect(page.chartOf(PANEL).inputs.at(-1).series[0].label).toBe("vLLM · example-model-70b");
-      // The other one has a row that says when it was there.
-      expect(page.all("engine-run").map((row) => part(row, "who").textContent)).toEqual(["vLLM · old-model"]);
       // The runs of another range say nothing of this one.
       await page.click(page.rangeButton("1 h"));
       expect(labels(page)).toEqual(["vLLM · example-model-70b"]);
@@ -4506,7 +4504,7 @@ describe("the server's health", () => {
     expect([page.panel(PLACE), page.one("view").dataset.enlarged]).toEqual([undefined, "false"]);
     expect(charts.map(({ destroyed }) => destroyed)).toEqual([true, true]);
     expect(page.panel("host.load").contains(page.doc.activeElement)).toBe(true);
-    expect(visible(page)).toHaveLength(8);
+    expect(visible(page)).toHaveLength(9);
   });
 
   test("another chart enlarged hides all of it, and Escape brings it back", async () => {

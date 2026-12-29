@@ -167,7 +167,7 @@ describe("running now", () => {
 
   test("cards that do not lie side by side: the head is there over each group", () => {
     const told = running(summary({ holders: holders(model("c:split", [0, 1, 3], "split"), model("c:mid", [2], "mid")) }));
-    expect(places(told)).toEqual([["split", 0, 2, 0], ["split", 3, 1, 0], ["mid", 2, 1, 0]]);
+    expect(places(told)).toEqual([["split", 0, 2, 0], ["mid", 2, 1, 0], ["split", 3, 1, 0]]);
     expect(headsOf(told).filter(({ name }) => name === "split").map(({ key, cards }) => [key, cards])).toEqual([["c:split 0", "GPU 0, 1, 3"], ["c:split 3", "GPU 0, 1, 3"]]);
     expect(inOrder(told)).toEqual([[["split"], [0, 1]], [["mid"], [2]], [["split"], [3]]]);
   });
