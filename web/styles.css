@@ -4427,7 +4427,6 @@ body.touch-input-mode .xterm .composition-view.active {
   min-width: 0;
 }
 
-.host-monitor-line-reads,
 .host-monitor-line-cards,
 .host-monitor-line-services,
 .host-monitor-line-look,
@@ -4466,12 +4465,11 @@ body.touch-input-mode .xterm .composition-view.active {
   text-overflow: ellipsis;
 }
 
-.host-monitor-line-reads,
 .host-monitor-line-more {
   flex: 0 0 auto;
 }
 
-:is(.host-monitor-line-reads, .host-monitor-line-cards, .host-monitor-line-services, .host-monitor-line-look, .host-monitor-line-more):hover {
+:is(.host-monitor-line-cards, .host-monitor-line-services, .host-monitor-line-look, .host-monitor-line-more):hover {
   background: var(--surface-3);
 }
 
@@ -4573,16 +4571,10 @@ body.touch-input-mode .xterm .composition-view.active {
   white-space: nowrap;
 }
 
-.host-monitor-quiet {
-  position: relative;
-}
-
-.host-monitor-more,
-.host-monitor-quiet-button,
+.host-monitor-resume,
 .host-monitor-confirm-cancel,
 .host-monitor-confirm-pause,
-.host-monitor-menu-button,
-.host-monitor-range-menu {
+.host-monitor-menu-button {
   height: 28px;
   margin: 0;
   padding: 0 10px;
@@ -4596,20 +4588,18 @@ body.touch-input-mode .xterm .composition-view.active {
   cursor: pointer;
 }
 
-.host-monitor-more {
-  display: none;
-}
-
-.host-monitor-more:hover,
-.host-monitor-quiet-button:hover,
+.host-monitor-resume:hover,
 .host-monitor-confirm-cancel:hover,
 .host-monitor-confirm-pause:hover,
-.host-monitor-menu-button:hover,
-.host-monitor-range-menu:hover {
+.host-monitor-menu-button:hover {
   background: var(--surface-3);
 }
 
-.host-monitor-quiet-button:disabled {
+.host-monitor-resume {
+  flex: 0 0 auto;
+}
+
+.host-monitor-resume:disabled {
   opacity: 0.6;
   cursor: default;
 }
@@ -4800,7 +4790,14 @@ body.touch-input-mode .xterm .composition-view.active {
   color: var(--text);
 }
 
-.host-monitor-range-menu {
+/* The menu beside the group says that it has the chosen range as the group's buttons do. */
+.host-monitor-other-ranges .host-monitor-menu-button[data-chosen="true"] {
+  background: var(--surface-3);
+  box-shadow: inset 0 0 0 1px var(--text);
+}
+
+/* A narrow window has one menu for all of them. */
+.host-monitor-all-ranges {
   display: none;
 }
 
@@ -5408,19 +5405,12 @@ body.touch-input-mode .xterm .composition-view.active {
 
 @container host-monitor (max-width: 719px) {
   .host-monitor-ranges,
-  .host-monitor-quiet-button {
+  .host-monitor-other-ranges {
     display: none;
   }
 
-  .host-monitor-range-menu {
+  .host-monitor-all-ranges {
     display: block;
-  }
-
-  .host-monitor-more {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    padding: 0;
   }
 
   /* The moment under the cursor needs the room. */
@@ -5436,8 +5426,8 @@ body.touch-input-mode .xterm .composition-view.active {
     column-gap: 14px;
   }
 
-  /* The line in two rows: the state with its switch and what is read, then the ways in. The
-     services have a row of their own where there are some. */
+  /* The line in two rows: the state with "Resume" and the menu, then the ways in. The services
+     have a row of their own where there are some. */
   .host-monitor-line {
     flex-wrap: wrap;
   }
@@ -5471,8 +5461,7 @@ body.touch-input-mode .xterm .composition-view.active {
     height: 44px;
   }
 
-  .host-monitor-tab,
-  .host-monitor-line-reads {
+  .host-monitor-tab {
     height: 44px;
   }
 
@@ -5481,21 +5470,10 @@ body.touch-input-mode .xterm .composition-view.active {
     min-height: 44px;
   }
 
-  /* The switch opens under the button that names it. */
-  .host-monitor-quiet[data-menu="open"] .host-monitor-quiet-button {
-    position: absolute;
-    top: calc(100% + 4px);
-    right: 0;
-    display: block;
-    box-shadow: var(--shadow-float);
-  }
-
-  .host-monitor-more,
-  .host-monitor-quiet-button,
+  .host-monitor-resume,
   .host-monitor-confirm-cancel,
   .host-monitor-confirm-pause,
-  .host-monitor-menu-button,
-  .host-monitor-range-menu {
+  .host-monitor-menu-button {
     height: 44px;
     min-width: 44px;
     font-size: var(--type-body-size);

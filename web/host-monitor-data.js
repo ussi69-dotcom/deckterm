@@ -25,15 +25,16 @@
   // The charts of the Monitor share one cursor.
   const SYNC_KEY = "host-monitor";
 
+  // seldom: it stands in a menu behind the others where these have a button each.
   const RANGES = [
-    { label: "5 min", seconds: 300 },
+    { label: "5 min", seconds: 300, seldom: true },
     { label: "15 min", seconds: 900 },
     { label: "1 h", seconds: 3600 },
     // Long enough to have what ran before what runs now.
     { label: "6 h", seconds: 6 * 3600, initial: true },
     { label: "24 h", seconds: 24 * 3600 },
-    { label: "7 d", seconds: 7 * 86400 },
-    { label: "30 d", seconds: 30 * 86400 },
+    { label: "7 days", seconds: 7 * 86400, seldom: true },
+    { label: "30 days", seconds: 30 * 86400, seldom: true },
   ];
 
   // One look per card for as long as the page lives; colour says which card,
@@ -2792,7 +2793,7 @@
     apart:
       "The cards' figures do not add up to the total: a card may have been read for less of the time, or the server has a card that is not listed here.",
   };
-  const NO_BARS_TEXT = "Choose 24 h for a bar per hour, 7 d or 30 d for a bar per day.";
+  const NO_BARS_TEXT = "Choose 24 h for a bar per hour, 7 days or 30 days for a bar per day.";
   const NO_ENERGY_TEXT = "No data in this range";
   // The cards' figures and the total are the same up to this share of the total.
   const SAME_SHARE = 0.01;
