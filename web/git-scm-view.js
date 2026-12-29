@@ -502,7 +502,7 @@ class GitScmViewController {
         staged: fileSig(groups.staged),
         changes: fileSig(groups.changes),
         untracked: fileSig(groups.untracked),
-        branchList: Array.isArray(branches.list) ? branches.list : [],
+        branchList: Array.isArray(branches.list) ? branches.list : null,
         stashes: stashes.map((s) => `${s.index}:${s.message}`),
         stashesError: gm.state?.stashesError || "",
         collBranches: !!this.collapsed.branches,
@@ -878,8 +878,13 @@ class GitScmViewController {
       body.innerHTML = "";
       return;
     }
-    const list = gm.state?.branches?.list || [];
+    const list = gm.state?.branches?.list;
     const current = gm.state?.branches?.current || "";
+    // Not read yet, or the read failed: the line above says why.
+    if (!Array.isArray(list)) {
+      body.innerHTML = "";
+      return;
+    }
     if (list.length === 0) {
       body.innerHTML = '<p class="ide-scm-empty">No branches</p>';
       return;

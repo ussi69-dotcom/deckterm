@@ -4003,7 +4003,7 @@ class GitManager {
     this.state = {
       cwd: null,
       files: { staged: [], changes: [] },
-      branches: { current: "", list: [] },
+      branches: { current: "", list: null }, // list null: not read yet
       commits: [],
       stashes: [],
       stashesError: null, // why the stash list could not be read

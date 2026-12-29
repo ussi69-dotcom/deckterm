@@ -845,6 +845,32 @@ test("opening the Branches section says why the branches could not be read", asy
   expect(statusEl.textContent).toBe("");
 });
 
+test("the Branches section says 'No branches' only after an answer that held none", async () => {
+  const app = await Bun.file(new URL("./app.js", import.meta.url)).text();
+  const git = app.slice(app.indexOf("\nclass GitManager {"));
+  const list = git.match(/\n {6}branches: (\{.*\}),/)[1];
+  const gm = makeFakeGm({ branches: new Function(`return ${list}`)() }); // as the panel starts
+  const { ctl, container } = makeScmController({ gm });
+  ctl.mount(container);
+  const body = makeFakeEl();
+  ctl.root._subs[".ide-scm-branches-body"] = body;
+  ctl.root._subs[".ide-scm-branches"] = makeFakeEl();
+  const header = { dataset: { section: "branches" } };
+  const press = () => ctl.onSectionsClick({ target: { closest: (sel) => (sel === ".ide-scm-section-header" ? header : null) } });
+  const settle = () => new Promise((r) => setTimeout(r, 0));
+  gm.loadBranches = async () => ({ ok: false, error: "Git branch failed" });
+  press();
+  await settle();
+  expect([ctl.collapsed.branches, body.innerHTML]).toEqual([false, ""]);
+  // The first answer that holds none, with the section open.
+  gm.state.branches.list = [];
+  ctl.render();
+  expect(body.innerHTML).toContain("No branches");
+  gm.state.branches.list = ["main"];
+  ctl.render();
+  expect(body.innerHTML).toContain('data-branch="main"');
+});
+
 test("an action that worked leaves the sentence of another one that failed meanwhile", async () => {
   const gm = makeFakeGm();
   const { ctl, container } = makeScmController({ gm });
