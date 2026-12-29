@@ -27,9 +27,10 @@
 
   const RANGES = [
     { label: "5 min", seconds: 300 },
-    { label: "15 min", seconds: 900, initial: true },
+    { label: "15 min", seconds: 900 },
     { label: "1 h", seconds: 3600 },
-    { label: "6 h", seconds: 6 * 3600 },
+    // Long enough to have what ran before what runs now.
+    { label: "6 h", seconds: 6 * 3600, initial: true },
     { label: "24 h", seconds: 24 * 3600 },
     { label: "7 d", seconds: 7 * 86400 },
     { label: "30 d", seconds: 30 * 86400 },

@@ -1589,7 +1589,7 @@ describe("the Monitor's window and sheet", () => {
 
   describe("its address", () => {
     const REF = "3f9a0c51d2e7";
-    const place = (overrides = {}) => ({ tab: "overview", detail: null, rangeS: 900, mode: "cards", ...overrides });
+    const place = (overrides = {}) => ({ tab: "overview", detail: null, rangeS: 21_600, mode: "cards", ...overrides });
     const aRun = place({ tab: "measuring", detail: { kind: "run", ref: REF }, rangeS: 3600 });
     const RUN_URL = `/?monitor=run&run=${REF}&from=measuring&range=3600`;
     const aCard = place({ tab: "measuring", detail: { kind: "card", index: 2 }, rangeS: 3600 });
