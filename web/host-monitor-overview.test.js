@@ -131,7 +131,7 @@ describe("running now", () => {
     expect([told.columns, told.rows, told.text, told.last]).toEqual([4, 1, "", null]);
     expect(headsOf(told)).toEqual([
       {
-        key: "c:one 0", run: null, name: "example-model-70b", beside: "vLLM", title: "vLLM · example-org/example-model-70b",
+        key: "c:one 0", holder: "c:one", run: null, name: "example-model-70b", beside: "vLLM", title: "vLLM · example-org/example-model-70b",
         token: "--chart-gpu-0", sample: "currentColor", from: 0, count: 4, row: 0, cards: "GPU 0 to 3",
         figures: { tokens: "150 tokens/s", queue: "8 running, 0 waiting", firstToken: "first token 0.30 s", note: "", title: expect.any(String) },
         since: expect.stringMatching(/^since .+$/), lasted: "for 1 h",
@@ -144,14 +144,14 @@ describe("running now", () => {
     );
   });
 
-  test("a card in the figures of its tile, and all of it in words", () => {
+  test("a card in its figures, and all of it in words", () => {
     const [first, second] = cardsOf(running(summary({
       gpus: [card(1), card(0, { utilPercent: 96, memoryUsedBytes: 41 * GIB, powerW: 280, tempC: 71.6 })],
       holders: holders(holder("c:one", [0])),
     })));
     expect(first).toMatchObject({
-      index: 0, label: "GPU 0", name: "Example GPU 48GB", busy: { text: "96%", share: 96 }, power: "280 / 300 W", temp: "72 °C",
-      spoken: "GPU 0, Example GPU 48GB: busy 96%, memory 41 / 48 GiB, power 280 / 300 W, temperature 72 °C, held by vLLM · example-org/example-model-70b.",
+      index: 0, label: "GPU 0", name: "Example GPU 48GB", busy: { text: "96%", share: 96 }, power: "280 / 300 W", temp: "72 °C", slows: "slows at 90 °C", note: "",
+      spoken: "GPU 0, Example GPU 48GB: busy 96%, memory 41 / 48 GiB, power 280 / 300 W, temperature 72 °C (slows at 90 °C), held by vLLM · example-org/example-model-70b.",
     });
     expect(first.memory.text).toBe("41 / 48 GiB");
     expect(second).toMatchObject({ index: 1, words: "Free", token: null, spoken: expect.stringMatching(/, free\.$/) });
@@ -210,7 +210,7 @@ describe("running now", () => {
     expect(cardsOf(told).map(({ index }) => index)).toEqual([0, 1, 2]);
     expect(cardsOf(told)[1]).toMatchObject({
       name: "Example GPU 48GB", busy: { text: "n/a", share: null }, power: "n/a / 300 W", temp: "n/a", words: "", note: "Missing since 14:20:00",
-      spoken: "GPU 1, Example GPU 48GB: busy n/a, memory n/a / 48 GiB, power n/a / 300 W, temperature n/a, held by n/a. Missing since 14:20:00.",
+      spoken: "GPU 1, Example GPU 48GB: busy n/a, memory n/a / 48 GiB, power n/a / 300 W, temperature n/a (slows at 90 °C), held by n/a. Missing since 14:20:00.",
     });
     expect(cardsOf(told)[0].note).toBe("");
     const held = running(summary({ gpus: [card(0), card(2)], holders: holders(holder("c:one", [0, 1])) }), null, { lost: [gone] });
@@ -219,6 +219,13 @@ describe("running now", () => {
     expect(cardsOf(running(summary({ gpus: [] }), null, { lost: [gone] }))).toHaveLength(1);
     const unread = running(summary({ gpus: [card(0)], holders: holders(holder("c:one", [0, 5])) }));
     expect(cardsOf(unread).map(({ index, busy, memory }) => [index, busy.text, memory.text])).toEqual([[0, "0%", "0 / 48 GiB"], [5, "n/a", "n/a"]]);
+  });
+
+  test("figures that are not of now: the card says when they were read, and one without a limit nothing of it", () => {
+    const own = summary({ gpus: [card(0), card(1, { tempLimitC: null })], holders: holders() });
+    const [first, second] = cardsOf(running(own, null, { notes: new Map([[0, "Last reading 14:20:00"], [1, ""]]) }));
+    expect([first.note, first.spoken.endsWith(" Last reading 14:20:00.")]).toEqual(["Last reading 14:20:00", true]);
+    expect([second.note, second.slows, second.spoken]).toEqual(["", "", expect.stringMatching(/temperature 41 °C, free\.$/)]);
   });
 
   test("nothing without a card; no word of holders from a server that does not tell them", () => {

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import * as data from "./host-monitor-data";
-import { TABS, asksOf, cardLine, cardsPart, keepsDetail, knowsHolders, lookPart, tabOf, tabsFor } from "./host-monitor-tabs";
+import { TABS, asksOf, cardLine, cardsPart, keepsDetail, knowsHolders, lookPart, servicesPart, tabOf, tabsFor } from "./host-monitor-tabs";
 
 const GIB = 1024 * 1024 * 1024;
 const AT_S = 1_800_000_000;
@@ -59,16 +59,13 @@ const summary = (overrides = {}) => ({
   ...overrides,
 });
 
-const ALL = ["overview", "measuring", "services", "cards", "server", "events"];
+const ALL = ["overview", "runs", "server"];
 
-test("six tabs in a fixed order", () => {
+test("three tabs in a fixed order", () => {
   expect(TABS).toEqual([
     { id: "overview", label: "Overview" },
-    { id: "measuring", label: "Measuring" },
-    { id: "services", label: "Services" },
-    { id: "cards", label: "Cards" },
+    { id: "runs", label: "Runs" },
     { id: "server", label: "Server" },
-    { id: "events", label: "Events" },
   ]);
 });
 
@@ -78,60 +75,41 @@ describe("which tabs are offered", () => {
     expect(tabsFor(null, { tellsRuns: false })).toEqual(ALL);
   });
 
-  test("Measuring only where the runs are told", () => {
+  test("Runs only where the runs are told", () => {
     const told = summary({ holders: holders() });
     expect(tabsFor(told, { tellsRuns: true })).toEqual(ALL);
-    expect(tabsFor(told, { tellsRuns: false })).toEqual(ALL.filter((id) => id !== "measuring"));
-    expect(tabsFor(told)).toEqual(ALL.filter((id) => id !== "measuring"));
+    expect(tabsFor(told, { tellsRuns: false })).toEqual(["overview", "server"]);
+    expect(tabsFor(told)).toEqual(["overview", "server"]);
   });
 
-  test("Services when the server tells of holders or of engines, also that they are not known", () => {
-    const services = (overrides) => tabsFor(summary(overrides)).includes("services");
-    expect(services({})).toBe(false);
-    expect(services({ holders: undefined, engines: undefined })).toBe(false);
-    for (const told of [{ holders: null }, { holders: holders() }, { engines: null }, { engines: [] }]) expect(services(told)).toBe(true);
-  });
-
-  test("Services when the server tells of the services that the host defines, also without a card", () => {
-    const told = { state: "ok", atMs: AT_S * 1000, defined: 0, ready: 0, needLook: 0 };
-    expect(tabsFor(summary({ services: told }))).toEqual(ALL.filter((id) => id !== "measuring"));
-    expect(tabsFor(summary({ provider: "none", gpus: [], services: told }))).toEqual(["overview", "services", "server", "events"]);
-    expect(tabsFor(summary({ provider: "none", gpus: [], services: undefined }))).toEqual(["overview", "server", "events"]);
-  });
-
-  test("Cards with a card, or with a provider that may still find one", () => {
-    const cards = (overrides) => tabsFor(summary(overrides)).includes("cards");
-    expect(cards({})).toBe(true);
-    expect(cards({ gpus: [] })).toBe(true);
-    expect(cards({ provider: "none" })).toBe(true);
-    expect(cards({ provider: "none", gpus: [] })).toBe(false);
-  });
-
-  test("Overview, Server and Events are always there", () => {
-    expect(tabsFor(summary({ provider: "none", gpus: [] }))).toEqual(["overview", "server", "events"]);
+  test("the others are always there, whatever the server does not tell", () => {
+    const services = { state: "ok", atMs: AT_S * 1000, defined: 0, ready: 0, needLook: 0 };
+    for (const own of [{}, { gpus: [] }, { provider: "none", gpus: [] }, { provider: "none", gpus: [], services }, { holders: null, engines: [] }]) {
+      expect(tabsFor(summary(own))).toEqual(["overview", "server"]);
+    }
   });
 });
 
 describe("the tab of a place", () => {
   test("the parts without a chart", () => {
-    expect(tabOf(data.CARDS_PLACE)).toBe("cards");
-    expect(tabOf(data.HOLDERS_PLACE)).toBe("services");
-    expect(tabOf(data.SERVICES_PLACE)).toBe("services");
+    expect(tabOf(data.CARDS_PLACE)).toBe("overview");
+    expect(tabOf(data.HOLDERS_PLACE)).toBe("server");
+    expect(tabOf(data.SERVICES_PLACE)).toBe("overview");
     expect(tabOf(data.HEALTH_SERIES)).toBe("server");
   });
 
   test("every panel there is", () => {
     const tabsOf = (panels) => panels.map(({ series }) => [series, tabOf(series)]);
     expect(tabsOf(data.PANELS)).toEqual([
-      ["gpus.util", "cards"],
-      ["gpus.mem", "cards"],
-      ["gpus.temp", "cards"],
-      ["gpus.power", "cards"],
+      ["gpus.util", "overview"],
+      ["gpus.mem", "overview"],
+      ["gpus.temp", "overview"],
+      ["gpus.power", "overview"],
       ["host.cpu", "server"],
       ["host.mem", "server"],
       ["host.load", "server"],
     ]);
-    expect(tabsOf([data.ENGINE_PANEL, data.TOTAL_POWER_PANEL])).toEqual([["engines.out", "overview"], ["overview.power", "overview"]]);
+    expect(tabsOf([data.ENGINE_PANEL])).toEqual([["engines.out", "overview"]]);
     // Its series is named as the cards' are.
     expect(tabsOf([data.ENERGY_PANEL])).toEqual([["gpus.energy", "server"]]);
     const ofServer = [...data.EXTRA_PANELS, ...data.HEALTH_PANELS, ...Object.values(data.GROUP_PANELS)];
@@ -147,32 +125,29 @@ describe("the tab of a place", () => {
 test("what each tab asks for beside the summary", () => {
   const asked = (tab) => Object.entries(asksOf(tab)).filter(([, wanted]) => wanted).map(([what]) => what);
   expect(Object.fromEntries(ALL.map((tab) => [tab, asked(tab)]))).toEqual({
-    overview: ["history", "runs"],
-    measuring: ["runs"],
-    services: ["runs", "services"],
-    cards: ["history", "runs"],
-    server: ["history", "runs", "energy"],
-    events: ["events"],
+    overview: ["history", "runs", "services"],
+    runs: ["runs"],
+    server: ["history", "runs", "energy", "services"],
   });
-  expect(asksOf("events")).toEqual({ history: false, runs: false, events: true, energy: false, services: false });
-  for (const tab of ["nothing", "constructor", null]) {
-    expect(asksOf(tab)).toEqual({ history: false, runs: false, events: false, energy: false, services: false });
+  for (const tab of ["nothing", "constructor", "events", null]) {
+    expect(asksOf(tab)).toEqual({ history: false, runs: false, energy: false, services: false });
   }
 });
 
 test("the tabs beside which a detail of each kind stays", () => {
   const kept = (kind) => ALL.filter((tab) => keepsDetail(tab, kind));
-  expect(["run", "card", "service", "reads", "nothing"].map(kept)).toEqual([
-    ["overview", "measuring", "services", "cards"],
-    ["overview", "measuring", "services", "cards"],
-    ["services"],
+  expect(["run", "card", "events", "service", "reads", "nothing"].map(kept)).toEqual([
+    ALL,
+    ALL,
+    ALL,
+    ["overview"],
     [],
     [],
   ]);
 });
 
 describe("who has the cards, on top", () => {
-  const NOT_KNOWN = { text: "Who has the cards is not known", title: "", tab: "services" };
+  const NOT_KNOWN = { text: "Who has the cards is not known", title: "" };
   const inUse = { memoryUsedBytes: 20 * GIB };
 
   test("nothing without a summary, a card or a server that says who holds them", () => {
@@ -182,14 +157,13 @@ describe("who has the cards, on top", () => {
   });
 
   test("free cards", () => {
-    expect(cardsPart(summary({ holders: holders() }))).toEqual({ text: "Cards free", title: "", tab: "cards" });
+    expect(cardsPart(summary({ holders: holders() }))).toEqual({ text: "Cards free", title: "" });
   });
 
   test("one holder: how many cards it has, its short name, and its full one in the title", () => {
     expect(cardsPart(summary({ holders: holders(holder("c:one", [0, 1])) }))).toEqual({
       text: "2 of 4 cards held: vLLM · example-model-70b",
       title: "vLLM · example-org/example-model-70b on GPU 0, GPU 1",
-      tab: "services",
     });
   });
 
@@ -199,7 +173,6 @@ describe("who has the cards, on top", () => {
     expect(cardsPart(summary({ holders: holders(small, large) }))).toEqual({
       text: "3 of 4 cards held: vLLM · example-model-70b +1",
       title: "SGLang · example-org/example-small on GPU 0; vLLM · example-org/example-model-70b on GPU 1, GPU 2",
-      tab: "services",
     });
     const other = holder("c:other", [3], { model: "example-org/example-other" });
     // By their cards, so that the name on top does not change with the order of the answer.
@@ -215,7 +188,7 @@ describe("who has the cards, on top", () => {
 
   test("cards in use with no listed process, alone and beside a holder", () => {
     const used = summary({ gpus: fourCards({ 1: inUse, 2: { utilPercent: 7 } }), holders: holders() });
-    expect(cardsPart(used)).toEqual({ text: "2 of 4 cards in use, no process listed", title: "", tab: "cards" });
+    expect(cardsPart(used)).toEqual({ text: "2 of 4 cards in use, no process listed", title: "" });
     expect(cardsPart({ ...used, holders: holders(holder("c:one", [0])) }).text).toBe(
       "1 of 4 cards held: vLLM · example-model-70b · 2 with no process listed",
     );
@@ -238,7 +211,6 @@ describe("who has the cards, on top", () => {
     expect(cardsPart({ ...gone, holders: holders(holder("c:one", [5])) })).toEqual({
       text: "Cards free",
       title: "vLLM · example-org/example-model-70b on GPU 5",
-      tab: "cards",
     });
   });
 
@@ -305,7 +277,7 @@ describe("what needs a look, on top", () => {
     const part = lookPart(summary({ watch: watch(down) }));
     expect(part).toMatchObject({ clear: false, panel: data.SERVICES_PLACE, more: 0 });
     expect(part.text).toStartWith("chat-large should run and does not: its program ended by itself. ");
-    expect(tabOf(part.panel)).toBe("services");
+    expect(tabOf(part.panel)).toBe("overview");
   });
 
   test("while the pause file holds what was open is told as past, and nothing is called clear", () => {
@@ -320,11 +292,29 @@ describe("what needs a look, on top", () => {
       expect(lookPart(held(watch(full, hot)))).toEqual({
         clear: false, text: `/data was up to 93 % full · not read ${during}`, panel: "host.volumes", more: 1,
       });
-      expect(cardsPart(held(null))).toEqual({ text: "Who has the cards is not known", title: "", tab: "services" });
+      expect(cardsPart(held(null))).toEqual({ text: "Who has the cards is not known", title: "" });
     }
     // The switch alone leaves the server's figures on, and with them the words of the present.
     const bySwitch = summary({ quiet: true, quietState: "on", paused: pausedAs({ file: "none", fileSinceMs: null, switchSinceMs: AT_S * 1000 }), watch: watch() });
     expect(lookPart(bySwitch)).toMatchObject({ clear: true, text: "Nothing needs a look" });
+  });
+});
+
+describe("the services, on top", () => {
+  const told = (own, options) => servicesPart(summary({ services: { state: "ok", atMs: AT_S * 1000, defined: 3, ready: 2, needLook: 1, ...own } }), options);
+
+  test("nothing where the server tells of none", () => {
+    expect([servicesPart(null), servicesPart(summary()), servicesPart(summary({ services: null }))]).toEqual([null, null, null]);
+  });
+
+  test("how many of them are ready, that none is defined, and that it is not known", () => {
+    expect(told()).toEqual({ text: "Services: 2 of 3 ready" });
+    expect(told({ ready: 0 })).toEqual({ text: "Services: 0 of 3 ready" });
+    expect(told({ defined: 0, ready: 0 })).toEqual({ text: "Services: none defined" });
+    for (const own of [{ ready: null }, { defined: null, ready: null }]) expect(told(own)).toEqual({ text: "Services: not known now" });
+    // The page got no answer for a while; one that is missing makes nothing old.
+    expect(told({}, { missedPolls: 3 })).toEqual({ text: "Services: not known now" });
+    expect(told({}, { missedPolls: 2 })).toEqual({ text: "Services: 2 of 3 ready" });
   });
 });
 

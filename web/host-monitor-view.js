@@ -20,17 +20,18 @@
 // The runs of one configuration are compared with what the runs' answer says
 // (docs/plans/2026-12-23-host-monitor-compare-design.md): nothing more is asked for.
 //
-// A line on top and six tabs (docs/plans/2026-12-24-host-monitor-tabs-design.md): every
+// A line on top and three tabs (docs/plans/2026-12-24-host-monitor-tabs-design.md, and for
+// what stands on them docs/plans/2026-12-29-host-monitor-one-screen-design.md): every
 // part is built once and stands on the panel of its tab, and the panels of the other tabs
 // are hidden. Beside the summary only what the shown tab needs is asked for. Which tabs
 // there are, where a part lives and the words of the line and of the first tab come from
 // web/host-monitor-tabs.js and web/host-monitor-overview.js.
-// Overview is one screen for what runs on which cards and what ran there
-// (docs/plans/2026-12-29-host-monitor-one-screen-design.md): beside the runs it asks for the
-// history of the engines' lines and of the power of all cards, in one request.
+// Overview is one screen for what runs on which cards and what ran there: beside the runs it
+// asks for the history of the engines' lines and of the cards' lines that two menus choose
+// (view.figure, view.mode), in as few requests as they fit into.
 //
 // A server whose summary has the field "slot" has a part "Reserved" first on Overview and
-// first on Measuring (docs/plans/2026-12-26-host-monitor-slot-design.md): who has reserved
+// first on Runs (docs/plans/2026-12-26-host-monitor-slot-design.md): who has reserved
 // the cards. Nothing more is asked for; its words come from web/host-monitor-slot.js.
 //
 // A run and a card have a detail each (docs/plans/2026-12-24-host-monitor-details-design.md).
@@ -39,15 +40,17 @@
 // the range and the choice of cards, is a place: the page keeps it in its address, tells it to
 // open() or goTo(), and is told by onPlace() when a person changed it here, or when it cannot be
 // shown as it was named.
+// The events are such a place, of the kind "events": what needs a look and what happened in the
+// range, which is asked for only while a detail tells of it.
 // What the Monitor itself reads on the server is such a place too, of the kind "reads"
 // (docs/plans/2026-12-24-host-monitor-reads-design.md), and a run's detail has a section of
 // what was read meanwhile. Both are asked for only while they are open, and only from a server
 // whose summary has the field "paused"; the first one also once by the Server tab while the
 // host pauses, which names what is not read. Their words come from web/host-monitor-reads.js.
 //
-// A server whose summary has the field "services" has a part more on the tab Services and a
-// detail of each service (docs/plans/2026-12-25-host-monitor-services-design.md): the list is
-// asked for while that tab is shown, one service while its detail is open. Their words come from
+// A server whose summary has the field "services" has a part more on Overview and a detail of
+// each service (docs/plans/2026-12-25-host-monitor-services-design.md): the list is asked for
+// while a tab is shown that names them, one service while its detail is open. Their words come from
 // web/host-services.js; what is pressed there, and the way to its result, is in the part
 // "production".
 //
@@ -82,9 +85,6 @@
   // How many earlier runs the table shows, and how many each press adds.
   const RUN_ROWS = 10;
   const EVENT_ROWS = 10;
-  // The tabs with something that follows the choice of cards: the lanes of the band, the
-  // charts and tiles, and the energy.
-  const MODE_TABS = ["measuring", "cards", "server"];
   // The room left beside a row or a part that is scrolled to; for a part it is the
   // style sheet's scroll-margin.
   const REVEAL_MARGIN_PX = 12;
@@ -296,7 +296,7 @@
   //   turned out to have another reference, and when the place that was asked for names a
   //   card that is not here or a tab that is not offered (any more). The page writes that
   //   into its address in place of what is there, and does not answer it with goTo().
-  //   place is what HostMonitorDetail.parseAddress() gives: { tab, detail, rangeS, mode };
+  //   place is what HostMonitorDetail.parseAddress() gives: { tab, detail, rangeS, mode, figure };
   //   onBack({ closes, keeps }): "Back", "Close" or Escape in a detail. The page answers with
   //   goTo(place). closes: every open detail is left at once, else one step. keeps: the tab,
   //   the range and the choice of cards stay as they are now, as they could be changed beside
@@ -413,7 +413,8 @@
       // Whether a detail has room beside the tab's content (BESIDE_FROM_PX).
       isWide: false,
       // The open detail, beside the tab's content or in its place: { kind: "run", ref },
-      // { kind: "card", index }, { kind: "service", name }, { kind: "reads" } or null. And where
+      // { kind: "card", index }, { kind: "service", name }, { kind: "events" }, { kind: "reads" }
+      // or null. And where
       // the open details were opened from, the tab first: each { place, scrollTop, row }, by the
       // names of nameOf() and the key of the pressed row.
       detail: undefined,
@@ -518,11 +519,13 @@
       openedConfiguration: undefined,
       hoveredConfiguration: undefined,
       focusedConfiguration: undefined,
+      // Which cards the charts show, and which figure of them (data.CARD_FIGURES).
       mode: undefined,
+      figure: undefined,
+      // The menu that is open, or null (buildMenu).
+      openedMenu: null,
       rangeS: undefined,
       highlighted: undefined,
-      // The holder whose row is pointed at, by id, or null.
-      pointedHolder: undefined,
       // The step under the shared cursor, or null.
       cursor: undefined,
       enlarged: undefined,
@@ -585,7 +588,7 @@
     };
     Object.assign(kit, resolvePart("dom")(view, kit));
     Object.freeze(kit);
-    const { element, button, option, icon, write, buildRadios, markRadio } = kit;
+    const { element, button, option, icon, write, buildRadios, markRadio, closeMenu } = kit;
 
     // Puts functions on view, for the other files to call. Never over what is there: a piece
     // of the state, or a function of another file.
@@ -710,10 +713,11 @@
       view.openedConfiguration = null;
       view.hoveredConfiguration = null;
       view.focusedConfiguration = null;
-      view.mode = "cards";
+      view.mode = data.USUAL_MODE;
+      view.figure = data.USUAL_FIGURE;
+      view.openedMenu = null;
       view.rangeS = data.RANGES.find((range) => range.initial).seconds;
       view.highlighted = null;
-      view.pointedHolder = null;
       view.cursor = null;
       view.enlarged = null;
       view.shownState = "";
@@ -736,16 +740,16 @@
     const detailScroller = () => (isBeside() ? view.ui.detail.el : view.ui.view);
     // The tabs there are now, what is asked for what is shown, and whether a part is
     // shown. What the Monitor reads is asked for by itself (readsDue).
-    const offered = () => tabs.tabsFor(offeredBy(), { tellsRuns: !view.noRuns });
-    // Services that this page cannot ask for are none.
-    const offeredBy = () => (view.noServices && view.summary?.services !== undefined ? { ...view.summary, services: undefined } : view.summary);
+    const offered = () => tabs.tabsFor(view.summary, { tellsRuns: !view.noRuns });
     const asks = () => {
       const ofTab = tabs.asksOf(covered() ? null : view.tab);
       if (view.detail === null) return ofTab;
       const { kind } = view.detail;
-      return { ...ofTab, runs: ofTab.runs || kind !== "reads", events: ofTab.events || kind === "card" };
+      return { ...ofTab, runs: ofTab.runs || !["events", "reads"].includes(kind), events: ["card", "events"].includes(kind) };
     };
-    const isHere = (series) => !covered() && tabs.tabOf(series) === view.tab;
+    // Is this part in view, or its line to be asked for? Of the charts of the cards only those
+    // of the chosen figure are.
+    const isHere = (series) => !covered() && tabs.tabOf(series) === view.tab && data.figureShows(view.figure, series);
     const panelsHere = () => [...view.ui.panels.values()].filter(({ panel }) => isHere(panel.series));
     const keysNow = () =>
       data.keysFor({
@@ -755,7 +759,6 @@
         extras: view.extras,
         volumes: view.volumes,
         groups: view.summary?.groups ? { panel: groupsPanel(), families: view.families } : null,
-        total: true,
       });
     // The look of each model, the same wherever it is drawn on the tabs.
     const looksNow = () => data.modelLooks(view.shownRuns(), view.summary);
@@ -822,7 +825,7 @@
       for (const panel of data.EXTRA_PANELS) view.placePanel(panel, view.extras.includes(panel), view.ui.extraPanels, "host.load");
       view.families = next.groups?.recorded.map(({ family }) => family) ?? view.families;
       placeServerParts();
-      if (view.seen.size !== before) drawModes();
+      if (view.seen.size !== before) view.drawChoices();
       drawReading();
       askReadsWhenDue();
       askServicesWhenDue();
@@ -1304,9 +1307,8 @@
       view.eventsAskedRangeS = null;
     }
 
-    // Each card is told only where the charts have a line of each too.
-    const energyCards = () => (view.mode === "cards" ? cards() : []);
-    const energyQuestion = () => `${view.rangeS}: ${energyCards()}`;
+    // Every card is asked for, whichever is chosen: the sum of all is compared with the total.
+    const energyQuestion = () => `${view.rangeS}: ${cards()}`;
 
     // Only while its panel is in view: another question at once, the same one with
     // the points of a short range, and every 30 seconds for one with bars.
@@ -1326,7 +1328,7 @@
       view.energyAsked = question;
       view.energyAskedAtMs = now();
       const edges = data.energyEdges(now() / 1000, askedRangeS);
-      const answers = await energyRequest.send((signal) => [fetchEnergy(edges, energyCards(), { signal })]);
+      const answers = await energyRequest.send((signal) => [fetchEnergy(edges, cards(), { signal })]);
       // What was chosen meanwhile, on a hidden page, is asked for when it is due.
       if (!answers || !view.ui || question !== energyQuestion()) return;
       if (refused(answers)) return finish(REFUSED_TEXT);
@@ -1482,7 +1484,7 @@
     async function setQuiet(quiet) {
       if (!mayQuiet()) return;
       view.ui.confirm.hidden = true;
-      closeMenu();
+      closeQuietMenu();
       view.ui.error = "";
       view.ui.refusedByHost = false;
       const asking = quietRequest.send(() => [postQuiet(quiet)]);
@@ -1548,7 +1550,7 @@
     function buildQuiet() {
       view.ui.quiet = element("div", "quiet");
       view.ui.quiet.hidden = true;
-      view.ui.more = button("more", "", () => (view.ui.quiet.dataset.menu === "open" ? closeMenu() : openMenu()));
+      view.ui.more = button("more", "", () => (view.ui.quiet.dataset.menu === "open" ? closeQuietMenu() : openQuietMenu()));
       view.ui.more.append(icon("ellipsis", "⋯"));
       view.ui.more.setAttribute("aria-label", "More");
       view.ui.more.setAttribute("aria-expanded", "false");
@@ -1603,15 +1605,11 @@
 
     function buildControls() {
       const controls = element("div", "controls");
-      view.ui.mode = element("select", "mode");
-      view.ui.mode.setAttribute("aria-label", "What the GPU charts show");
-      view.ui.mode.addEventListener("change", () => {
-        const { value } = view.ui.mode;
-        setMode(/^\d+$/.test(value) ? Number(value) : value);
-      });
+      // For the lanes on Runs, which have no charts with a menu of their own.
+      view.ui.laneCards = view.buildCardsMenu("lane-cards");
       view.ui.resolution = element("span", "resolution");
       view.ui.time = element("span", "time", "Values now");
-      controls.append(view.ui.mode, ...buildRanges(), view.ui.resolution, view.ui.time);
+      controls.append(view.ui.laneCards.el, ...buildRanges(), view.ui.resolution, view.ui.time);
       return controls;
     }
 
@@ -1620,16 +1618,19 @@
       const line = element("div", "line");
       line.setAttribute("role", "group");
       line.setAttribute("aria-label", "Now");
-      view.ui.lineCards = button("line-cards", "", () => {
-        openPlace(tabs.cardsPart(view.summary, { missedPolls: view.missed }).tab === "cards" ? data.CARDS_PLACE : data.HOLDERS_PLACE);
-      });
-      view.ui.lineLook = button("line-look", "", () => view.openConcern(tabs.lookPart(view.summary, { missedPolls: view.missed }).panel));
+      view.ui.lineCards = button("line-cards", "", () => openPlace(data.CARDS_PLACE));
+      view.ui.lineServices = button("line-services", "", () => openPlace(data.SERVICES_PLACE));
+      view.ui.lineLook = button("line-look", "", () =>
+        view.openConcern(tabs.lookPart(view.summary, { missedPolls: view.missed }).panel, view.ui.lineLook),
+      );
+      view.ui.lineLook.dataset.opens = "line look";
       view.ui.lineMark = element("span", "look-mark");
       view.ui.lineMark.setAttribute("aria-hidden", "true");
       view.ui.lineText = element("span", "line-text");
       view.ui.lineLook.append(view.ui.lineMark, view.ui.lineText);
-      view.ui.lineMore = button("line-more", "", view.openEvents);
-      line.append(buildStatus(), buildQuiet(), buildLineReads(), view.ui.lineCards, view.ui.lineLook, view.ui.lineMore);
+      view.ui.lineMore = button("line-more", "", () => view.openEvents(view.ui.lineMore));
+      view.ui.lineMore.dataset.opens = "line more";
+      line.append(buildStatus(), buildQuiet(), buildLineReads(), view.ui.lineCards, view.ui.lineServices, view.ui.lineLook, view.ui.lineMore);
       return line;
     }
 
@@ -1672,7 +1673,8 @@
         // The part "Reserved" of each tab that has it.
         reserved: new Map(),
         panels: new Map(),
-        tiles: new Map(),
+        // The menus of the cards beside the one of the charts (buildCardsMenu).
+        cardsMenus: [],
         rows: new Map(),
         looks: new Map(),
         // The panel of the server's health while there is one.
@@ -1707,22 +1709,11 @@
       view.ui.bar = element("div", "bar");
       view.ui.controls = buildControls();
       view.ui.bar.append(buildLine(), buildConfirm(), buildTabs(), view.ui.controls);
-      view.ui.tileRow = element("div", "tiles", "Loading");
-      view.ui.tileRow.setAttribute("role", "group");
-      view.ui.tileRow.setAttribute("aria-label", "Cards");
-      // It takes the focus from a sentence that leads here, as the holders do.
-      view.ui.tileRow.tabIndex = -1;
-      view.ui.gpuPanels = element("div", "gpu-panels");
-      view.ui.gpuPanels.append(...data.PANELS.filter((panel) => !data.isServerPanel(panel)).map(view.buildPanel));
       const parts = {
         overview: [buildEmpty("overview"), view.buildReserved("overview"), ...view.buildOverview()],
         // Who has reserved the cards is told also while there are no runs.
-        measuring: [view.buildReserved("measuring"), buildEmpty("measuring"), view.buildRuns()],
-        // What it says while nobody holds a card stands where the holders do.
-        services: [view.buildProduction(), buildEmpty("services"), view.buildHolders()],
-        cards: [view.ui.tileRow, view.ui.gpuPanels],
-        server: [view.buildServer(), view.buildEnergy()],
-        events: [buildEmpty("events"), view.buildLook(), view.buildEvents()],
+        runs: [view.buildReserved("runs"), buildEmpty("runs"), view.buildRuns()],
+        server: [view.buildServer(), view.buildHolders(), view.buildEnergy()],
       };
       for (const [id, panel] of view.ui.tabPanels) panel.append(...parts[id]);
       const content = element("div", "content");
@@ -1734,7 +1725,7 @@
       drawTabs();
       view.ui.view.addEventListener("keydown", onKeydown);
       view.ui.view.addEventListener("click", (event) => {
-        if (!view.ui?.quiet.contains(event.target)) closeMenu();
+        if (!view.ui?.quiet.contains(event.target)) closeQuietMenu();
       });
       root.replaceChildren(view.ui.view);
       for (const entry of view.ui.panels.values()) view.startChart(entry);
@@ -1770,7 +1761,7 @@
       view.ui.quiet.hidden = !usable;
       if (!usable) {
         view.ui.confirm.hidden = true;
-        closeMenu();
+        closeQuietMenu();
       }
       const words = CARDS_TEXT[data.cardsNow(view.summary)];
       write(view.ui.confirmRunning, words);
@@ -1797,8 +1788,6 @@
       view.drawHolders();
       view.drawHealth();
       drawPlaces();
-      view.drawTiles();
-      view.drawMarks();
       view.drawGroups();
       drawValues();
       view.drawLook();
@@ -1823,8 +1812,9 @@
       view.ui.detail.el.hidden = view.detail === null;
       view.ui.view.dataset.tab = view.tab;
       view.ui.view.dataset.beside = String(isBeside());
-      view.ui.controls.hidden = isCovered;
-      view.ui.mode.hidden = view.ui.view.dataset.cards === "none" || !MODE_TABS.includes(view.tab);
+      // The events are those of the range, so its control stays when they cover the content.
+      view.ui.controls.hidden = isCovered && view.detail.kind !== "events";
+      view.ui.laneCards.el.hidden = isCovered || view.ui.view.dataset.cards === "none" || view.tab !== "runs";
       view.ui.resolution.hidden = !asks().history;
       view.ui.time.hidden = !asks().history;
     }
@@ -1832,7 +1822,10 @@
     function drawLine() {
       const held = doc.activeElement;
       const who = tabs.cardsPart(view.summary, { missedPolls: view.missed });
+      const defined = view.noServices ? null : tabs.servicesPart(view.summary, { missedPolls: view.missed });
       const look = tabs.lookPart(view.summary, { missedPolls: view.missed });
+      view.ui.lineServices.hidden = defined === null;
+      write(view.ui.lineServices, defined?.text ?? "");
       view.ui.lineCards.hidden = who === null;
       write(view.ui.lineCards, who?.text ?? "");
       view.ui.lineCards.title = who?.title ?? "";
@@ -1852,9 +1845,9 @@
       if (!held || held === doc.body) return;
       const { now: running, lanes, look } = view.ui.overview;
       const parts = [
-        ...view.ui.tabPanels.values(), view.ui.detail.el, ...view.ui.tabButtons.values(), view.ui.controls, view.ui.mode,
-        view.ui.lineReads, view.ui.lineCards, view.ui.lineLook, view.ui.lineMore,
-        running.el, view.ui.lastRun, lanes.el, look.el, view.ui.allConcerns,
+        ...view.ui.tabPanels.values(), view.ui.detail.el, ...view.ui.tabButtons.values(), view.ui.controls, view.ui.laneCards.el,
+        view.ui.lineReads, view.ui.lineCards, view.ui.lineServices, view.ui.lineLook, view.ui.lineMore,
+        running.el, view.ui.lastRun, lanes.el, view.ui.overtime.el, look.el, view.ui.allConcerns,
       ];
       if (parts.some((part) => part.hidden && part.contains(held))) focusTab();
     }
@@ -1875,22 +1868,10 @@
       // That there are no cards is how this server is, and nothing that passes.
       const noCards = view.summary?.provider === "none";
       const words = {
-        measuring: () => {
+        runs: () => {
           if (!view.ui.runs.hidden) return "";
           if (noCards) return "This server has no cards, so there are no runs on cards to show.";
           return view.summary && cards().length === 0 ? "Runs are read with the cards, and no card is known here" : waiting;
-        },
-        services: () => {
-          if (!view.ui.holders.hidden) return "";
-          if (view.summary === null) return waiting;
-          if (view.summary.holders === undefined) return "";
-          // With the services in view there is something, and no card is missed.
-          if (noCards) return view.ui.production.el.hidden ? "This server has no cards, so nothing holds one." : "";
-          return tabs.knowsHolders(view.summary, { missedPolls: view.missed }) ? "No process is listed on the cards" : "Who holds the cards is not known now";
-        },
-        events: () => {
-          if (!view.ui.look.hidden || !view.ui.events.hidden) return "";
-          return view.summary && view.noEvents ? "This server does not tell what happened" : waiting;
         },
       };
       for (const [id, wordsOf] of Object.entries(words)) drawEmpty(id, view.enlarged === null ? wordsOf() : "");
@@ -1914,25 +1895,38 @@
     function openPlace(series) {
       focusSeries(series);
       if (!isHere(series)) return;
-      const place = placeOf(series);
-      if (!place || place.hidden) view.ui.view.scrollTop = 0;
-      else (view.ui.panels.get(series)?.enlarge ?? place).focus({ preventScroll: true });
+      if (isThere(series)) (view.ui.panels.get(series)?.enlarge ?? placeOf(series)).focus({ preventScroll: true });
+      else view.ui.view.scrollTop = 0;
+    }
+
+    // Does this server have the part, whatever is hidden for now by an enlarged chart, by the
+    // chosen figure or by another tab?
+    function isThere(series) {
+      const parts = {
+        [data.CARDS_PLACE]: () => cards().length > 0,
+        [data.HOLDERS_PLACE]: () => view.summary !== null && view.summary.holders !== undefined,
+        [data.SERVICES_PLACE]: tellsServices,
+        [data.HEALTH_SERIES]: () => view.ui.health !== null,
+      };
+      if (parts[series]) return parts[series]();
+      return view.ui.panels.has(series) && (data.figureOf(series) === null || cards().length > 0);
     }
 
     // What an enlarged panel or a server without cards leaves in view.
     function drawPlaces() {
       const none = view.ui.view.dataset.cards === "none";
-      const serverEnlarged = view.enlarged !== null && data.isServerPanel(data.panelForSeries(view.enlarged));
-      const noTiles = none || view.enlarged !== null;
-      const noHolders = noTiles || view.ui.rows.size === 0;
+      const enlargedPanel = view.enlarged === null ? null : data.panelForSeries(view.enlarged);
+      const serverEnlarged = enlargedPanel !== null && data.isServerPanel(enlargedPanel);
+      const noOvertime = cards().length === 0 || (enlargedPanel !== null && !data.isCardPanel(enlargedPanel));
+      const noHolders = view.enlarged !== null || !isThere(data.HOLDERS_PLACE);
       const noEngineRuns = view.enlarged !== null || view.ui.engineRuns.rows.size === 0;
       const noProduction = view.enlarged !== null || !tellsServices();
       // Before they are hidden: a browser may take the focus away with that.
-      if (noTiles) view.leavePlace(view.ui.tileRow);
+      if (noOvertime) view.leavePlace(view.ui.overtime.el);
       if (noHolders) view.leavePlace(view.ui.holders);
       if (noEngineRuns) view.leavePlace(view.ui.engineRuns.el);
       if (noProduction) view.leavePlace(view.ui.production.el);
-      view.ui.tileRow.hidden = noTiles;
+      view.ui.overtime.el.hidden = noOvertime;
       view.ui.holders.hidden = noHolders;
       view.ui.engineRuns.el.hidden = noEngineRuns;
       view.ui.production.el.hidden = noProduction;
@@ -1943,12 +1937,13 @@
       view.ui.runsToggle.setAttribute("aria-expanded", String(view.earlierOpen));
       view.ui.earlier.hidden = view.ui.runsToggle.hidden || !view.earlierOpen;
       // Nothing before the first answer: the server may not know the runs.
-      view.ui.runs.hidden = view.ui.tileRow.hidden || view.noRuns || (view.runs === null && view.runsFailedRangeS === null);
-      view.ui.gpuPanels.hidden = none || serverEnlarged;
+      view.ui.runs.hidden = none || view.enlarged !== null || view.noRuns || (view.runs === null && view.runsFailedRangeS === null);
       view.ui.server.hidden = view.enlarged !== null && !serverEnlarged;
-      for (const [series, { el }] of view.ui.panels) el.hidden = view.enlarged !== null && view.enlarged !== series;
-      // It stands by itself on Overview, where no part around it goes with the cards.
-      if (cards().length === 0) view.ui.panels.get(data.TOTAL_POWER_PANEL.series).el.hidden = true;
+      for (const [series, { el }] of view.ui.panels) {
+        el.hidden = (view.enlarged !== null && view.enlarged !== series) || !data.figureShows(view.figure, series);
+      }
+      // One chart has the whole width.
+      view.ui.overtime.panels.dataset.count = String([...view.ui.overtime.panels.children].filter((el) => !el.hidden).length);
       if (view.ui.health) {
         // A chart of it that is enlarged stands alone in it.
         const { el, title, factList, table, rows } = view.ui.health;
@@ -1990,18 +1985,8 @@
       });
     }
 
-    function drawModes() {
-      const choices = [
-        ["cards", "Cards"],
-        ["summary", "Summary"],
-        ...cards().map((index) => [index, `GPU ${index}`]),
-      ];
-      view.ui.mode.replaceChildren(...choices.map(([value, text]) => option(value, text)));
-      view.ui.mode.value = String(view.mode);
-    }
-
     function drawControls() {
-      view.ui.mode.value = String(view.mode);
+      view.drawChoices();
       view.ui.rangeMenu.value = String(view.rangeS);
       data.RANGES.forEach(({ seconds }, place) => {
         markRadio(view.ui.rangeButtons[place], seconds === view.rangeS);
@@ -2014,7 +1999,7 @@
     // --------------------------------------------------- from place to place
 
     // What is shown, as the page writes it into its address.
-    const placeNow = () => ({ tab: view.tab, detail: view.detail && { ...view.detail }, rangeS: view.rangeS, mode: view.mode });
+    const placeNow = () => ({ tab: view.tab, detail: view.detail && { ...view.detail }, rangeS: view.rangeS, mode: view.mode, figure: view.figure });
 
     // Tells the page what is really shown, which is no change that a person made.
     const tellPlace = () => onPlace?.(placeNow(), { added: false });
@@ -2046,12 +2031,31 @@
     function takeMode(next) {
       view.mode = next;
       view.startAxes({ server: false });
-      view.drawTiles();
       drawValues();
       view.drawHistory();
     }
 
+    // Shows the charts of another figure of the cards, in the place of the ones before.
+    function takeFigure(next) {
+      view.figure = next;
+      if (view.enlarged !== null && !data.figureShows(next, view.enlarged)) view.setEnlarged(null, { focus: false });
+      view.startAxes({ server: false });
+      drawPlaces();
+      // Drawn or left while hidden, a chart has no width.
+      for (const { panel, chart } of panelsHere()) if (data.isCardPanel(panel)) chart.resize();
+      view.drawHistory();
+    }
+
+    function setFigure(next) {
+      if (next === view.figure) return;
+      byPerson(() => {
+        takeFigure(next);
+        void askHistory();
+      });
+    }
+
     function setMode(next) {
+      if (next === view.mode) return;
       byPerson(() => {
         takeMode(next);
         void askHistory();
@@ -2099,7 +2103,6 @@
       const nowhere = !held || held === doc.body;
       const inDetail = view.ui.detail.el.contains(held);
       const closes = view.detail !== null && detail === null;
-      const ofCard = view.detail?.kind === "card";
       // Of a tab with an enlarged chart the place that it had without it.
       const { scrollTop: viewTop } = view.enlarged === null ? view.ui.view : view.ui;
       const scrollTop = wasBeside ? view.ui.detail.el.scrollTop : viewTop;
@@ -2130,7 +2133,7 @@
         // A look that is open is lost; an action under way is told where it was pressed.
         view.turnPress(detail?.kind === "service" ? detail.name : null);
         view.endDetailCharts();
-        if (ofCard && !asks().events) dropEvents();
+        if (!asks().events) dropEvents();
       }
       if (!contentStays) {
         listPoll.rest();
@@ -2252,8 +2255,9 @@
     const openReads = (el) => openDetail({ kind: "reads" }, el);
 
     // Out of a detail: the page knows the step before and answers with goTo().
+    // The range can be changed beside a detail, and over the events also where they cover the tab.
     function goBack() {
-      if (onBack) onBack({ closes: closesAtOnce(), keeps: isBeside() });
+      if (onBack) onBack({ closes: closesAtOnce(), keeps: isBeside() || view.detail?.kind === "events" });
       else byPerson(() => showPlace({ tab: view.tab }));
     }
 
@@ -2266,20 +2270,21 @@
     }
 
     // Shows the place that the page names; onPlace is called for it only when another one
-    // had to be taken. A tab, a range or a choice of cards that it does not name stays.
-    function goTo({ tab = view.tab, detail = null, rangeS = view.rangeS, mode = view.mode }, { focus = false } = {}) {
+    // had to be taken. A tab, a range, a choice of cards or a figure that it does not name stays.
+    function goTo({ tab = view.tab, detail = null, rangeS = view.rangeS, mode = view.mode, figure = view.figure }, { focus = false } = {}) {
       if (!view.ui) return;
       // Which cards and tabs there are is known with the first summary (takeSummary).
-      const nextMode = view.summary === null || hasCard(mode) ? mode : "cards";
+      const nextMode = view.summary === null || hasCard(mode) ? mode : data.USUAL_MODE;
       const nextTab = offered().includes(tab) ? tab : "overview";
       const lacks = { reads: () => view.noReads, service: () => view.noServices || (view.summary !== null && !tellsServices()) };
       const nextDetail = lacks[detail?.kind]?.() ? null : detail;
       untoldly(() => {
-        const [oldRangeS, oldMode] = [view.rangeS, view.mode];
+        const [oldRangeS, oldMode, oldFigure] = [view.rangeS, view.mode, view.figure];
         if (rangeS !== oldRangeS) takeRange(rangeS);
         if (nextMode !== oldMode) takeMode(nextMode);
+        if (figure !== oldFigure) takeFigure(figure);
         const moved = showPlace({ tab: nextTab, detail: nextDetail }, { focus });
-        if (view.rangeS === oldRangeS && view.mode === oldMode) return;
+        if (view.rangeS === oldRangeS && view.mode === oldMode && view.figure === oldFigure) return;
         drawControls();
         view.drawEvents();
         // Before the first summary there is nothing to ask for; it asks for the rest.
@@ -2289,10 +2294,10 @@
     }
 
     // Which cards and tabs there are has changed. An address can name a card that is not
-    // here: then all of them are shown. The page is told once when the place is another one.
+    // here: then all of them are shown together. The page is told once when the place is another one.
     function correctPlace() {
       const before = JSON.stringify(placeNow());
-      if (!hasCard(view.mode)) view.mode = "cards";
+      if (!hasCard(view.mode)) view.mode = data.USUAL_MODE;
       // A server that tells no services has no detail of one: its address leads to the tab.
       if (view.detail?.kind === "service" && !tellsServices()) showPlace({ tab: view.tab });
       offerTabs();
@@ -2355,13 +2360,11 @@
     function leavePointers() {
       view.setHighlight(null);
       view.cursor = null;
-      view.pointedHolder = null;
       view.hoveredRun = null;
       view.focusedRun = null;
       view.hoveredConfiguration = null;
       view.focusedConfiguration = null;
       Object.assign(view.ui.energy, { hovered: null, focused: null });
-      view.drawMarks();
       view.drawRunMarks();
       view.drawEnergyNote();
     }
@@ -2390,23 +2393,32 @@
     // The parts that a jump can lead to beside the panels with a chart, by their names;
     // the server's health has two charts in it.
     const otherPlaces = () => ({
-      [data.CARDS_PLACE]: view.ui.tileRow,
+      [data.CARDS_PLACE]: view.ui.overview.now.el,
       [data.HOLDERS_PLACE]: view.ui.holders,
       [data.SERVICES_PLACE]: view.ui.production.el,
       [data.HEALTH_SERIES]: view.ui.health?.el,
     });
     const placeOf = (series) => view.ui.panels.get(series)?.el ?? otherPlaces()[series];
 
-    // Shows the tab of the place first. One on a tab that is not offered leads nowhere.
+    // Shows the tab of the place first, and of the charts of the cards the one that is meant.
+    // One on a tab that is not offered leads nowhere.
     function focusSeries(series) {
       const home = tabs.tabOf(series);
       if (!view.ui || !offered().includes(home)) return;
-      show(home);
+      byPerson(() => {
+        const wasHere = home === view.tab && !covered();
+        const changes = !data.figureShows(view.figure, series);
+        if (changes) takeFigure(data.figureOf(series));
+        // A tab that is shown anew asks for its lines, by the figure it has now.
+        show(home);
+        if (changes && wasHere && view.summary !== null) void askHistory();
+      });
       const called = placeOf(series);
+      const isMissing = view.summary !== null && !isThere(series);
       // Which panels there are, and what stands above them, is known with the first answer.
       view.calledSeries = view.summary === null ? series : null;
       view.calledTop = view.ui.view.scrollTop;
-      if (!called) return;
+      if (!called || isMissing) return;
       if (view.enlarged !== null && view.enlarged !== series) view.setEnlarged(null);
       if (view.calledTimer !== null) clearTimer(view.calledTimer);
       const places = [...[...view.ui.panels.values()].map(({ el }) => el), ...Object.values(otherPlaces())];
@@ -2424,12 +2436,12 @@
 
     // ---------------------------------------------------- the quiet switch
 
-    function openMenu() {
+    function openQuietMenu() {
       view.ui.quiet.dataset.menu = "open";
       view.ui.more.setAttribute("aria-expanded", "true");
     }
 
-    function closeMenu() {
+    function closeQuietMenu() {
       if (!view.ui) return;
       view.ui.quiet.dataset.menu = "closed";
       view.ui.more.setAttribute("aria-expanded", "false");
@@ -2443,7 +2455,7 @@
 
     // quiet: what the switch would be set to.
     function askBeforeSwitch(quiet) {
-      closeMenu();
+      closeQuietMenu();
       view.ui.askedQuiet = quiet;
       view.ui.confirm.setAttribute("aria-label", quiet ? "Pause GPU sampling?" : "Resume GPU sampling?");
       write(view.ui.confirmText, quiet ? CONFIRM_TEXT : RESUME_TEXT);
@@ -2461,17 +2473,24 @@
     // it is left to the window around the view.
     function onKeydown(event) {
       if (event.key !== "Escape" || event.isComposing) return;
+      const wasMenu = closeMenu({ focus: true });
+      if (!wasMenu && !closeInnermost()) return;
+      event.preventDefault();
+      event.stopPropagation();
+    }
+
+    // Behind an open menu. Says whether there was something to close.
+    function closeInnermost() {
       if (!view.ui.confirm.hidden) cancelSwitch();
       else if (view.ui.quiet.dataset.menu === "open") {
-        closeMenu();
+        closeQuietMenu();
         focusQuiet();
       } else if (view.enlarged !== null) view.setEnlarged(null);
       else if (view.detail !== null) {
         // In a service's detail it is the "Cancel" of an open look first.
         if (!view.cancelPress()) goBack();
-      } else return;
-      event.preventDefault();
-      event.stopPropagation();
+      } else return false;
+      return true;
     }
 
     // ------------------------------------------------------- opening, closing
@@ -2494,6 +2513,7 @@
       servicePoll.drop();
       view.turnPress(null);
       if (!view.ui) return;
+      closeMenu();
       view.endDetailCharts();
       const { panels, topObserver } = view.ui;
       topObserver?.disconnect();
@@ -2509,14 +2529,17 @@
     }
 
     // series: the part to show, and with it its tab; tab: else the tab to show; place: the
-    // tab, the range, the choice of cards and the detail to show. An open Monitor that is
-    // given none of them stays as it is.
+    // tab, the range, the choice of cards, the figure and the detail to show, and with part the
+    // part of the tab to go to. An open Monitor that is given none of them stays as it is.
     function open({ series, tab: wanted, place = null } = {}) {
       if (view.ended !== null) {
         root.replaceChildren(element("p", "ended", view.ended));
         return;
       }
       const home = tabs.tabOf(series) ?? wanted;
+      const led = series ?? place?.part;
+      // The figure that the page takes to be shown.
+      let figure = null;
       untoldly(() => {
         if (!view.ui) {
           reset();
@@ -2524,7 +2547,7 @@
           if (offered().includes(first)) view.tab = first;
           build();
           fitWidth();
-          drawModes();
+          view.drawChoices();
           drawReading();
           view.drawWaiting();
           revealTab();
@@ -2532,11 +2555,13 @@
           tick();
         }
         if (place) goTo(place, { focus: true });
+        figure = view.figure;
         showTab(home);
-        if (series) focusSeries(series);
+        if (led) focusSeries(led);
       });
-      // The page takes it that this tab is shown now, without a detail.
-      if (home && (!offered().includes(home) || view.detail !== null)) tellPlace();
+      // The page takes it that this tab is shown now, without a detail, and with the figure
+      // of before.
+      if (home && (!offered().includes(home) || view.detail !== null || view.figure !== figure)) tellPlace();
     }
 
     // The page is seen again: asks at once for what a tick would ask for.
@@ -2575,8 +2600,8 @@
     // Those of this file that the parts call.
     share({
       cards, groupsPanel, offered, asks, isHere, panelsHere, keysNow, looksNow, askHistory, energyDue, askEnergy,
-      isBeside, detailScroller, eventsHoldForMs, runsHoldForMs, runsTold, runsComing, oneRange, keepKeyboard, focusTab, drawEmpty,
-      drawEmpties, openPlace, drawPlaces, focusRange, drawValues, drawControls, setMode, showTab,
+      isThere, isBeside, detailScroller, eventsHoldForMs, runsHoldForMs, runsTold, runsComing, oneRange, keepKeyboard, focusTab, drawEmpty,
+      drawEmpties, openPlace, drawPlaces, focusRange, drawValues, drawControls, setMode, setFigure, showTab,
       byPerson, nameOfDetail, askSpans, tellsReads, tellsRunReads, runReadsFor, askReadsWhenDue, askRunReads, openDetail,
       renameDetail, goBack, placeOf, resize, moment, passedSince, serverNow, tellsServices, askServiceNow: servicePoll.askNow,
     });

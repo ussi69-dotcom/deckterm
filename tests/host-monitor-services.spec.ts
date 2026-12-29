@@ -1,7 +1,7 @@
 import type { Locator, Page } from "@playwright/test";
 import { test, expect, resetAppState, resizeWindow, waitForTerminal } from "./fixtures";
 
-// The services that the host defines, in the Monitor: the list on the tab Services, the detail
+// The services that the host defines, in the Monitor: the list on Overview, the detail
 // of one with its address, and the way from a button over the preview to the result
 // (docs/plans/2026-12-25-host-monitor-services-design.md, part 5). The server's answers are given
 // here, so the instance under test needs no such part and nothing is started or stopped. Every
@@ -104,6 +104,8 @@ const grounds = (page: Page) => actions(page).locator(".host-monitor-ground:visi
 const acting = (page: Page) => actions(page).locator(".host-monitor-press-act");
 const cancel = (page: Page) => actions(page).getByRole("button", { name: "Cancel", exact: true });
 const lookAgain = (page: Page) => actions(page).getByRole("button", { name: "Look again", exact: true });
+// Out of the detail: "Close" where it stands beside the list, "Back" where it covers that.
+const wayOut = (page: Page) => detail(page).getByRole("button", { name: /^(Back|Close)$/ }).last();
 const addressOf = (page: Page) => Object.fromEntries(new URL(page.url()).searchParams);
 
 const WAYS = [
@@ -226,7 +228,7 @@ test.describe("the services that the host defines", () => {
     expect(headers.every(Boolean)).toBe(true);
   });
 
-  const open = async (page: Page, query = "?monitor=services") => {
+  const open = async (page: Page, query = "?monitor=overview") => {
     await resetAppState(page, new URL(query, BASE_URL).toString());
     await waitForTerminal(page);
     await expect(surface(page)).toBeVisible();
@@ -276,11 +278,11 @@ test.describe("the services that the host defines", () => {
         await open(page);
         await expect(part(page)).toContainText("Nothing is defined to run here yet");
         await expect(rows(page)).toHaveCount(0);
-        // The tab asks at once when it is shown again.
+        // They are asked for at once when the tab is shown again.
         for (const list of [[exampleService()], exampleFive()]) {
           services = list;
-          await tab(page, "Cards").click();
-          await tab(page, "Services").click();
+          await tab(page, "Server").click();
+          await tab(page, "Overview").click();
           await expect(rows(page)).toHaveCount(list.length);
           await expect(part(page)).toContainText("Told by the host at ");
           await expectInside(page, ".host-monitor-defined, .host-monitor-defined > *");
@@ -299,7 +301,7 @@ test.describe("the services that the host defines", () => {
 
       test("a detail has its address, and a reload shows it again without a look at the host", async ({ page }) => {
         await openDetail(page);
-        const address = { monitor: "service", service: NAME, from: "services" };
+        const address = { monitor: "service", service: NAME, from: "overview" };
         await expect.poll(() => addressOf(page)).toMatchObject(address);
         await expect(detail(page).getByRole("heading", { level: 4 })).toHaveText(["State", "What can be done", "What it is", "What was done"]);
         await expect(verbs(page)).toHaveText(["Start…"]);
@@ -312,9 +314,28 @@ test.describe("the services that the host defines", () => {
         await expect(verbs(page)).toHaveText(["Start…"]);
         await expect(acting(page)).toBeHidden();
         expect(looks.length).toBe(1);
-        await press(detail(page).getByRole("button", { name: "Back", exact: true }));
+        await press(wayOut(page));
         await expect(nameOf(page, NAME)).toBeVisible();
-        await expect.poll(() => addressOf(page).monitor).toBe("services");
+        await expect.poll(() => addressOf(page).monitor).toBe("overview");
+      });
+
+      test("the line on top says how many are ready and leads to the list, and so does the address of the tab that they had", async ({ page }) => {
+        await open(page);
+        const way = surface(page).locator(".host-monitor-line-services");
+        await expect(way).toHaveText("Services: 1 of 5 ready");
+        await press(way);
+        await expect(part(page)).toBeFocused();
+        await expect(part(page)).toBeInViewport();
+        await tab(page, "Server").click();
+        await press(way);
+        await expect(tab(page, "Overview")).toHaveAttribute("aria-selected", "true");
+        await expect(part(page)).toBeFocused();
+
+        await open(page, "?monitor=services");
+        await expect(tab(page, "Overview")).toHaveAttribute("aria-selected", "true");
+        await expect(rows(page)).toHaveCount(5);
+        await expect(part(page)).toBeInViewport();
+        await expect.poll(() => addressOf(page)).toEqual({ monitor: "overview" });
       });
 
       test("a start, from the press to Ready", async ({ page }) => {
@@ -447,7 +468,7 @@ test.describe("the services that the host defines", () => {
         await openPreview(page);
         await press(acting(page));
         await expect(line(page)).toHaveText("Asked for. The host is deciding.");
-        await press(detail(page).getByRole("button", { name: "Back", exact: true }));
+        await press(wayOut(page));
         await expect(nameOf(page, NAME)).toBeVisible();
         services = [starting()];
         deciding.release();
@@ -471,7 +492,7 @@ test.describe("the services that the host defines", () => {
         paused = { switchSinceMs: null, fileSinceMs: Date.now(), fileEndedMs: null, switchEndedMs: null, file: "present", stillOpen: [], cardsStopped: true };
         await expect(actions(page)).toContainText("The host pauses DeckTerm.");
         await expect(actions(page).locator("button:visible")).toHaveCount(0);
-        await press(detail(page).getByRole("button", { name: "Back", exact: true }));
+        await press(wayOut(page));
         await expect(part(page)).toContainText("The services are not read while the host pauses.");
         await expect(rows(page)).toHaveCount(0);
       });
@@ -481,7 +502,7 @@ test.describe("the services that the host defines", () => {
         await openDetail(page);
         await expect(actions(page)).toContainText("GPU sampling is paused on this page.");
         await expect(actions(page).locator("button:visible")).toHaveCount(0);
-        await press(detail(page).getByRole("button", { name: "Back", exact: true }));
+        await press(wayOut(page));
         await expect(rows(page)).toHaveCount(5);
         expect(looks).toEqual([]);
       });

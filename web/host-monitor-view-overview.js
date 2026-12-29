@@ -1,6 +1,7 @@
 // The Monitor's Overview (docs/plans/2026-12-29-host-monitor-one-screen-design.md): the cards
 // with a head over those of each holder, a lane per card, the engines' chart with the table of
-// the models, the power of all cards, what needs a look and one line of the server. A press
+// the models, the cards over time (host-monitor-view-cards.js), the services that the host
+// defines (host-monitor-view-production.js), what needs a look and one line of the server. A press
 // leads to a detail or to the tab that has more. What it says comes from
 // web/host-monitor-overview.js, the lanes are drawn by host-monitor-view-measuring.js.
 // A part of web/host-monitor-view.js, which joins it with the others.
@@ -43,12 +44,16 @@
       const { now: running, lanes, look, server } = view.ui.overview;
       view.ui.lastRun = button("overview-last", "", () => openRunOf(view.ui.lastRun, view.ui.lastRunKey));
       view.ui.lastRun.dataset.opens = "overview last run";
+      // It takes the focus from a sentence that leads here.
+      running.el.tabIndex = -1;
       running.el.insertBefore(view.ui.lastRun, running.list);
       view.ui.overviewBand = view.buildBand({ label: "What ran on each card", press: openRunOf, opens: "lane", byModel: true });
       lanes.el.insertBefore(view.ui.overviewBand.hatch, lanes.none);
       lanes.none.hidden = true;
       lanes.el.append(view.ui.overviewBand.el);
-      view.ui.allConcerns = button("overview-all", "", view.openEvents);
+      view.ui.allConcerns = button("overview-all", "", () => view.openEvents(view.ui.allConcerns));
+      view.ui.allConcerns.dataset.opens = "overview all concerns";
+      view.leadTo(view.ui.allConcerns, { kind: "events" });
       look.el.append(view.ui.allConcerns);
       view.ui.serverLine = button("overview-server-line", "", () => view.showTab("server"));
       view.ui.serverMark = element("span", "look-mark");
@@ -58,17 +63,17 @@
       server.none.hidden = true;
       server.list.append(view.ui.serverLine);
       view.ui.enginePanels = element("div", "engine-panels");
-      return [running.el, lanes.el, view.ui.enginePanels, buildEngineRuns(), view.buildPanel(data.TOTAL_POWER_PANEL), look.el, server.el];
+      return [running.el, lanes.el, view.ui.enginePanels, buildEngineRuns(), view.buildOvertime(), view.buildProduction(), look.el, server.el];
     }
 
-    // To the run's detail, or from a server that sends no reference to its row on Measuring.
+    // To the run's detail, or from a server that sends no reference to its row on Runs.
     function openRunOf(el, key) {
       const ref = view.refOf(key);
       if (ref === null) view.openRun(key);
       else view.openDetail({ kind: "run", ref }, el);
     }
 
-    const opensRun = (key) => (view.refOf(key) === null ? "Opens this run under Measuring." : "Opens this run.");
+    const opensRun = (key) => (view.refOf(key) === null ? "Opens this run under Runs." : "Opens this run.");
 
     // The runs as they are of the present: none once they are too old for that.
     const runsNow = () => (view.runs !== null && !view.noRuns && view.runsHoldForMs() >= 0 ? view.runs : null);
@@ -78,8 +83,9 @@
       const { now: running, lanes, look, server } = view.ui.overview;
       const inside = Object.values(view.ui.overview).some(({ el }) => el.contains(held));
       const line = data.stateLine(view.summary, { missedPolls: view.missed, nowMs: now() });
-      const reported = new Set((view.summary?.gpus ?? []).map(({ index }) => index));
-      const lost = view.offered().includes("cards") ? view.cards().filter((index) => !reported.has(index)) : [];
+      const read = data.tiles(view.summary);
+      const reported = new Set(read.map(({ index }) => index));
+      const lost = view.cards().filter((index) => !reported.has(index));
       const told = overview(view.summary, runsNow(), {
         missedPolls: view.missed,
         rangeS: view.runsRangeS ?? view.rangeS,
@@ -87,8 +93,9 @@
         looks: view.looksNow(),
         lost: lost.map((index) => ({
           gpu: { ...view.seen.get(index).gpu, ...NO_FIGURES },
-          note: view.tileNote({ index, live: false }, false, line),
+          note: view.cardNote({ index, live: false }, false, line),
         })),
+        notes: new Map(read.filter(({ index }) => view.seen.has(index)).map((card) => [card.index, view.cardNote(card, true, line)])),
       });
       // Before the first summary nothing is told of, not even that it is not known; and an
       // enlarged chart has the room for itself.
@@ -103,7 +110,8 @@
       write(view.ui.serverMark, { fine: "✓", look: WARNING_SIGN }[told.server.state] ?? "");
       write(view.ui.serverText, told.server.text);
       view.ui.serverLine.setAttribute("aria-label", `${told.server.text}. Opens Server.`);
-      view.drawEmpty("overview", view.summary === null ? line.text : "");
+      const noCard = view.summary !== null && view.summary.provider !== "none" && view.cards().length === 0;
+      view.drawEmpty("overview", view.summary === null ? line.text : noCard && view.enlarged === null ? "No card has reported yet" : "");
       if (!inside) return;
       // A row that only changed its place gets the keyboard back.
       const stays = Object.values(view.ui.overview).some(({ el }) => el.contains(held));
@@ -149,9 +157,9 @@
     }
 
     function buildHead(key) {
-      const row = { run: null };
+      const row = { run: null, holder: null };
       row.el = button("overview-head", "", () => {
-        if (row.run === null) view.openPlace(data.HOLDERS_PLACE);
+        if (row.run === null) view.openHolder(row.holder);
         else openRunOf(row.el, row.run);
       });
       row.el.dataset.opens = `overview head ${key}`;
@@ -167,8 +175,8 @@
       return row;
     }
 
-    function drawHeadOver(row, { run, count, name, beside, cards, title, token, sample, figures, since, lasted, spoken }) {
-      row.run = run;
+    function drawHeadOver(row, { holder, run, count, name, beside, cards, title, token, sample, figures, since, lasted, spoken }) {
+      Object.assign(row, { holder, run });
       view.leadToRun(row.el, run === null ? null : view.refOf(run));
       row.el.style.setProperty("--count", String(count));
       row.sample.style.color = `var(${token})`;
@@ -181,13 +189,15 @@
       }
       row.name.title = title;
       for (const part of [row.tokens, row.queue, row.first]) part.title = figures?.title ?? "";
-      row.el.setAttribute("aria-label", `${spoken}. ${run === null ? "Opens Services." : opensRun(run)}`);
+      row.el.setAttribute("aria-label", `${spoken}. ${run === null ? "Opens Server." : opensRun(run)}`);
     }
 
     function buildCard(index) {
       const el = button("overview-card", "", () => view.openDetail({ kind: "card", index }, el));
       el.dataset.opens = `overview card ${index}`;
       view.leadTo(el, { kind: "card", index });
+      // Its line in the charts below stands out meanwhile.
+      onPoint(el, (on) => view.setHighlight(on ? index : null));
       const row = { el, fill: element("span", "fill") };
       const track = element("span", "busy-bar");
       track.append(row.fill);
@@ -199,7 +209,7 @@
       return row;
     }
 
-    function drawCard(row, { label, name, busy, memory, power, temp, token, words, title, note, spoken, apart }) {
+    function drawCard(row, { label, name, busy, memory, power, temp, slows, token, words, title, note, spoken, apart }) {
       const texts = { name: label, busy: busy.text, memory: memory.text, power, temp, words, note };
       for (const [part, text] of Object.entries(texts)) write(row[part], text);
       row.words.hidden = words === "";
@@ -209,14 +219,14 @@
       row.fill.style.background = `var(${token ?? "--secondary"})`;
       row.fill.style.width = `${busy.share ?? 0}%`;
       row.el.dataset.apart = String(apart);
-      row.el.title = name;
+      row.el.title = [name, slows].filter(Boolean).join(" · ");
       row.el.setAttribute("aria-label", `${spoken} Opens this card.`);
     }
 
     // --------------------------------------------------------------- the lanes
 
-    // answer, range: as drawRuns() has them. All cards have a lane, whatever is chosen on
-    // the other tabs.
+    // answer, range: as drawRuns() has them. All cards have a lane, whatever is chosen for the
+    // charts.
     function drawOverviewLanes(answer, range) {
       const band = view.ui.overviewBand;
       const held = doc.activeElement;
@@ -251,7 +261,7 @@
       return row;
     }
 
-    // range: the charts' own, as the runs of the tab Measuring have it; null without an answer.
+    // range: the charts' own, as the runs of the tab Runs have it; null without an answer.
     function drawEngineRuns(range) {
       const { list, note, rows } = view.ui.engineRuns;
       const answer = range && view.readsEngines ? view.shownRuns() : null;
@@ -273,7 +283,7 @@
         row.bar.dataset.state = run.state;
         row.el.title = run.text;
       });
-      const more = `${told.more}${told.cut ? "+" : ""} more under Measuring`;
+      const more = `${told.more}${told.cut ? "+" : ""} more under Runs`;
       write(note, told.more > 0 ? more : told.cut ? "Not every run of this range is shown: choose a shorter range." : "");
     }
 
@@ -283,22 +293,24 @@
       writeNone(part, known ? (items.length === 0 ? "Nothing needs a look" : "") : why);
       const rows = arrange(part.list, part.rows, items.map(({ id }) => id), () => {
         const row = { panel: null, text: element("span", "overview-text") };
-        row.el = button("overview-concern", "", () => view.openConcern(row.panel));
+        row.el = button("overview-concern", "", () => view.openConcern(row.panel, row.el));
         const mark = element("span", "look-mark", WARNING_SIGN);
         mark.setAttribute("aria-hidden", "true");
         row.el.append(mark, row.text);
         return row;
       });
-      items.forEach(({ text, panel }, place) => {
+      items.forEach(({ id, text, panel }, place) => {
         const row = rows[place];
         row.panel = panel;
+        row.el.dataset.opens = `overview concern ${id}`;
         write(row.text, text);
-        row.el.setAttribute("aria-label", `${text}. Opens ${tabs.TABS.find(({ id }) => id === view.tabOfConcern(panel)).label}.`);
+        const home = tabs.TABS.find((tab) => tab.id === view.tabOfConcern(panel));
+        row.el.setAttribute("aria-label", `${text}. Opens ${home?.label ?? "the events"}.`);
       });
       const all = items.length + more;
       view.ui.allConcerns.hidden = all === 0;
       write(view.ui.allConcerns, `All ${all}`);
-      view.ui.allConcerns.setAttribute("aria-label", `All ${all}. Opens Events.`);
+      view.ui.allConcerns.setAttribute("aria-label", `All ${all}. Opens the events.`);
     }
 
     return { buildOverview, drawOverview, drawOverviewLanes, drawEngineRuns };

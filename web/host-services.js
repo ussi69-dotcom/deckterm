@@ -297,7 +297,7 @@
 
   // ------------------------------------------------------ what needs a look
 
-  const LEAVE_OR_START = "Start it under Services, or stop it there to leave it off";
+  const LEAVE_OR_START = "Start it under Defined services, or stop it there to leave it off";
   const WHILE_MEASURING = "While a measurement is on, the host refuses both.";
   const HOST_ANEW = "host-restarted";
   const shouldRunText = (name, reason) =>
@@ -348,9 +348,9 @@
   };
   const stateSentence = ({ state, code }) => wordIn(STATES, state)?.(code) ?? "What the host says of its services is not known.";
 
-  // On a server without cards no holders stand below the list.
+  // On a server without cards nothing stands above the list.
   const NOTHING_DEFINED_NO_CARDS = "Nothing is defined to run here yet: the host's operator keeps the list of services, and it is empty.";
-  const NOTHING_DEFINED = `${NOTHING_DEFINED_NO_CARDS} What holds the cards now stands below.`;
+  const NOTHING_DEFINED = `${NOTHING_DEFINED_NO_CARDS} What runs on the cards now stands above.`;
   const NOT_DEFINED = "The host defines no service with this name.";
   // The words of the Monitor's own line for the same case.
   const SILENT = "The server does not answer. Trying again.";

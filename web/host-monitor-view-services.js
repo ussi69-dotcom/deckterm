@@ -1,13 +1,14 @@
-// The Monitor's tab Services: who holds the cards, a row per holder with its settings,
-// its engine and what its cards did so far, and under it the server's cards side by side:
-// those it holds with what they do now, the others dim. Its name leads to its run, its cards to theirs.
-// In front of it stand the services that the host defines (host-monitor-view-production.js);
-// a holder that belongs to one has its name here too.
+// The Monitor's part "Processes on the cards" on Server: a row per holder with its cards, its
+// settings, its engine and what its cards did so far. Its name leads to its run, its cards to
+// theirs. What each card does now stands on Overview, over which the same holders have their
+// heads. A holder that belongs to a service of the host (host-monitor-view-production.js) has
+// the name of that here too.
 // A part of web/host-monitor-view.js, which joins it with the others.
 
 // Wrapped so its helpers never leak into (or clash with) the other classic
 // <script> globals; the public surface is the exported function below.
 (function () {
+  const TITLE = "Processes on the cards";
   // The columns of the holders' table: the part of a row and its header.
   const HOLDER_COLUMNS = [
     ["who", "Holder"],
@@ -22,34 +23,32 @@
     ["settings", "Settings"],
     // A line under the row, only for a holder whose engine is read.
     ["engine", "Engine"],
-    // Below it, over the whole width: a place per card of the server.
-    ["strip", "Each card"],
   ];
 
   function servicesPart(view, kit) {
     const {
-      doc, data, USAGE_PARTS, element, button, cardName, onPoint, arrange, write, buildSection, buildTable,
+      doc, data, tabs, USAGE_PARTS, element, button, cardName, arrange, write, buildSection, buildTable,
       buildRow,
     } = kit;
 
     function buildHolders() {
-      const { el, header } = buildSection("holders", "Holders", "Who holds the cards");
+      const { el, header } = buildSection("holders", TITLE, TITLE);
       el.tabIndex = -1;
       view.ui.holdersNote = element("span", "holders-note");
       header.append(view.ui.holdersNote);
-      const { table, list, heads } = buildTable("holders", "holder-head", "Holders", HOLDER_COLUMNS);
-      Object.assign(view.ui, { holders: el, holderList: list, holderHeads: heads });
-      el.append(table);
+      const { table, list, heads } = buildTable("holders", "holder-head", TITLE, HOLDER_COLUMNS);
+      // Why there is no row.
+      const none = element("p", "holders-none");
+      Object.assign(view.ui, { holders: el, holdersNone: none, holderTable: table, holderList: list, holderHeads: heads });
+      el.append(none, table);
       return el;
     }
 
     function buildHolderRow(id) {
-      const row = buildRow("holder", "holder", HOLDER_COLUMNS);
-      Object.assign(row, { key: id, open: null, told: "", indexes: [], places: [], shownCards: "", shownSettings: "[]" });
-      onPoint(row.el, (on) => {
-        view.pointedHolder = on ? id : null;
-        view.drawMarks();
-      });
+      const row = buildRow("holder", "holder", HOLDER_COLUMNS, { focusable: false });
+      // It takes the keyboard from a head on Overview that leads here (openHolder).
+      row.el.tabIndex = -1;
+      Object.assign(row, { key: id, open: null, told: "", takesKeyboard: true, shownCards: "", shownSettings: "[]" });
       row.name = element("span", "holder-name");
       row.own = element("span", "holder-own", "you");
       row.own.title = "The account DeckTerm runs as";
@@ -57,69 +56,27 @@
       return row;
     }
 
-    // A place in the strip: a button to the card's detail. Only a held card has figures.
-    function buildPlace(row, card) {
-      const { index, token, held } = card;
-      const el = button("holder-open", "", () => view.openDetail({ kind: "card", index }, el));
-      el.classList.toggle("host-monitor-holder-place", true);
-      el.dataset.opens = `holder ${row.key} card ${index}`;
-      view.leadTo(el, { kind: "card", index });
-      el.dataset.held = String(held);
-      const head = cardName("holder-card", card);
-      const note = element("span", "holder-place-note");
-      const place = { el, note };
-      el.append(head);
-      if (held) {
-        const bar = (name) => {
-          const track = element("span", name);
-          const fill = element("span", "fill");
-          track.append(fill);
-          return { track, fill };
-        };
-        const line = (label, name) => {
-          const whole = element("span", "holder-place-line");
-          const value = element("span", name);
-          whole.append(element("span", "holder-place-name", label), value);
-          return { whole, value };
-        };
-        const [busyBar, memoryBar] = [bar("busy-bar"), bar("memory-bar")];
-        busyBar.fill.style.background = `var(${token})`;
-        const memory = line("Memory", "holder-card-memory");
-        const power = line("Power", "holder-card-power");
-        place.busy = element("span", "holder-card-busy");
-        head.append(place.busy);
-        el.append(busyBar.track, memory.whole, memoryBar.track, power.whole);
-        Object.assign(place, { busyFill: busyBar.fill, memory: memory.value, memoryFill: memoryBar.fill, power: power.value });
-      }
-      el.append(note);
-      return place;
-    }
-
-    // Cards and settings get new elements only when they are other ones.
-    function drawHolderCards(row, strip) {
-      const indexes = strip.filter(({ held }) => held).map(({ index }) => index);
-      write(row.cards, `${indexes.length} of ${strip.length}`);
-      const shown = strip.map(({ index, held }) => `${index} ${held}`).join();
-      if (shown !== row.shownCards) {
-        row.shownCards = shown;
-        row.indexes = indexes;
-        const focused = row.strip.contains(doc.activeElement);
-        row.places = strip.map((card) => buildPlace(row, card));
-        row.strip.replaceChildren(...row.places.map(({ el }) => el));
-        if (focused) row.el.focus({ preventScroll: true });
-      }
-      strip.forEach(({ label, held, busy, memory, power, note, spoken }, at) => {
-        const place = row.places[at];
-        write(place.note, note);
-        place.el.title = note ? `${note}. Details of ${label}` : `Details of ${label}`;
-        place.el.setAttribute("aria-label", `${spoken}. Opens this card.`);
-        if (!held) return;
-        write(place.busy, busy.text);
-        write(place.memory, memory.text);
-        write(place.power, power);
-        place.busyFill.style.width = `${busy.share ?? 0}%`;
-        place.memoryFill.style.width = `${memory.share ?? 0}%`;
+    // The cards it has, each a way to its detail, and of how many. They get new elements only
+    // when they are other ones.
+    function drawHolderCards(row, held) {
+      const all = new Set([...view.cards(), ...held.map(({ index }) => index)]).size;
+      const next = [...held.map(({ index }) => index), all].join();
+      // What this holder has on each of them: another one can have memory there too.
+      row.memory.title = held.map(({ label, memory }) => `${label}: ${memory}`).join(", ");
+      if (next === row.shownCards) return;
+      row.shownCards = next;
+      const focused = row.cards.contains(doc.activeElement);
+      const links = held.map((card) => {
+        const { index, label } = card;
+        const el = button("holder-open", "", () => view.openDetail({ kind: "card", index }, el));
+        el.dataset.opens = `holder ${row.key} card ${index}`;
+        view.leadTo(el, { kind: "card", index });
+        el.title = `Details of ${label}`;
+        el.append(cardName("holder-card", card));
+        return el;
       });
+      row.cards.replaceChildren(...links, element("span", "holder-count", `${held.length} of ${all}`));
+      if (focused) row.el.focus({ preventScroll: true });
     }
 
     function drawHolderSettings(row, settings) {
@@ -136,14 +93,23 @@
       );
     }
 
+    // Why no process is listed: "" while there are some.
+    function noneText(rows) {
+      if (rows.length > 0) return "";
+      if (view.summary?.provider === "none") return "This server has no cards, so nothing holds one.";
+      return tabs.knowsHolders(view.summary, { missedPolls: view.missed }) ? "No process is listed on the cards" : "Who holds the cards is not known now";
+    }
+
     function drawHolders() {
       const holders = view.summary?.holders;
       const next = data.holderRows(holders, view.definedServices());
-      // The list goes with its last row, which may have the keyboard.
-      if (next.length === 0) view.leavePlace(view.ui.holders);
+      const none = noneText(next);
+      write(view.ui.holdersNone, none);
+      view.ui.holdersNone.hidden = none === "";
+      // The table goes with its last row, which may have the keyboard.
+      if (none !== "" && view.ui.holderTable.contains(doc.activeElement)) view.ui.holders.focus({ preventScroll: true });
+      view.ui.holderTable.hidden = none !== "";
       const rows = arrange(view.ui.holderList, view.ui.rows, next.map(({ id }) => id), buildHolderRow);
-      // Nothing says that the pointer left a row that is gone.
-      if (!view.ui.rows.has(view.pointedHolder)) view.pointedHolder = null;
       next.forEach((holder, place) => {
         const row = rows[place];
         for (const part of ["model", "memory", "container", "running"]) write(row[part], holder[part]);
@@ -154,7 +120,7 @@
         row.model.title = holder.model;
         row.name.title = holder.account;
         row.own.hidden = !holder.own;
-        drawHolderCards(row, data.holderStrip(view.summary, holder.id, view.cards(), { missedPolls: view.missed }));
+        drawHolderCards(row, holder.cards);
         drawHolderSettings(row, holder.settings);
         const line = data.engineLine(view.summary.engines, holder.id);
         row.engine.hidden = line === null;
@@ -163,9 +129,19 @@
       });
       view.ui.holderHeads.engine.hidden = rows.every(({ engine }) => engine.hidden);
       drawHolderUsage();
-      // Old figures say so in the tiles; the list does it here.
+      // Old figures say so on Overview's cards; the list does it here.
       const old = view.ui.view.dataset.state === "stale" && next.length > 0;
       write(view.ui.holdersNote, old ? `Last read ${data.clockText(holders.atMs)}` : "");
+    }
+
+    // From a head on Overview whose run is not known to the holder's row, or to the part when
+    // that is gone.
+    function openHolder(id) {
+      view.openPlace(data.HOLDERS_PLACE);
+      const row = view.ui.rows.get(id);
+      if (!row || !view.isHere(data.HOLDERS_PLACE)) return;
+      row.el.scrollIntoView({ block: "nearest" });
+      row.el.focus({ preventScroll: true });
     }
 
     // Shows or hides the columns of what a run used, in the head and the rows.
@@ -199,7 +175,7 @@
       }
     }
 
-    return { buildHolders, drawHolderSettings, drawHolders, showUsage, drawHolderUsage };
+    return { buildHolders, openHolder, drawHolderSettings, drawHolders, showUsage, drawHolderUsage };
   }
 
   if (typeof window !== "undefined") {
