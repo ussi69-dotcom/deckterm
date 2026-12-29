@@ -7,11 +7,11 @@
       "license": "SIL OFL 1.1"
     },
     "diff2html": {
-      "version": "3.8.17",
+      "version": "3.8.24",
       "license": "MIT"
     },
     "lucide": {
-      "version": "1.94.0",
+      "version": "1.96.0",
       "license": "ISC and MIT for listed Feather-derived icons"
     },
     "uplot": {
@@ -27,7 +27,7 @@
   },
   "files": [
     {
-      "path": "diff2html-3.8.17.min.css",
+      "path": "diff2html-3.8.24.min.css",
       "bytes": 22410,
       "sha256": "1ef9da449d2372613223d55e863e79f90f8775be46b3772acee4eed6fb5b0d9e",
       "source": {
@@ -36,12 +36,12 @@
       }
     },
     {
-      "path": "diff2html-3.8.17.min.js",
-      "bytes": 100785,
-      "sha256": "5ed3ecb7ed4940d2dc2f8d06484cada375a0b089f5802b3b304d030a15d7245a",
+      "path": "diff2html-3.8.24.min.js",
+      "bytes": 101889,
+      "sha256": "eebc86bbe1312728af8ceb06002e6647d12dcdbe2d2f0c9a6156b8595e569c5f",
       "source": {
         "path": "node_modules/diff2html/bundles/js/diff2html.min.js",
-        "sha256": "5ed3ecb7ed4940d2dc2f8d06484cada375a0b089f5802b3b304d030a15d7245a"
+        "sha256": "eebc86bbe1312728af8ceb06002e6647d12dcdbe2d2f0c9a6156b8595e569c5f"
       }
     },
     {
@@ -207,12 +207,12 @@
       }
     },
     {
-      "path": "lucide-1.94.0-subset-217d8f4d1453.js",
-      "bytes": 29726,
-      "sha256": "217d8f4d1453dcae565320110da6a3d516eb1c681bbe09a3cd74c48813a07743",
+      "path": "lucide-1.96.0-subset-bd2dc40112d7.js",
+      "bytes": 29769,
+      "sha256": "bd2dc40112d78d2e304c3345d07bd602a28cdf8a9e2939d9e5adcd5f6ae08202",
       "source": {
         "path": "node_modules/lucide/dist/umd/lucide.js",
-        "sha256": "d99d9bf592682f40b4e0c29c46fabcd4f6ceefb2148eb887e7cec8bd161dd91e",
+        "sha256": "81fc29be9192068579e32957b8190f5d799e303c60d5799589bd4b6453727db3",
         "transform": "Keep the runtime code and only the 88 icons listed in scripts/lucide-subset.ts, copied unchanged"
       }
     },

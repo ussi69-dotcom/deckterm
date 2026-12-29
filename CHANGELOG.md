@@ -11,6 +11,10 @@ release candidate.
 
 - Files, Git, search and terminals, without per-user isolation: when none of the folders in `ALLOWED_FILE_ROOTS` exists, every path is refused, and the server log says so once. Before, the service account's home folder took their place, which opened it where `DECKTERM_LEGACY_NO_BOOTSTRAP` is on; elsewhere a second check still refused it. A folder that appears later is used from the next request on; one that is set through a link needs a restart.
 
+### Changed
+
+- Libraries are updated. On the server: `hono` 4.13.27 to 4.13.28 and `@hono/cloudflare-access` 0.4.1 to 0.4.2. In the page: the icon set (Lucide 1.94 to 1.96), of which every icon the page uses is drawn exactly as before, and the fallback diff view (diff2html 3.8.17 to 3.8.24), whose style sheet is unchanged.
+
 ### Fixed
 
 - Files, Git, search and terminals, without per-user isolation: `ALLOWED_FILE_ROOTS=/` (with `DECKTERM_ALLOW_ROOT_FILESYSTEM=1`) means every folder. Before, everything below `/` was refused. What needs the Trash (delete, replace in files, an upload over a file) works only in folders that the setting names beside `/`.
@@ -30,6 +34,7 @@ release candidate.
 - Git panel and IDE Source Control: when the panel moves to another folder, the branches of the folder before disappear at once, and an open list of branches is read for the new folder. A branch is only ever switched in the folder whose list it was chosen from. Before, the old list stayed, and a click in it tried to switch the new folder's repository.
 - IDE Source Control: the Branches section says "No branches" only after an answer that held none. Before, it said so also when the list could not be read.
 - Settings: a request that gets no answer is given up after 20 seconds and counts as one that failed on the network, so what it held goes out with the next save. Before, no later change of a setting was saved until the page was reloaded.
+- Sign-in through Cloudflare Access: a token whose header or payload is not a JSON object is refused with 401. Before, such a request ended in a server error (500); no such token was ever accepted. The fix is in `@hono/cloudflare-access` 0.4.2.
 - Command palette: a branch in a palette that was open when the person's account was turned off sends nothing any more and leads to the card or the notice that says why.
 
 ## [1.0.0-rc.24] - 2026-12-29

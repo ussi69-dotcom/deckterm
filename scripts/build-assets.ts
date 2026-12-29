@@ -19,7 +19,7 @@ const repositoryRoot = resolve(import.meta.dir, "..");
 const assetsRoot = resolve(repositoryRoot, "web/assets");
 const indexHtmlPath = resolve(repositoryRoot, "web/index.html");
 
-const LUCIDE_VERSION = "1.94.0";
+const LUCIDE_VERSION = "1.96.0";
 // The page's <script> tag for the icon file; the build points it at the
 // current subset file name.
 const LUCIDE_SCRIPT_SRC = /\/assets\/lucide-[^"]+\.js/g;
@@ -213,15 +213,15 @@ function plannedFiles(): PlannedFile[] {
     lucideSubsetFile(),
     copiedPackageFile(
       "diff2html",
-      "3.8.17",
+      "3.8.24",
       "bundles/js/diff2html.min.js",
-      "diff2html-3.8.17.min.js",
+      "diff2html-3.8.24.min.js",
     ),
     copiedPackageFile(
       "diff2html",
-      "3.8.17",
+      "3.8.24",
       "bundles/css/diff2html.min.css",
-      "diff2html-3.8.17.min.css",
+      "diff2html-3.8.24.min.css",
     ),
     copiedPackageFile(
       "uplot",
@@ -236,10 +236,10 @@ function plannedFiles(): PlannedFile[] {
       "uplot-1.6.32.min.css",
     ),
     copiedPackageFile("uplot", "1.6.32", "LICENSE", "licenses/uplot-MIT.txt"),
-    copiedPackageFile("lucide", "1.94.0", "LICENSE", "licenses/lucide-ISC.txt"),
+    copiedPackageFile("lucide", "1.96.0", "LICENSE", "licenses/lucide-ISC.txt"),
     copiedPackageFile(
       "diff2html",
-      "3.8.17",
+      "3.8.24",
       "LICENSE.md",
       "licenses/diff2html-MIT.txt",
     ),
@@ -273,9 +273,9 @@ function manifestFor(files: PlannedFile[]): Buffer {
             version: "5.3.1",
             license: "SIL OFL 1.1",
           },
-          diff2html: { version: "3.8.17", license: "MIT" },
+          diff2html: { version: "3.8.24", license: "MIT" },
           lucide: {
-            version: "1.94.0",
+            version: "1.96.0",
             license: "ISC and MIT for listed Feather-derived icons",
           },
           uplot: { version: "1.6.32", license: "MIT" },

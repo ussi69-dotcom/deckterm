@@ -1,5 +1,5 @@
 /**
- * @license lucide v1.94.0 - ISC
+ * @license lucide v1.96.0 - ISC
  *
  * This source code is licensed under the ISC license.
  * See the LICENSE file in the root directory of this source tree.
@@ -26,7 +26,9 @@
   const createSVGElement = ([tag, attrs, children]) => {
     const element = document.createElementNS("http://www.w3.org/2000/svg", tag);
     Object.keys(attrs).forEach((name) => {
-      element.setAttribute(name, String(attrs[name]));
+      if (attrs[name] != null) {
+        element.setAttribute(name, String(attrs[name]));
+      }
     });
     if (children?.length) {
       children.forEach((child) => {
@@ -142,8 +144,8 @@
     return element.parentNode?.replaceChild(svgElement, element);
   };
 
-  // DeckTerm keeps 88 of the 2520 icon names (aliases included) of
-  // Lucide 1.94.0: the ones listed in scripts/lucide-subset.ts. Made by
+  // DeckTerm keeps 88 of the 2533 icon names (aliases included) of
+  // Lucide 1.96.0: the ones listed in scripts/lucide-subset.ts. Made by
   // scripts/build-assets.ts; the code above and the icons below are Lucide's own.
 
   const Activity = [
