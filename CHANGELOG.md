@@ -11,9 +11,17 @@ release candidate.
 
 - Files, Git, search and terminals, without per-user isolation: when none of the folders in `ALLOWED_FILE_ROOTS` exists, every path is refused, and the server log says so once. Before, the service account's home folder took their place, which opened it where `DECKTERM_LEGACY_NO_BOOTSTRAP` is on; elsewhere a second check still refused it. A folder that appears later is used from the next request on; one that is set through a link needs a restart.
 
+### Added
+
+- Monitor, Overview: one screen for what runs now and what ran before. A column per card with its busy share, memory, power and temperature, and above the cards of a model its name, engine, tokens per second, queue and start. A model that runs on several cards stands over all of them. Below it, on one time axis and with one cursor: which model ran on which card, the tokens per second with a line per model, and the power of all cards. A model has the same colour in all of them.
+- Monitor: "Which model ran when", below the tokens per second: a row per run with its cards, start, end, duration, mean and highest speed.
+- Monitor, Services: the server's cards side by side under each holder, those it holds with what they do now.
+- Monitor: in a window at least 1100 px wide, the detail of a run, a card or a service opens at the side, and the tab beside it goes on. A press on another row shows that one in the same place. In a narrower window and on a phone it takes the content's place, as before.
+
 ### Changed
 
 - Libraries are updated. On the server: `hono` 4.13.27 to 4.13.28 and `@hono/cloudflare-access` 0.4.1 to 0.4.2. In the page: the icon set (Lucide 1.94 to 1.96), of which every icon the page uses is drawn exactly as before, and the fallback diff view (diff2html 3.8.17 to 3.8.24), whose style sheet is unchanged.
+- Monitor: it opens with the last 6 hours instead of 15 minutes. "Tokens per second" moved from the tab Services to Overview. For API users nothing changes. Design: `docs/plans/2026-12-29-host-monitor-one-screen-design.md`.
 
 ### Fixed
 
