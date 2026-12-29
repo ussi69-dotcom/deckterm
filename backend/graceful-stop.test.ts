@@ -137,7 +137,25 @@ async function startChild(opts: {
     if (i === 149) throw new Error(`server never became healthy:\n${text}`);
     await Bun.sleep(100);
   }
+  // The server answers before the last part of its start: a signal sent then
+  // would end it at once, by the system's default.
+  for (let i = 0; !handlesSigterm(child.pid); i++) {
+    if (i === 100) throw new Error(`server never took over SIGTERM:\n${text}`);
+    await Bun.sleep(50);
+  }
   return { child, port, stateDir, workRoot, tmuxSocket, output: () => text };
+}
+
+/** Whether a process has a handler of its own for SIGTERM (bit 14 of SigCgt in /proc). */
+function handlesSigterm(pid: number): boolean {
+  const caught = /^SigCgt:\s*([0-9a-f]+)$/m.exec(readFileSync(`/proc/${pid}/status`, "utf8"));
+  return caught !== null && (BigInt(`0x${caught[1]}`) & (1n << 14n)) !== 0n;
+}
+
+/** Expects a text in the child's output, which may arrive a moment after what caused it. */
+async function said(h: Child, text: string) {
+  for (let i = 0; i < 100 && !h.output().includes(text); i++) await Bun.sleep(50);
+  expect(h.output()).toContain(text);
 }
 
 /**
@@ -259,8 +277,8 @@ test.skipIf(!TMUX_AVAILABLE)(
     expect(messages.some((m) => m.includes('"type":"exit"'))).toBe(false);
     expect(await exitWithin(h.child, 3000)).toBe(0);
     expect(Date.now() - sentAt).toBeLessThan(3000);
-    expect(h.output()).toContain("[shutdown] SIGTERM: detaching 1 terminal(s) (tmux sessions preserved)");
-    expect(h.output()).toContain("told 1 open page(s) to reconnect; requests and writes in flight finished");
+    await said(h, "[shutdown] SIGTERM: detaching 1 terminal(s) (tmux sessions preserved)");
+    await said(h, "told 1 open page(s) to reconnect; requests and writes in flight finished");
     expect(existsSync(join(h.stateDir, "runtime.json"))).toBe(false);
 
     const has = Bun.spawnSync(["tmux", "-S", h.tmuxSocket, "list-sessions", "-F", "#{session_name}"]);
@@ -290,7 +308,7 @@ test("a request in flight when the signal arrives is finished and answered befor
   const response = await request.response();
   expect(response.split("\r\n")[0]).toBe("HTTP/1.1 200 OK");
   expect(await exitWithin(h.child, 4000)).toBe(0);
-  expect(h.output()).toContain("requests and writes in flight finished");
+  await said(h, "requests and writes in flight finished");
   // The write the request made is in the database.
   const db = new Database(join(h.stateDir, "deckterm.db"), { readonly: true });
   try {
@@ -312,7 +330,7 @@ test("a request that never finishes holds the exit only up to DECKTERM_SHUTDOWN_
   const took = Date.now() - sentAt;
   expect(took).toBeGreaterThanOrEqual(1400);
   expect(took).toBeLessThan(4500);
-  expect(h.output()).toContain("stopped waiting after 1500 ms");
+  await said(h, "stopped waiting after 1500 ms");
   request.destroy();
 }, 60_000);
 
@@ -326,19 +344,19 @@ test("a second signal while waiting exits at once", async () => {
   h.child.kill("SIGINT");
   expect(await exitWithin(h.child, 3000)).toBe(1);
   expect(Date.now() - secondAt).toBeLessThan(2000);
-  expect(h.output()).toContain("[shutdown] second SIGINT: stopping at once");
+  await said(h, "[shutdown] second SIGINT: stopping at once");
   expect(existsSync(join(h.stateDir, "runtime.json"))).toBe(false);
   request.destroy();
 }, 60_000);
 
 test("the exit waits until the card reader has ended", async () => {
   const h = await startChild({ tmux: false, graceMs: 5000, readerEndsAfterMs: 1200 });
-  expect(h.output()).toContain("[reader] started");
+  await said(h, "[reader] started");
   const sentAt = Date.now();
   h.child.kill("SIGTERM");
   expect(await exitWithin(h.child, 6000)).toBe(0);
   expect(Date.now() - sentAt).toBeGreaterThanOrEqual(1100);
-  expect(h.output()).toContain("[reader] ended");
+  await said(h, "[reader] ended");
 }, 60_000);
 
 test("a card reader that never ends holds the exit for 3 s, not longer", async () => {
@@ -349,7 +367,7 @@ test("a card reader that never ends holds the exit for 3 s, not longer", async (
   const took = Date.now() - sentAt;
   expect(took).toBeGreaterThanOrEqual(2900);
   expect(took).toBeLessThan(5000);
-  expect(h.output()).toContain("the card reader had not ended after 3000 ms");
+  await said(h, "the card reader had not ended after 3000 ms");
 }, 60_000);
 
 test("a card reader that refuses to stop is asked again and holds the exit for 3 s", async () => {
@@ -361,14 +379,13 @@ test("a card reader that refuses to stop is asked again and holds the exit for 3
   expect(took).toBeGreaterThanOrEqual(2900);
   expect(took).toBeLessThan(5000);
   expect(h.output().split("[reader] asked to end").length - 1).toBeGreaterThan(3);
-  expect(h.output()).toContain("the card reader had not ended after 3000 ms");
+  await said(h, "the card reader had not ended after 3000 ms");
 }, 60_000);
 
 test("a second signal while the card reader ends exits at once; the reader was already told", async () => {
   const h = await startChild({ tmux: false, graceMs: 1000, readerEndsAfterMs: null });
   h.child.kill("SIGTERM");
-  await Bun.sleep(300);
-  expect(h.output()).toContain("[reader] asked to end");
+  await said(h, "[reader] asked to end");
   const secondAt = Date.now();
   h.child.kill("SIGTERM");
   expect(await exitWithin(h.child, 3000)).toBe(1);
@@ -392,10 +409,8 @@ test("the switches for the engines, for who uses the server, for its health and 
     ],
   ] as const) {
     const h = await startChild({ tmux: false, graceMs: 1000, tellMonitor: true, settings });
-    // The server answers before it makes the monitor, so the line may come a moment later.
     const line = `[monitor] ${JSON.stringify(made)}\n`;
-    for (let i = 0; i < 100 && !h.output().includes(line); i++) await Bun.sleep(50);
-    expect(h.output()).toContain(line);
+    await said(h, line);
     h.child.kill("SIGTERM");
     expect(await exitWithin(h.child, 5000)).toBe(0);
   }
