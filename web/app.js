@@ -17938,18 +17938,30 @@ class TerminalManager {
   // Mount a file editor into a tab body via FileEditor.mountInto (reuses the
   // gated load + the phase-3 gutter). Editing the file pins the preview tab
   // (VS Code "edit promotes to pinned"). The returned handle drives refresh.
+  // False when the tab stays but shows only why the file could not be read.
   async mountEditorFileTab(hostEl, tab) {
     if (!this.fileEditor?.mountInto) return;
     const key = window.EditorTabs.tabKey(tab);
+    let failure = null;
     const handle = await this.fileEditor.mountInto(hostEl, tab.ref, {
       onEdit: () => this.editorTabs?.model.pin(key),
       // Seed the initial debounce from the current editor.autosave setting
       // (applyEditorAutosave keeps every ALREADY-open tab's interval live —
       // this only covers the mount-time value for a freshly opened tab).
       autosaveMs: this.editorAutosaveMs ?? null,
+      onLoadFailure: (answer) => (failure = answer),
     });
     if (!handle) {
-      // Load failed (binary / 403 / 404): drop the tab so we don't leave an
+      // The server was away, busy or cannot show this file: the tab stays and
+      // says so. Closing it here would also take it out of the saved tabs.
+      if (failure && ![403, 404].includes(failure.status)) {
+        const line = document.createElement("p");
+        line.className = "muted";
+        line.textContent = failure.text;
+        hostEl.replaceChildren(line);
+        return false;
+      }
+      // Binary by its name, 403 or 404: drop the tab so we don't leave an
       // empty body. Silent — matches the revalidation contract.
       this.editorTabs?.closeKey(key);
       return;
@@ -18234,8 +18246,8 @@ class TerminalManager {
   }
 
   // Persist + revalidated restore (Codex xhigh). Reads the v3 descriptors and
-  // re-opens each through the gated file/git endpoints; anything that fails
-  // (deleted / moved / unauthorized) is SILENTLY dropped. Only runs in IDE mode
+  // re-opens each through the gated file/git endpoints; a tab that cannot be
+  // opened again (canReopenTab) is SILENTLY dropped. Only runs in IDE mode
   // (the editor area must exist); terminal mode leaves the descriptors persisted.
   async restoreEditorTabs() {
     // First of all: every call makes an older restore stale, also one that
@@ -18276,11 +18288,12 @@ class TerminalManager {
   }
 
   // Probe whether a persisted tab can still be opened through the capability
-  // layer. We attempt the SAME gated load(s) the body mount would do and DROP on
-  // access-denied / server-error / malformed / network failure (the spec
-  // requires silently dropping unauthorized or invalid tabs — not restoring them
-  // as an empty diff). The probe never renders — it only validates access +
-  // existence. A throw (network) drops; we never trust a cached/200-on-error.
+  // layer. We attempt the SAME gated load(s) the body mount would do. A file tab
+  // is dropped only when the answer says that the file is not there (404) or
+  // that the person may not open it (403); after any other failure, no answer
+  // among them, it stays, and opening it says why. A diff tab has rules of its
+  // own (canReopenDiffTab), and no answer drops it. The probe never renders — it
+  // only validates access + existence.
   async canReopenTab(tab) {
     // Settings tabs: always restorable — no network probe needed (Codex fix 1,
     // type-scoped restore). filterRestoredTabs handles deduplication.
@@ -18289,13 +18302,12 @@ class TerminalManager {
       if (tab.type === window.EditorTabs.TAB_DIFF) {
         return await this.canReopenDiffTab(tab);
       }
-      // File tab: must resolve OK (a 404/403/5xx all drop it).
       const res = await fetch(
         `/api/files/content?path=${encodeURIComponent(tab.ref)}`,
       );
-      return res.ok;
+      return ![403, 404].includes(res.status);
     } catch {
-      return false;
+      return tab.type !== window.EditorTabs.TAB_DIFF;
     }
   }
 

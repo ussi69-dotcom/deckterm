@@ -533,6 +533,36 @@ test("controller prunes + tears down a preview body replaced in place", async ()
   expect(tornDown).toContain(keyA);
 });
 
+test("a file tab that could not be read is asked for again when it is opened again, and only then", async () => {
+  const { EditorTabsController } = require("./editor-tabs");
+  const doc = fakeDocument();
+  let works = false;
+  const mounts = [];
+  const controller = new EditorTabsController({
+    document: doc,
+    areaEl: doc.createElement("div"),
+    mountFileBody: async (_hostEl, tab) => {
+      mounts.push(tab.ref);
+      return works ? undefined : false;
+    },
+  });
+  const settle = () => new Promise((r) => setTimeout(r, 0));
+  controller.openFile("/a", { preview: false });
+  await settle();
+  const key = tabKey(makeFileTab("/a"));
+  const failed = controller.bodies.get(key);
+  expect([mounts, failed.hidden]).toEqual([["/a"], false]);
+  works = true;
+  controller.openFile("/a", { preview: false });
+  await settle();
+  expect(mounts).toEqual(["/a", "/a"]);
+  expect(controller.bodies.get(key)).not.toBe(failed);
+  expect(controller.bodyHostEl.children).toEqual([controller.bodies.get(key)]);
+  controller.openFile("/a", { preview: false });
+  await settle();
+  expect(mounts).toHaveLength(2);
+});
+
 // ── Concurrent same-key mount guard (Fix 1, slice-4 code-quality follow-up) ───
 
 // Two activations of the SAME key racing a slow async mount must NOT start two

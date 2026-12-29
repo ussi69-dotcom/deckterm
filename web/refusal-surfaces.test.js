@@ -1714,6 +1714,66 @@ test("IDE diff tab: at a reload a tab whose side is not on the server's disk sta
   // What the tab shows then is the test above.
 });
 
+// `answers` by path of the file, null = no answer at all.
+function fileTabPage(answers) {
+  const EditorTabs = require("./editor-tabs.js");
+  const { FileEditor } = require("./file-editor.js");
+  const asked = [];
+  const fetch = async (url) => {
+    const path = new URL(url, "http://page.test").searchParams.get("path");
+    asked.push(path);
+    if (!answers[path]) throw new TypeError("Failed to fetch");
+    return answers[path];
+  };
+  const page = buildMethods(["canReopenTab", "mountEditorFileTab"], {
+    fetch,
+    document: { createElement: (tag) => ({ tag }) },
+    window: { EditorTabs },
+  });
+  const closed = [];
+  page.fileEditor = new FileEditor({ fetchImpl: fetch, alertImpl: (text) => closed.push(`alert: ${text}`) });
+  page.editorTabs = { closeKey: (key) => void closed.push(key) };
+  return { page, asked, closed, EditorTabs };
+}
+const FILE_ANSWERS = [
+  // [answer, the sentence of a tab that stays, or null for one that goes]
+  [jsonAnswer(404, { error: "Cannot read file", reason: "not_found" }), null],
+  [jsonAnswer(403, { error: "Forbidden path", reason: "no_matching_root", missing: true }), null],
+  [jsonAnswer(403, USER_DISABLED), null],
+  [
+    jsonAnswer(429, { error: "Too many requests" }),
+    AccessDenied.refusalText({ error: "Too many requests" }, { status: 429, fallback: "" }),
+  ],
+  [jsonAnswer(500, { error: "The disk is full" }), "The disk is full"],
+  [jsonAnswer(502, {}), "Cannot open file for editing"],
+  [jsonAnswer(413, { error: "File too large to edit" }), "File too large to edit"],
+  [null, "Cannot open file for editing"],
+];
+
+test("IDE file tab: at a reload it goes only when the answer says that the file is not there or not allowed, after one request", async () => {
+  for (const [answer, sentence] of [[textAnswer("x"), "opens"], ...FILE_ANSWERS]) {
+    const { page, asked, EditorTabs } = fileTabPage({ "/x/a.txt": answer });
+    const stays = await page.canReopenTab(EditorTabs.makeFileTab("/x/a.txt"));
+    expect([answer?.status, stays, asked]).toEqual([answer?.status, sentence !== null, ["/x/a.txt"]]);
+  }
+});
+
+test("IDE file tab: one that could not be read stays open and says why; one that is not there or not allowed is closed", async () => {
+  for (const [answer, sentence] of FILE_ANSWERS) {
+    const { page, closed, EditorTabs } = fileTabPage({ "/x/a.txt": answer });
+    const host = { children: [], replaceChildren(...els) { this.children = els; } };
+    const tab = EditorTabs.makeFileTab("/x/a.txt");
+    const shown = await page.mountEditorFileTab(host, tab);
+    expect([answer?.status, closed, host.children.map((el) => [el.tag, el.className, el.textContent])]).toEqual(
+      sentence === null
+        ? [answer?.status, [EditorTabs.tabKey(tab)], []]
+        : [answer?.status, [], [["p", "muted", sentence]]],
+    );
+    // The tab bar asks again for a body that could not be shown.
+    if (sentence) expect(shown).toBe(false);
+  }
+});
+
 test("IDE diff tab: a file that is not there, and the side before the first commit, stay empty", async () => {
   const commit = { mode: "commit", commit: "c1" };
   for (const [ref, answers, sides] of [

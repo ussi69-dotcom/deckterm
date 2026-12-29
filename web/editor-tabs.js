@@ -486,7 +486,9 @@ class EditorTabsModel {
 //   areaEl          the .ide-editor-area element to render into
 //   placeholderEl   the existing placeholder (shown when there are no tabs)
 //   model           an EditorTabsModel (created here if omitted)
-//   mountFileBody   async (hostEl, tab) => void — render a file editor into host
+//   mountFileBody   async (hostEl, tab) => void — render a file editor into host;
+//                   false = the body only says why the file could not be read,
+//                   so the next activation of the tab asks for it again
 //   mountDiffBody   async (hostEl, tab) => void — render a merge diff into host
 //   mountSettingsBody (hostEl) => void — render the settings UI into host
 //   onActiveBodyMeasure (hostEl, tab) => void — post-mount measure/refresh hook
@@ -854,6 +856,11 @@ class EditorTabsController {
     for (const el of this.bodies.values()) el.hidden = true;
 
     let bodyEl = this.bodies.get(activeKey);
+    if (bodyEl?.dataset.failed) {
+      bodyEl.remove();
+      this.bodies.delete(activeKey);
+      bodyEl = null;
+    }
     if (!bodyEl) {
       // In-flight guard: if a mount for this key is already pending, don't start
       // a second one. The pending mount's own post-await re-check reveals the
@@ -881,7 +888,8 @@ class EditorTabsController {
         } else if (tab.type === TAB_DIFF) {
           if (this.mountDiffBody) await this.mountDiffBody(bodyEl, tab);
         } else if (this.mountFileBody) {
-          await this.mountFileBody(bodyEl, tab);
+          const shown = await this.mountFileBody(bodyEl, tab);
+          if (shown === false) bodyEl.dataset.failed = "true";
         }
       } catch {
         // A mount failure leaves an empty body; never break the tab switch.
@@ -911,6 +919,10 @@ class EditorTabsController {
       }
     }
     bodyEl.hidden = false;
+    if (bodyEl.dataset.failed) {
+      this.mountedKey = null;
+      return;
+    }
     this.mountedKey = activeKey;
     this.measureActive();
     // Apply a pending open-at-line reveal once the body is live + measured.

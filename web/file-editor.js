@@ -493,9 +493,15 @@ class FileEditor {
   // Load a file's content + HEAD-original through the GATED file/git endpoints.
   // Returns { payload, headOriginal } on success, or null on any error (binary,
   // 403/404, fetch failure). `silent` suppresses the user-facing alert — used by
-  // the IDE editor-tab path where a failed open SILENTLY drops the tab instead
-  // of popping an alert (the modal path keeps the alert for direct opens).
-  async loadFile(path, { silent = false } = {}) {
+  // the IDE editor-tab path, which drops the tab or shows the sentence in it
+  // (the modal path keeps the alert for direct opens). `onFailure` gets a failed
+  // request as { status, text }: status 0 when no answer came, and the sentence.
+  async loadFile(path, { silent = false, onFailure = null } = {}) {
+    const fail = (status, text) => {
+      if (!silent) this.alertImpl(text);
+      onFailure?.({ status, text });
+      return null;
+    };
     if (!isProbablyEditable(path)) {
       if (!silent)
         this.alertImpl("This looks like a binary file — download it instead.");
@@ -508,16 +514,13 @@ class FileEditor {
       );
       payload = await res.json().catch(() => ({}));
       if (!res.ok) {
-        if (!silent) {
-          this.alertImpl(
-            editorFailureText(payload, res.status, "Cannot open file for editing"),
-          );
-        }
-        return null;
+        return fail(
+          res.status,
+          editorFailureText(payload, res.status, "Cannot open file for editing"),
+        );
       }
     } catch {
-      if (!silent) this.alertImpl("Cannot open file for editing");
-      return null;
+      return fail(0, "Cannot open file for editing");
     }
     const headOriginal = await this.fetchHeadOriginal(payload.path);
     return { payload, headOriginal };
@@ -673,16 +676,16 @@ class FileEditor {
   // load + the phase-3 HEAD change-bar gutter via buildEditorView. Returns a
   // small handle the tab controller drives:
   //   { view, save(), refresh(), destroy() }  (or null when the load failed —
-  //   the caller silently drops the tab).
+  //   `onLoadFailure` then gets the answer, see loadFile's `onFailure`).
   // `onEdit` fires on the first edit so the tab controller can pin the preview.
   // `autosaveMs` is the initial debounce interval from the editor.autosave
   // setting (null/0 = off; see parseAutosaveMs) — the caller can change it
   // live via the returned handle's setAutosaveIntervalMs.
   // Each mounted tab owns its OWN view + current pointer (the modal's this.view
   // / this.current stay reserved for the modal path).
-  async mountInto(hostEl, path, { onEdit, autosaveMs = null } = {}) {
+  async mountInto(hostEl, path, { onEdit, autosaveMs = null, onLoadFailure = null } = {}) {
     if (!hostEl) return null;
-    const loaded = await this.loadFile(path, { silent: true });
+    const loaded = await this.loadFile(path, { silent: true, onFailure: onLoadFailure });
     if (!loaded) return null;
     const { payload, headOriginal } = loaded;
     const cm = await this.ensureModule();
