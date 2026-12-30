@@ -378,7 +378,8 @@ One line each, with the terminal's id and no name:
 - `[sessions] Ended terminal <id>, as its person asked`, or `as another person asked`: somebody pressed End.
 - `[sessions] Terminal <id> is gone, not ended by DeckTerm (tmux client exited: code 0, signal none)`: the session ended
   in tmux. Its shell exited or was killed; DeckTerm cannot tell which. The kernel's log names a program that was
-  killed for want of memory (`journalctl -k`).
+  killed for want of memory (`journalctl -k`; the account needs the right to read the system's journal, for example
+  through sudo). See "A program killed for want of memory" below.
 - The same line with `code 1`: the tmux server itself went, and every session in it with it.
 - `... (its tmux session was missing when it was to be opened again)`: it went while no terminal was attached to it.
 - `[reconciliation] Closed zombie session <id> ...`: it went while DeckTerm did not run.
@@ -386,6 +387,28 @@ One line each, with the terminal's id and no name:
 
 A session that ends because its person's access is taken away by a request has a `terminal.revoked` row in the audit log
 and no line here.
+
+### Two things in the journal that look worse than they are
+
+- At every restart systemd writes `Found left-over process <pid> (tmux: server) in control group while starting unit`
+  and `This usually indicates unclean termination of a previous run`. Those are the tmux server and its sessions, which
+  stay on purpose while DeckTerm restarts (`KillMode=process`).
+- `[shutdown] SIGTERM: detaching N terminal(s)` is a normal stop: the sessions go on.
+
+### A program killed for want of memory
+
+Without per-user isolation, the programs in the terminals run in the service's own control group. When the kernel ends
+one of them for want of memory, the service's journal says `A process of this unit has been killed by the OOM killer`,
+and with systemd's default setting systemd then stops DeckTerm too. DeckTerm comes back by itself after a few seconds
+and the sessions go on, but every open page loses its connection for that time. To have only that program end, add this
+with `systemctl --user edit deckterm.service` and restart the service once:
+
+```ini
+[Service]
+OOMPolicy=continue
+```
+
+When the kernel ends the tmux server itself, every session in it ends, whatever this setting says.
 
 ### When a session cannot be ended
 
