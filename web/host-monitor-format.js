@@ -403,10 +403,10 @@
   // summary: for whether that is of now (neededWhen); else the words are those of the past, and
   // none for a count of 0.
   function lookText(count, summary = null) {
-    if (count === 0) return isUnwatched(summary) ? "" : "Nothing needs a look";
+    if (count === 0) return isUnwatched(summary) ? "" : "No alerts";
+    const text = `${count} ${count === 1 ? "alert" : "alerts"}`;
     const when = neededWhen(summary);
-    if (when !== null) return `${count} ${count === 1 ? "thing" : "things"} needed a look ${when}`;
-    return `${count} ${count === 1 ? "thing needs" : "things need"} a look`;
+    return when === null ? text : `${text} ${when}`;
   }
 
   const EXAMPLE_NOTE = "These figures are example data, not real cards.";

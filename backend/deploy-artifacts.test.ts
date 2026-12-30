@@ -196,6 +196,68 @@ describe("Setup wizard unit text", () => {
     ).toBe(template);
   });
 
+  test("the tunnel example is YAML that gives back every value as it is, and quotes only what needs it", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "dk-wizard-tunnel-"));
+    tempDirs.push(dir);
+    const script = join(dir, "doctor.sh");
+    await writeFile(script, "#!/usr/bin/env bash\necho 'OK: doctor checks completed'\n");
+    await chmod(script, 0o755);
+    const envFile = join(dir, "settings.env");
+    const example = async (home: string, hostname: string, port = "4174") => {
+      await writeFile(envFile, `PORT="${port}"\nHOST=127.0.0.1\n`);
+      const report = await doctor.runOnboardingDoctor({
+        cwd: dir,
+        scriptPath: script,
+        envFile,
+        env: {
+          PATH: "/usr/bin:/bin",
+          HOME: home,
+          DECKTERM_RUNTIME_ENV: "development",
+          DECKTERM_DOCTOR_LIFECYCLE: "0",
+        },
+        profile: "cloudflare",
+        publicOrigin: "https://" + hostname,
+        lifecycle: null,
+        needrestartConfigDir: join(dir, "needrestart"),
+      });
+      const text = report.wizard.snippets.cloudflared ?? "";
+      expect(Bun.YAML.parse(text)).toEqual({
+        tunnel: "deckterm",
+        "credentials-file": home + "/.cloudflared/deckterm.json",
+        ingress: [
+          { hostname, service: "http://127.0.0.1:" + port },
+          { service: "http_status:404" },
+        ],
+      });
+      return text;
+    };
+    const lineOf = (text: string, key: string) =>
+      text.split("\n").find((line) => line.includes(key + ": "))!.split(key + ": ").slice(1).join(key + ": ");
+
+    // As it always looked.
+    for (const home of [dir, join(dir, "two words"), join(dir, "a#b:c'd\"e\\f"), join(dir, "\u017elu\u0165")]) {
+      const text = await example(home, "deckterm.example.com");
+      expect(text).toBe(
+        `tunnel: deckterm\ncredentials-file: ${home}/.cloudflared/deckterm.json\n\ningress:\n  - hostname: deckterm.example.com\n    service: http://127.0.0.1:4174\n  - service: http_status:404\n`,
+      );
+    }
+    // Double-quoted YAML; JSON reads every escape that is used in it.
+    for (const name of ["a #b", "a: b", 'a #"b"\\c', "a\tb", "a\nb: c", "a\u0085b", "a\u2028b"]) {
+      const written = lineOf(await example(join(dir, name), "deckterm.example.com"), "credentials-file");
+      expect(written).toMatch(/^".*"$/);
+      expect(JSON.parse(written)).toBe(join(dir, name) + "/.cloudflared/deckterm.json");
+    }
+    for (const hostname of ["*.example.com", "[::1]:4174", "null", "0x10", "2026-12-29", "a #b"]) {
+      expect(lineOf(await example(dir, hostname), "hostname")).toBe(JSON.stringify(hostname));
+    }
+    for (const hostname of ["10.0.0.1", "10.0.0.1:4174", "localhost:4174"]) {
+      expect(lineOf(await example(dir, hostname), "hostname")).toBe(hostname);
+    }
+    expect(lineOf(await example(dir, "deckterm.example.com", "41 #74"), "service")).toBe(
+      '"http://127.0.0.1:41 #74"',
+    );
+  });
+
   test("names the template file in one line when it cannot be read", () => {
     const text = doctor.readSystemdUnitTemplate(
       join(tmpdir(), "dk-no-such-folder", "deckterm.service"),

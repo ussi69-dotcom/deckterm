@@ -6,7 +6,7 @@ import {
   GIT_TOP_CHANGED_MESSAGE,
   GIT_TOP_UNKNOWN_MESSAGE,
 } from "./git-readonly";
-import { rmSync } from "node:fs";
+import { rmSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, rm, symlink, writeFile, readFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import {
@@ -1876,20 +1876,53 @@ test("discard of paths where nothing can be discarded is refused, and beside oth
   });
 });
 
-test("foldersLeft names the folders that are still there, the same with and without per-user isolation, and lists a folder once", async () => {
-  const { mkdir } = await import("node:fs/promises");
-  const { foldersLeft } = await import("./git-discard-check");
+// The ignore rules can change between the route's status and its git clean,
+// which then leaves the file and exits 0.
+test("discard names an untracked file that is still there in kept, not among the discarded ones", async () => {
+  const top = await patternRepo("kept-file", ["a.txt"]);
+  await changeFiles(top, ["a.txt"]);
+  await mkdir(join(top, "new"));
+  for (const path of ["gone.txt", "late.log", "new/late.log"]) await writeFile(join(top, path), "mine\n");
+  setGitCallSeamsForTests({
+    spawn: (argv, options) => {
+      if (argv.includes("clean")) writeFileSync(join(top, ".git/info/exclude"), "*.log\n");
+      return Bun.spawn(argv, options as any) as any;
+    },
+  });
+  try {
+    expect(await discardOf(top, ["a.txt", "gone.txt", "late.log", "new"])).toEqual({
+      status: 200,
+      answer: {
+        ok: true,
+        discarded: { tracked: ["a.txt"], untracked: ["gone.txt"] },
+        kept: ["late.log", "new/"],
+      },
+    });
+  } finally {
+    setGitCallSeamsForTests({});
+  }
+  expect(await kindAt(join(top, "gone.txt"))).toBe("nothing");
+  expect(await readFile(join(top, "late.log"), "utf8")).toBe("mine\n");
+  expect(await readFile(join(top, "new/late.log"), "utf8")).toBe("mine\n");
+});
+
+test("untrackedLeft names the files and folders that are still there, the same with and without per-user isolation, and lists a folder once", async () => {
+  const { untrackedLeft } = await import("./git-discard-check");
   const { executors, ops } = await discardChecks();
   await mkdir(join(allowedRoot, "left-rule/deep/still"), { recursive: true });
-  const folders = ["deep/", "deep/still/", "deep/gone/", "gone/", "missing/gone/"];
+  await writeFile(join(allowedRoot, "left-rule/deep/file.txt"), "still\n");
+  // A link that leads nowhere is there: it is not followed.
+  await symlink("nowhere", join(allowedRoot, "left-rule/deep/link"));
+  const left = ["deep/", "deep/still/", "deep/file.txt", "deep/link"];
+  const gone = ["deep/gone/", "gone/", "missing/gone/", "deep/gone.txt", "missing/gone.txt"];
   for (const fx of executors) {
-    expect(await foldersLeft(fx, allowedRoot, "left-rule", folders)).toEqual(["deep/", "deep/still/"]);
+    expect(await untrackedLeft(fx, allowedRoot, "left-rule", [...left, ...gone])).toEqual(left);
   }
   // One call of the root helper for each folder they are in.
   expect(ops).toEqual(["list", "list", "list"]);
   // A look that is not possible proves nothing.
   const failing = { list: () => Promise.reject(Object.assign(new Error("denied"), { code: "EACCES" })) };
-  expect(await foldersLeft(failing, allowedRoot, "", ["still/"])).toEqual(["still/"]);
+  expect(await untrackedLeft(failing, allowedRoot, "", ["still/", "file.txt"])).toEqual(["still/", "file.txt"]);
 });
 
 test("commit --amend rewrites the last message", async () => {
@@ -2565,6 +2598,41 @@ test("commit-files rejects a dash-led commit ref (argv flag smuggling)", async (
   expect(res.status).toBe(400);
 });
 
+test("commit-files, show and diff take one commit, not a range, and every ordinary name of a commit", async () => {
+  const top = await patternRepo("one-commit", ["a.txt"]);
+  for (const text of ["two", "three"]) {
+    await writeFile(join(top, "a.txt"), `${text}\n`);
+    await git(top, "commit", "-q", "-am", text);
+  }
+  await git(top, "branch", "release/1.2.x");
+  await git(top, "tag", "v1.0.0");
+  const sha = (await git(top, "rev-parse", "HEAD")).trim();
+  const ask = async (commit: string) => {
+    const answers: unknown[] = [];
+    for (const route of ["commit-files", "show", "diff"]) {
+      const res = await getGit(`/api/git/${route}`, { cwd: top, commit, path: "a.txt" });
+      answers.push([route, res.status, ((await res.json()) as any).error]);
+    }
+    return { commit, answers };
+  };
+  const all = (status: number, error?: string) =>
+    ["commit-files", "show", "diff"].map((route) => [route, status, error]);
+  for (const commit of [
+    "main..",
+    "..main",
+    "HEAD~1..HEAD",
+    "v1.0.0..main",
+    "main...release/1.2.x",
+    `${sha}..${sha}`,
+    "..",
+  ]) {
+    expect(await ask(commit)).toEqual({ commit, answers: all(400, "Invalid commit reference") });
+  }
+  for (const commit of [sha, sha.slice(0, 8), "main", "release/1.2.x", "v1.0.0", "HEAD", "HEAD~2", "HEAD^", "HEAD^1"]) {
+    expect(await ask(commit)).toEqual({ commit, answers: all(200) });
+  }
+});
+
 test("status classifies every conflict XY shape as conflicted:true / section:merge", async () => {
   const shapes: Array<{
     path: string;
@@ -2793,6 +2861,64 @@ test("show says 'File not found at commit' only when git says so of the path", a
   const plain = join(allowedRoot, "show-no-repository");
   await mkdir(plain);
   expect(await show("HEAD", "a.txt", plain)).toEqual([404, "Not a git repository"]);
+});
+
+// In a copy made with --depth the oldest commit still names its parent, which
+// is not on the disk; git itself then says the same as before a first commit.
+test("show tells the end of a shallow copy's history from the side before a first commit", async () => {
+  const full = await patternRepo("shallow-source", ["a.txt"]);
+  const add = async (text: string) => {
+    await writeFile(join(full, "a.txt"), text);
+    await git(full, "commit", "-q", "-a", "-m", text.trim());
+  };
+  await git(full, "checkout", "-q", "-b", "side");
+  await writeFile(join(full, "side.txt"), "side\n");
+  await git(full, "add", ".");
+  await git(full, "commit", "-q", "-m", "side");
+  await git(full, "checkout", "-q", "main");
+  await add("two\n");
+  await git(full, "merge", "-q", "--no-ff", "-m", "merge", "side");
+  await add("three\n");
+  const show = async (top: string, commit: string) => {
+    const res = await getGit("/api/git/show", { cwd: top, commit, path: "a.txt" });
+    const { error, message, content } = (await res.json()) as any;
+    return { status: res.status, error, message, content };
+  };
+  const ends = {
+    status: 409,
+    error: "Git show failed",
+    message:
+      "The history of this copy ends here, so the older side is not on the server's disk.",
+  };
+  const noCommit = { status: 404, error: "Commit not found" };
+
+  await git(allowedRoot, "clone", "-q", "--depth", "2", `file://${full}`, "shallow-copy");
+  const copy = join(allowedRoot, "shallow-copy");
+  // Settings of the repository that change what git log prints.
+  await git(copy, "config", "log.decorate", "full");
+  await git(copy, "config", "color.ui", "always");
+  const oldest = (await git(copy, "rev-parse", "HEAD~1")).trim();
+  expect(await show(copy, "HEAD~1")).toMatchObject({ status: 200, content: "two\n" });
+  // The merge is the oldest commit there, and both of its parents are missing.
+  for (const commit of [`${oldest}~1`, `${oldest}^`, `${oldest}^1`, `${oldest}^2`, "HEAD~2", "main~2"]) {
+    expect({ commit, ...(await show(copy, commit)) }).toMatchObject({ commit, ...ends });
+  }
+  // It names no third parent, and nobody there names the one before.
+  for (const commit of [`${oldest}^3`, "HEAD~3", "no-such-branch~1", "HEAD^2"]) {
+    expect({ commit, ...(await show(copy, commit)) }).toMatchObject({ commit, ...noCommit });
+  }
+
+  // A first commit names no parent: an empty side, also in a shallow copy that
+  // reaches back to it.
+  await git(allowedRoot, "clone", "-q", "--depth", "50", `file://${full}`, "shallow-whole");
+  const first = (await git(full, "rev-list", "--max-parents=0", "main")).trim();
+  for (const top of [full, join(allowedRoot, "shallow-whole")]) {
+    expect(await show(top, `${first}~1`)).toMatchObject(noCommit);
+  }
+
+  // The older commit is on the disk, and only the edge hides it.
+  await writeFile(join(full, ".git/shallow"), `${oldest}\n`);
+  expect(await show(full, `${oldest}~1`)).toMatchObject(noCommit);
 });
 
 test("show says 'File not found at commit' only when the lists of the folders on the way could be read", async () => {

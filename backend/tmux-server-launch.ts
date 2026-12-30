@@ -22,6 +22,7 @@
 // would be void with nothing looking wrong.
 
 import { mkdir, chmod } from "node:fs/promises";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import {
   getTmuxSocketPath,
@@ -58,7 +59,7 @@ export type TmuxServerLaunchPlan = {
 export function resolveStateDirForLaunch(
   env: Record<string, string | undefined>,
 ): string {
-  return env.DECKTERM_STATE_DIR || join(env.HOME || "/home/deploy", ".deckterm");
+  return env.DECKTERM_STATE_DIR || join(env.HOME || homedir(), ".deckterm");
 }
 
 /**

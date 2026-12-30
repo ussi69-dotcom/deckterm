@@ -506,7 +506,7 @@ export function untrackedMode(kind: "legacy" | "brokered"): string[] {
  * file by its own path, so an entry that ends with a slash is a folder git
  * does not enter, which is such a repository. The bare ones, which git enters
  * and git clean removes, come from bareRepositories(). One in an ignored folder
- * is not listed; git clean keeps it with that folder (foldersLeft tells).
+ * is not listed; git clean keeps it with that folder (untrackedLeft tells).
  */
 export function repositoryInside(
   folders: string[],
@@ -525,21 +525,22 @@ export function repositoryInside(
 }
 
 /**
- * The untracked `folders` that are still there after git clean, which keeps
- * ignored files and exits 0. Read from the listing of the folder each one is
- * in, once for all in the same one. When that listing is not possible they
- * count as still there: only a look proves that something is gone.
+ * The untracked `paths` that are still there after git clean, which keeps
+ * ignored files and exits 0; what is ignored can change after the route's
+ * status. Read from the listing of the folder each one is in, once for all in
+ * the same one; a listing follows no link. When it is not possible they count
+ * as still there: only a look proves that something is gone.
  */
-export async function foldersLeft(
+export async function untrackedLeft(
   fx: Pick<FsExecutor, "list">,
   root: string,
   top: string,
-  folders: string[],
+  paths: string[],
 ): Promise<string[]> {
   const listed = new Map<string, Set<string> | null>();
   const left: string[] = [];
-  for (const folder of folders) {
-    const { dir, base } = posix.parse(folder);
+  for (const path of paths) {
+    const { dir, base } = posix.parse(path);
     let names = listed.get(dir);
     if (names === undefined) {
       try {
@@ -551,7 +552,7 @@ export async function foldersLeft(
       }
       listed.set(dir, names);
     }
-    if (names === null || names.has(base)) left.push(folder);
+    if (names === null || names.has(base)) left.push(path);
   }
   return left;
 }

@@ -533,6 +533,42 @@ test("controller prunes + tears down a preview body replaced in place", async ()
   expect(tornDown).toContain(keyA);
 });
 
+test("a file or diff tab that could not be read is asked for again when it is opened again, and only then", async () => {
+  const { EditorTabsController } = require("./editor-tabs");
+  for (const kind of ["file", "diff"]) {
+    const doc = fakeDocument();
+    let works = false;
+    const mounts = [];
+    const controller = new EditorTabsController({
+      document: doc,
+      areaEl: doc.createElement("div"),
+      [kind === "file" ? "mountFileBody" : "mountDiffBody"]: async (_hostEl, tab) => {
+        mounts.push(tab.type);
+        return works ? undefined : false;
+      },
+    });
+    const settle = () => new Promise((r) => setTimeout(r, 0));
+    const open = () =>
+      kind === "file"
+        ? controller.openFile("/a", { preview: false })
+        : controller.openDiff({ relPath: "a", mode: "working", cwd: "/x" });
+    open();
+    await settle();
+    const key = controller.model.state.activeKey;
+    const failed = controller.bodies.get(key);
+    expect([mounts, failed.hidden]).toEqual([[kind], false]);
+    works = true;
+    open();
+    await settle();
+    expect(mounts).toEqual([kind, kind]);
+    expect(controller.bodies.get(key)).not.toBe(failed);
+    expect(controller.bodyHostEl.children).toEqual([controller.bodies.get(key)]);
+    open();
+    await settle();
+    expect(mounts).toHaveLength(2);
+  }
+});
+
 // ── Concurrent same-key mount guard (Fix 1, slice-4 code-quality follow-up) ───
 
 // Two activations of the SAME key racing a slow async mount must NOT start two

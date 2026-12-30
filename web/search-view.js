@@ -146,7 +146,9 @@ function formatReplaceCounts(counts) {
 
 // Per-file result-state → short badge text for the post-apply render. A
 // file the server could not keep a copy of (reason "no_copy") was not changed.
-function replaceResultBadge(state, reason) {
+function replaceResultBadge(state, reason, detail) {
+  if (detail === "no_trash_place")
+    return 'Not changed — the Trash needs an allowed folder other than "/"';
   if (state === "error" && reason === "no_copy")
     return "Not changed — no copy could be kept for Undo";
   if (reason === "appeared")
@@ -508,7 +510,7 @@ class SearchViewController {
       const resultBadge = undoResult
         ? undoResultBadge(undoResult.state)
         : result
-          ? replaceResultBadge(result.state, result.reason)
+          ? replaceResultBadge(result.state, result.reason, result.detail)
           : "";
       const resultState = undoResult
         ? `undo-${undoResult.state}`

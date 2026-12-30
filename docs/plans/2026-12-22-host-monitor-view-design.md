@@ -1,5 +1,8 @@
 # Host monitor, slice 2: the Monitor window with charts over time: design
 
+Since 29 December 2026 the cards stand on Overview, in "Running now", and their charts are one place with two
+menus: see [one screen](2026-12-29-host-monitor-one-screen-design.md).
+
 Date: 22 December 2026. Builds on [2026-12-22-host-monitor-design.md](2026-12-22-host-monitor-design.md)
 (slice 1: the sampler, the history and the GPU group in the toolbar). Delivery record:
 `2026-12-22-host-monitor-view.md`.
@@ -25,7 +28,7 @@ Default window 960 x 680. From top to bottom, with one vertical scroll for the c
    "Pause GPU sampling" / "Resume GPU sampling" for those who may flip it.
 2. **Controls** (stay in view while the content scrolls): what the GPU charts show (`Cards`, the
    default: one line per card; `Summary`: one line for all cards; or one chosen card), the range
-   (5 min, 15 min by default, 1 h, 6 h, 24 h, 7 d, 30 d), the resolution in words ("5 s samples",
+   (5 min, 15 min, 1 h, 6 h by default, 24 h, 7 d, 30 d), the resolution in words ("5 s samples",
    "1 min averages", "15 min averages"), and the time under the cursor.
 3. **One tile per card**: card number with its series mark, the busy share large, a bar for it;
    memory held of total with a thinner neutral bar; temperature and the temperature at which the

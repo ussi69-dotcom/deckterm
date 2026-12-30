@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { chartInput, legendFor, panelForSeries, RANGES, tierFor } from "./host-monitor-data";
+import { CARD_FIGURES, chartInput, legendFor, panelForSeries, RANGES, SERVICES_PLACE, tierFor } from "./host-monitor-data";
 import { askDue, cardDetail, findRun, ignoresSpans, parseAddress, runCase, runDetail, writeAddress } from "./host-monitor-detail";
 import { runReads } from "./host-monitor-reads";
 
@@ -70,15 +70,17 @@ const factsOf = (section) => Object.fromEntries(section.parts.flatMap(({ facts }
 const notesOf = (section) => section.parts.flatMap(({ notes }) => notes);
 
 describe("addresses", () => {
-  const place = (overrides = {}) => ({ tab: "overview", detail: null, rangeS: 900, mode: "cards", ...overrides });
+  const place = (overrides = {}) => ({ tab: "overview", detail: null, rangeS: 21_600, mode: "summary", figure: "power", ...overrides });
+  // What an address of the tab Cards means that names no card: every card in all four charts.
+  const EACH = { mode: "cards", figure: "all" };
 
   test("without the parameter the Monitor is closed, whatever else is there", () => {
     for (const search of ["", "?", "?session=abc", `?run=${REF}&range=3600`, null, undefined]) expect(parseAddress(search)).toBeNull();
   });
 
   test("the detail of a run over a tab, in the range it was opened from", () => {
-    const search = `?monitor=run&run=${REF}&from=measuring&range=86400`;
-    const read = place({ tab: "measuring", detail: { kind: "run", ref: REF }, rangeS: 86_400 });
+    const search = `?monitor=run&run=${REF}&from=runs&range=86400`;
+    const read = place({ tab: "runs", detail: { kind: "run", ref: REF }, rangeS: 86_400 });
     expect(parseAddress(search)).toEqual(read);
     expect(writeAddress("", read)).toBe(search);
   });
@@ -86,29 +88,61 @@ describe("addresses", () => {
   test("there and back, with what is usual left out", () => {
     const pairs = [
       ["?monitor=overview", place()],
-      ["?monitor=events", place({ tab: "events" })],
-      ["?monitor=cards&cards=0", place({ tab: "cards", mode: 0 })],
-      ["?monitor=server&range=3600&cards=summary", place({ tab: "server", rangeS: 3600, mode: "summary" })],
+      ["?monitor=events&from=overview", place({ detail: { kind: "events" } })],
+      ["?monitor=events&from=runs&range=3600", place({ tab: "runs", detail: { kind: "events" }, rangeS: 3600 })],
+      ["?monitor=runs&range=900", place({ tab: "runs", rangeS: 900 })],
+      ["?monitor=overview&cards=0", place({ mode: 0 })],
+      ["?monitor=overview&cards=each&figure=all", place(EACH)],
+      ["?monitor=overview&figure=busy", place({ figure: "busy" })],
+      ["?monitor=server&range=3600&cards=each", place({ tab: "server", rangeS: 3600, mode: "cards" })],
       ["?monitor=card&card=0&from=overview", place({ detail: { kind: "card", index: 0 } })],
-      ["?monitor=card&card=11&from=services&cards=3", place({ tab: "services", detail: { kind: "card", index: 11 }, mode: 3 })],
+      ["?monitor=card&card=11&from=server&cards=3&figure=temperature", place({ tab: "server", detail: { kind: "card", index: 11 }, mode: 3, figure: "temperature" })],
     ];
     for (const [search, read] of pairs) {
       expect(parseAddress(search)).toEqual(read);
       expect(writeAddress("", read)).toBe(search);
     }
     for (const { seconds } of RANGES) expect(parseAddress(writeAddress("", place({ rangeS: seconds }))).rangeS).toBe(seconds);
+    for (const { id } of CARD_FIGURES) expect(parseAddress(writeAddress("", place({ figure: id }))).figure).toBe(id);
+  });
+
+  test("an address with a tab of before leads to where that is now, and is written in the new form", () => {
+    const run = { detail: { kind: "run", ref: REF } };
+    const service = { detail: { kind: "service", name: "chat-large" } };
+    for (const [old, read, now] of [
+      ["?monitor=measuring", place({ tab: "runs" }), "?monitor=runs"],
+      ["?monitor=measuring&range=900&cards=2", place({ tab: "runs", rangeS: 900, mode: 2 }), "?monitor=runs&range=900&cards=2"],
+      ["?monitor=cards", place(EACH), "?monitor=overview&cards=each&figure=all"],
+      ["?monitor=cards&cards=1", place({ mode: 1, figure: "all" }), "?monitor=overview&cards=1&figure=all"],
+      // The choice of before that is the usual one now.
+      ["?monitor=cards&cards=summary", place({ figure: "all" }), "?monitor=overview&figure=all"],
+      ["?monitor=server&cards=summary", place({ tab: "server" }), "?monitor=server"],
+      ["?monitor=services&range=3600", place({ rangeS: 3600, part: SERVICES_PLACE }), "?monitor=overview&range=3600"],
+      ["?monitor=events", place({ detail: { kind: "events" } }), "?monitor=events&from=overview"],
+      [`?monitor=run&run=${REF}&from=measuring`, place({ ...run, tab: "runs" }), `?monitor=run&run=${REF}&from=runs`],
+      [`?monitor=run&run=${REF}&from=events`, place(run), `?monitor=run&run=${REF}&from=overview`],
+      ["?monitor=card&card=1&from=cards", place({ ...EACH, detail: { kind: "card", index: 1 } }), "?monitor=card&card=1&from=overview&cards=each&figure=all"],
+      // Under a detail the tab is shown as it is, and closing it goes to no part of it.
+      ["?monitor=service&service=chat-large&from=services", place(service), "?monitor=service&service=chat-large&from=overview"],
+      ["?monitor=reads&from=measuring", place({ tab: "runs", detail: { kind: "reads" } }), "?monitor=reads&from=runs"],
+    ]) {
+      expect([old, parseAddress(old)]).toEqual([old, read]);
+      expect([old, writeAddress(old, read)]).toEqual([old, now]);
+      const { part, ...rest } = read;
+      expect([old, parseAddress(now)]).toEqual([old, rest]);
+    }
   });
 
   test("a value that is not in the table counts as left out", () => {
-    for (const search of ["?monitor", "?monitor=", "?monitor=nothing", "?monitor=constructor", "?monitor=overview&range=901", "?monitor=overview&range=1e3", "?monitor=overview&cards=all", "?monitor=overview&cards=-1", "?monitor=overview&cards=01"]) {
+    for (const search of ["?monitor", "?monitor=", "?monitor=nothing", "?monitor=constructor", "?monitor=overview&range=901", "?monitor=overview&range=1e3", "?monitor=overview&cards=all", "?monitor=overview&cards=cards", "?monitor=overview&figure=", "?monitor=overview&figure=noise", "?monitor=overview&cards=-1", "?monitor=overview&cards=01"]) {
       expect([search, parseAddress(search)]).toEqual([search, place()]);
     }
     // A detail of nothing is the tab under it.
     for (const ref of ["", "3f9a0c51d2e", `${REF}0`, "3f9a0c51d2eg", "3F9A0C51D2EG", "c:one@1800000000"]) {
-      const search = `?monitor=run&run=${encodeURIComponent(ref)}&from=measuring`;
-      expect([ref, parseAddress(search)]).toEqual([ref, place({ tab: "measuring" })]);
+      const search = `?monitor=run&run=${encodeURIComponent(ref)}&from=runs`;
+      expect([ref, parseAddress(search)]).toEqual([ref, place({ tab: "runs" })]);
     }
-    for (const card of ["", "x", "-1", "1.5", "12345"]) expect(parseAddress(`?monitor=card&card=${card}&from=cards`)).toEqual(place({ tab: "cards" }));
+    for (const card of ["", "x", "-1", "1.5", "12345"]) expect(parseAddress(`?monitor=card&card=${card}&from=server`)).toEqual(place({ tab: "server" }));
     // The other detail's own parameter does not help.
     expect(parseAddress(`?monitor=card&run=${REF}`).detail).toBeNull();
     expect(parseAddress(`?monitor=run&run=${REF}&from=run`).tab).toBe("overview");
@@ -117,7 +151,7 @@ describe("addresses", () => {
   test("what the Monitor reads is a detail with nothing beside its kind, over the tab it was opened from", () => {
     const pairs = [
       ["?monitor=reads&from=server", place({ tab: "server", detail: { kind: "reads" } })],
-      ["?monitor=reads&from=cards&range=3600&cards=1", place({ tab: "cards", detail: { kind: "reads" }, rangeS: 3600, mode: 1 })],
+      ["?monitor=reads&from=runs&range=3600&cards=1", place({ tab: "runs", detail: { kind: "reads" }, rangeS: 3600, mode: 1 })],
     ];
     for (const [search, read] of pairs) {
       expect(parseAddress(search)).toEqual(read);
@@ -134,8 +168,8 @@ describe("addresses", () => {
   test("a service has its name in the address, over the tab it was opened from", () => {
     const longest = `a${"-".repeat(39)}`;
     const pairs = [
-      ["?monitor=service&service=chat-large&from=services", place({ tab: "services", detail: { kind: "service", name: "chat-large" } })],
-      ["?monitor=service&service=4&from=events&range=3600", place({ tab: "events", detail: { kind: "service", name: "4" }, rangeS: 3600 })],
+      ["?monitor=service&service=chat-large&from=overview", place({ detail: { kind: "service", name: "chat-large" } })],
+      ["?monitor=service&service=4&from=server&range=3600", place({ tab: "server", detail: { kind: "service", name: "4" }, rangeS: 3600 })],
       [`?monitor=service&service=${longest}&from=overview`, place({ detail: { kind: "service", name: longest } })],
     ];
     for (const [search, read] of pairs) {
@@ -143,37 +177,37 @@ describe("addresses", () => {
       expect(writeAddress("", read)).toBe(search);
     }
     // What belongs to another detail is not taken along, nor is the name left behind.
-    expect(parseAddress(`?monitor=service&service=chat-large&run=${REF}&card=1&from=services`)).toEqual(pairs[0][1]);
-    expect(writeAddress("?session=abc&monitor=service&service=chat-large&from=services", place({ tab: "cards" }))).toBe("?session=abc&monitor=cards");
-    expect(writeAddress("?session=abc&monitor=service&service=chat-large&from=services", null)).toBe("?session=abc");
+    expect(parseAddress(`?monitor=service&service=chat-large&run=${REF}&card=1&from=overview`)).toEqual(pairs[0][1]);
+    expect(writeAddress("?session=abc&monitor=service&service=chat-large&from=overview", place({ tab: "server" }))).toBe("?session=abc&monitor=server");
+    expect(writeAddress("?session=abc&monitor=service&service=chat-large&from=overview", null)).toBe("?session=abc");
     // It is no tab.
     expect(parseAddress("?monitor=card&card=1&from=service").tab).toBe("overview");
   });
 
   test("a name that no service can have counts as left out, and is never written", () => {
-    const tab = place({ tab: "services" });
+    const tab = place({ tab: "server" });
     for (const name of ["", "-chat", "Chat-Large", "chat_large", "chat large", "chat/large", "chat.large", "a".repeat(41), "chat-large\n"]) {
-      expect([name, parseAddress(`?monitor=service&service=${encodeURIComponent(name)}&from=services`)]).toEqual([name, tab]);
-      expect([name, writeAddress("", place({ tab: "services", detail: { kind: "service", name } }))]).toEqual([name, "?monitor=services"]);
+      expect([name, parseAddress(`?monitor=service&service=${encodeURIComponent(name)}&from=server`)]).toEqual([name, tab]);
+      expect([name, writeAddress("", place({ tab: "server", detail: { kind: "service", name } }))]).toEqual([name, "?monitor=server"]);
     }
-    expect(parseAddress("?monitor=service&from=services")).toEqual(tab);
+    expect(parseAddress("?monitor=service&from=server")).toEqual(tab);
     for (const name of [null, undefined, 4, ["chat-large"]]) expect(writeAddress("", place({ detail: { kind: "service", name } }))).toBe("?monitor=overview");
   });
 
   test("a reference in capital digits is the same one, and is written in small ones", () => {
     for (const ref of ["3F9A0C51D2E7", "3f9A0c51D2e7"]) {
-      const read = parseAddress(`?monitor=run&run=${ref}&from=measuring`);
-      expect(read).toEqual(place({ tab: "measuring", detail: { kind: "run", ref: REF } }));
-      expect(writeAddress("", read)).toBe(`?monitor=run&run=${REF}&from=measuring`);
+      const read = parseAddress(`?monitor=run&run=${ref}&from=runs`);
+      expect(read).toEqual(place({ tab: "runs", detail: { kind: "run", ref: REF } }));
+      expect(writeAddress("", read)).toBe(`?monitor=run&run=${REF}&from=runs`);
       expect(writeAddress("", place({ detail: { kind: "run", ref } }))).toBe(`?monitor=run&run=${REF}&from=overview`);
     }
   });
 
   test("every other parameter stays as it is written, in its order", () => {
     const search = "?session=a%20b&monitor=cards&flag&q=x+y&cards=1&%3Fz=1&q=2";
-    expect(writeAddress(search, place({ tab: "events" }))).toBe("?session=a%20b&flag&q=x+y&%3Fz=1&q=2&monitor=events");
+    expect(writeAddress(search, place({ tab: "runs" }))).toBe("?session=a%20b&flag&q=x+y&%3Fz=1&q=2&monitor=runs");
     expect(writeAddress(search, null)).toBe("?session=a%20b&flag&q=x+y&%3Fz=1&q=2");
-    expect(writeAddress(`?monitor=run&run=${REF}&from=events&range=3600&card=1&cards=2`, null)).toBe("");
+    expect(writeAddress(`?monitor=run&run=${REF}&from=events&range=3600&card=1&cards=2&figure=all`, null)).toBe("");
     expect([writeAddress("", null), writeAddress("?", null), writeAddress(null, null)]).toEqual(["", "", ""]);
     // Also one that is written in another way.
     expect(writeAddress("?a=1&%6Donitor=cards", null)).toBe("?a=1");
@@ -182,7 +216,7 @@ describe("addresses", () => {
   test("nothing of a run but its reference is ever written", () => {
     const seen = run({ id: "c:7b1e5a90c3d2aa" });
     for (const ref of [seen.id, `${seen.id}@${seen.firstSeenS}`, null, undefined, "", { id: seen.id }]) {
-      expect(writeAddress("", place({ tab: "measuring", detail: { ...seen, kind: "run", ref } }))).toBe("?monitor=measuring");
+      expect(writeAddress("", place({ tab: "runs", detail: { ...seen, kind: "run", ref } }))).toBe("?monitor=runs");
     }
     const search = writeAddress("", place({ detail: { ...seen, kind: "run" } }));
     expect(search).toBe(`?monitor=run&run=${REF}&from=overview`);
@@ -402,7 +436,7 @@ describe("the detail of a run", () => {
         ["From its own record", [["tokens per s", "1,840"]]],
         [
           "Steady part, the longest stretch at working power",
-          [["Tokens per second", "1,840/s"], ["Mean power", "1,000 W"], ["Busy", "90%"], ["Hottest", "70 °C"], ["Time", "4 of 6 min, 14:19 to 14:23"]],
+          [["Tokens per second", "1,840/s"], ["Average power", "1,000 W"], ["Busy", "90%"], ["Hottest", "70 °C"], ["Time", "4 of 6 min, 14:19 to 14:23"]],
         ],
       ]);
     });
@@ -514,21 +548,21 @@ describe("the detail of a run", () => {
     test("its value, the reference by name, the middle and the range of its runs, and where it lies", () => {
       const section = against(3, [...three, trial(3, 1050, more)]);
       expect(section.parts[0].facts.map(({ label, text }) => [label, text])).toEqual([
-        ["Figure", "Mean power"], ["This run", "1,050 W"], ["Reference", "vLLM · 2 cards · max-num-seqs 128"],
-        ["Its runs that count", "3"], ["Their middle", "1,010 W"], ["Their range", "1,000 to 1,020 W"],
+        ["Figure", "Average power"], ["This run", "1,050 W"], ["Reference", "vLLM · 2 cards · max-num-seqs 128"],
+        ["Its runs that count", "3"], ["Their median", "1,010 W"], ["Their range", "1,000 to 1,020 W"],
       ]);
-      expect(notesOf(section)).toEqual(["Among the runs of the last 6 h: +4.0 % from the middle of the reference, above every run of the reference."]);
+      expect(notesOf(section)).toEqual(["Among the runs of the last 6 h: +4.0 % from the median of the reference, above every run of the reference."]);
     });
 
     test("below, within, and a run of the reference itself", () => {
-      expect(notesOf(against(3, [...three, trial(3, 900, more)]))[0]).toEndWith("−10.9 % from the middle of the reference, below every run of the reference.");
-      expect(notesOf(against(3, [...three, trial(3, 1015, more)]))[0]).toEndWith("+0.5 % from the middle of the reference, within the range of the reference's runs.");
+      expect(notesOf(against(3, [...three, trial(3, 900, more)]))[0]).toEndWith("−10.9 % from the median of the reference, below every run of the reference.");
+      expect(notesOf(against(3, [...three, trial(3, 1015, more)]))[0]).toEndWith("+0.5 % from the median of the reference, within the range of the reference's runs.");
       const own = against(0, three);
       expect(own.parts[0].facts[2].detail).toBe("this run is one of its own");
-      expect(notesOf(own)[0]).toContain("−1.0 % from the middle");
+      expect(notesOf(own)[0]).toContain("−1.0 % from the median");
     });
 
-    test("the figure and the reference that are chosen under Measuring", () => {
+    test("the figure and the reference that are chosen under Runs", () => {
       const runs = [...three, trial(3, 1050, more)];
       expect(factsOf(against(3, runs, { figure: "busy" }))).toMatchObject({ figure: "Busy", value: "90%", middle: "90%" });
       const first = against(0, [trial(0, 1000), trial(1, 1050, more)]);
@@ -583,7 +617,7 @@ describe("the detail of a run", () => {
         expect(against(3, [trial(3, 1050, { model: null })], cut).empty).toBe(`Not compared: there is nothing to compare ${ANSWERED}.`);
         expect(notesOf(against(3, [trial(0, null), trial(3, 1050, more)], cut))).toEqual([`Not compared: no run of the reference counts ${ANSWERED}.`]);
         expect(notesOf(against(3, [...three, trial(3, 1050, more)], cut))).toEqual([
-          `+4.0 % from the middle of the reference, above every run of the reference, ${ANSWERED}.`,
+          `+4.0 % from the median of the reference, above every run of the reference, ${ANSWERED}.`,
         ]);
       }
       // What is said of the run itself needs no other run.
@@ -670,7 +704,7 @@ describe("the detail of a card", () => {
   const detail = (index, overrides = {}, options = {}) => cardDetail(index, { summary: summary(overrides), runs: answer([]), range: RANGE, events: events(), ...options });
 
   test("four sections in their order, in every state", () => {
-    const headings = [["holders", "Who holds it now"], ["release", "After the last release"], ["margins", "Margins"], ["runs", "Recent runs"]];
+    const headings = [["holders", "Processes on this card now"], ["release", "After the last release"], ["margins", "Margins"], ["runs", "Recent runs"]];
     for (const told of [detail(1), detail(1, { holders: holders(holder("c:one", [1])) }), detail(5), detail(1, { holders: null }), cardDetail(1)]) {
       expect(told.sections.map(({ id, heading }) => [id, heading])).toEqual(headings);
     }
@@ -696,7 +730,7 @@ describe("the detail of a card", () => {
       expect(now(1, {}, { missedPolls: 3 })).toEqual(NOT_NOW);
       expect(now(1, {}, { missedPolls: 2 })[0]).toBe("free");
       expect(now(1, {}, { summary: null })).toEqual(NOT_NOW);
-      expect(now(1, { holders: undefined })).toEqual(["unknown", "This server does not say who holds its cards"]);
+      expect(now(1, { holders: undefined })).toEqual(["unknown", "This server does not say which processes are on its cards"]);
     });
 
     test("a card that the server still calls busy without a process is not free", () => {
@@ -805,7 +839,7 @@ describe("the detail of a card", () => {
       for (const told of [null, events({ fromS: at(14, 25) }), events({ truncated: true }), events(stretch(at(14, 25), at(14, 26)))]) expect(said(told)).toEqual([NOT_ALL]);
       expect(said(events(stretch(at(14, 20), at(14, 21))))).toEqual([QUIET]);
       const unread = { ...runs, unknown: [{ fromS: at(14, 25), toS: at(14, 27) }] };
-      expect(notesOf(release({}, { runs: unread }))[0]).toBe("Who held the cards was not read all the time since then.");
+      expect(notesOf(release({}, { runs: unread }))[0]).toBe("The processes on the cards were not read all the time since then.");
     });
 
     test("events that end before the runs do say nothing of the time since then", () => {
@@ -873,7 +907,7 @@ describe("the detail of a card", () => {
       expect(said({ unknown: [between] })).toEqual([NOT_ALL]);
       expect(said({ holdersUnread: [between] })).toEqual([NOT_ALL]);
       expect(said({ fromS: at(14, 22) })).toEqual([NOT_ALL]);
-      expect(said({}, unseen({ unknown: [between] }))[0]).toBe("Who held the cards was not read all the time since then.");
+      expect(said({}, unseen({ unknown: [between] }))[0]).toBe("The processes on the cards were not read all the time since then.");
       expect(said({})).toEqual([QUIET]);
     });
 
@@ -919,7 +953,7 @@ describe("the detail of a card", () => {
   });
 
   describe("recent runs", () => {
-    const LINK = { text: "All under Measuring", tab: "measuring" };
+    const LINK = { text: "All under Runs", tab: "runs" };
     const recent = (runs) => sectionOf(detail(1, {}, { runs }), "runs");
     const ended = (i, overrides = {}) => run({ id: `c:${i}`, ref: String(i).padStart(12, "0"), cards: [1], firstSeenS: at(14, 15, i), lastSeenS: at(14, 16, i), endedAtS: at(14, 16, i), ...overrides });
 
@@ -953,7 +987,7 @@ describe("figures over time", () => {
   const QUARTERS = "The charts of this time are drawn in averages over quarters of an hour, because its beginning is older than the minutes are kept.";
   const STEPS = "The steps of these charts are whole minutes, or whole quarters of an hour: the first and the last can reach beyond the run.";
   const TOO_OLD = "This time is older than the history is kept.";
-  const BEFORE_RELEASE = "The first step of these charts, and the highest values, can include up to a quarter of an hour from before the release.";
+  const BEFORE_RELEASE = "The first step of these charts, and the peaks, can include up to a quarter of an hour from before the release.";
   const FAILED_UNTIL = "The newest figures could not be read. Trying again. These reach until";
   const WAITING_UNTIL = "The newest figures are not here yet. These reach until";
   const card = (index, overrides = {}) => ({
@@ -1328,10 +1362,10 @@ describe("figures over time", () => {
       expect(section.parts).toEqual([{
         heading: "",
         facts: [
-          { id: "busy", label: "GPU busy", text: "mean 3%, highest 40%", detail: "" },
-          { id: "mem", label: "GPU memory", text: "mean 2 GiB, highest 6 GiB", detail: "" },
-          { id: "power", label: "Power", text: "mean 31 W, highest 95 W", detail: "" },
-          { id: "temp", label: "Temperature", text: "mean 38 °C, highest 52 °C", detail: "" },
+          { id: "busy", label: "GPU busy", text: "average 3%, peak 40%", detail: "" },
+          { id: "mem", label: "GPU memory", text: "average 2 GiB, peak 6 GiB", detail: "" },
+          { id: "power", label: "Power", text: "average 31 W, peak 95 W", detail: "" },
+          { id: "temp", label: "Temperature", text: "average 38 °C, peak 52 °C", detail: "" },
         ],
         notes: [],
       }]);
@@ -1340,7 +1374,7 @@ describe("figures over time", () => {
 
     test("figures that are not there are not known, and never 0", () => {
       const section = answered(since(usual), (ask) => answerTo(ask, { "gpu.1.temp": null }));
-      expect(factsOf(section)).toMatchObject({ busy: "mean 5%, highest 7%", temp: "not known" });
+      expect(factsOf(section)).toMatchObject({ busy: "average 5%, peak 7%", temp: "not known" });
       expect(statesOf(section).at(-1)).toEqual(["temp", "nothing"]);
       // Points without figures: they are not worked out from the points.
       const bare = answered(since(usual), (ask) => {
@@ -1421,7 +1455,7 @@ describe("figures over time", () => {
       const [ask] = tell(new Map()).asks;
       const section = tell(new Map([[ask.id, sent(ask, { failed: true, answer: answerTo(ask, {}, { toS: at(14, 27) }) })]]));
       const stale = `${FAILED_UNTIL} 14:27:00.`;
-      expect(factsOf(section).busy).toBe("mean 5%, highest 7%");
+      expect(factsOf(section).busy).toBe("average 5%, peak 7%");
       expect(notesOf(section)).toEqual([stale]);
       expect(section.charts.map((chart) => [chart.state, chart.stale])).toEqual(Array(4).fill(["drawn", stale]));
     });

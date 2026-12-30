@@ -2,6 +2,7 @@ import {
   initTrashSchema,
   isReservedTrashPath,
   containsManagedTrash,
+  trashErrorDetail,
   trashItemAfterFailure,
   trashPath,
   listTrashItems,
@@ -311,7 +312,7 @@ import {
 } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { assertPortAvailable } from "./port-probe";
-import { cpus } from "node:os";
+import { cpus, homedir } from "node:os";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import {
   applyAgentAttention,
@@ -745,13 +746,13 @@ import {
   bareRepositories,
   checkDiscard,
   entriesToDiscard,
-  foldersLeft,
   isOnlyStaged,
   nothingRefusal,
   onlyStagedRefusal,
   placesOf,
   repositoryInside,
   stagedInPlaceOf,
+  untrackedLeft,
   untrackedMode,
   type DiscardRefusal,
 } from "./git-discard-check";
@@ -764,6 +765,7 @@ import {
   type AllowedRoot,
   type PathWay,
   followPathWay,
+  isAtOrBelow,
   pathText,
 } from "./forbidden-root";
 import {
@@ -1018,7 +1020,7 @@ const CF_ACCESS_AUD = process.env.CF_ACCESS_AUD || "";
 function resolveStateDir(): string {
   return (
     process.env.DECKTERM_STATE_DIR ||
-    join(process.env.HOME || "/home/deploy", ".deckterm")
+    join(process.env.HOME || homedir(), ".deckterm")
   );
 }
 const DECKTERM_STATE_DIR = resolveStateDir();
@@ -1373,7 +1375,8 @@ const TRUSTED_ORIGINS = (process.env.TRUSTED_ORIGINS || "")
   .split(",")
   .map((origin) => origin.trim())
   .filter(Boolean);
-const DEFAULT_ALLOWED_ROOT = process.env.HOME || "/home/deploy";
+const DEFAULT_ALLOWED_ROOT = process.env.HOME || homedir();
+const ALLOWED_ROOTS_ARE_SET = Boolean(process.env.ALLOWED_FILE_ROOTS);
 const ALLOWED_FILESYSTEM_ROOTS = (
   process.env.ALLOWED_FILE_ROOTS || DEFAULT_ALLOWED_ROOT
 )
@@ -2856,7 +2859,9 @@ async function restoreRecordedTmuxSessionNow(
   }
   tmuxLivenessUnknownWarnedAt.delete(id);
   if (liveness === "missing") {
+    const wasActive = getTerminalSession(state.db, id)?.status === "active";
     markTerminalSessionEnded(state.db, id);
+    if (wasActive) logSessionGone(id, "its tmux session was missing when it was to be opened again");
     forgetTmuxReattach(id);
     return null;
   }
@@ -5683,21 +5688,39 @@ async function realPathOfSetFolder(folder: string): Promise<string> {
 }
 
 // The allowed roots that exist, each as it is set and with its links resolved.
+// The home folder stands in only for a setting that is empty or not there: when
+// no folder of the setting exists the list is empty, every path is refused, and
+// the next request looks again.
+let noAllowedRootSaid = false;
 async function getAllowedRoots(): Promise<AllowedRoot[]> {
   if (allowedRootsCache) return allowedRootsCache;
   const fs = await import("fs/promises");
   const roots: AllowedRoot[] = [];
   for (const root of ALLOWED_FILESYSTEM_ROOTS) {
     try {
-      roots.push({
-        configured: resolve(root),
-        real: await realPathOfSetFolder(root),
-      });
+      const real = await realPathOfSetFolder(root);
+      // The start checks "/" as it is set (settings of the registered roots);
+      // a folder that turns out to be a link to "/" needs the same switch.
+      if (real === "/" && process.env.DECKTERM_ALLOW_ROOT_FILESYSTEM !== "1") {
+        debug("Skipping an allowed root that leads to /:", root);
+        continue;
+      }
+      roots.push({ configured: resolve(root), real });
     } catch {
       debug("Skipping non-existent allowed root:", root);
     }
   }
   if (roots.length === 0) {
+    if (ALLOWED_ROOTS_ARE_SET) {
+      // Under per-user isolation people work in the folders given to them.
+      if (!noAllowedRootSaid && !isOsIsolationEnabled(process.env)) {
+        noAllowedRootSaid = true;
+        console.error(
+          "[files] No folder of ALLOWED_FILE_ROOTS exists, so files and terminals are refused until one does.",
+        );
+      }
+      return roots;
+    }
     roots.push({ configured: DEFAULT_ALLOWED_ROOT, real: DEFAULT_ALLOWED_ROOT });
   }
   allowedRootsCache = roots;
@@ -5726,20 +5749,25 @@ async function getLinkedHome(): Promise<AllowedRoot | null> {
   if (linkedHomeCache) return linkedHomeCache.home;
   const configured = resolve(DEFAULT_ALLOWED_ROOT);
   const real = await realPathOfSetFolder(configured).catch(() => null);
+  const roots = await getAllowedRealRoots();
   const home =
-    real &&
-    real !== configured &&
-    isWithinAllowedRoots(real, await getAllowedRealRoots())
+    real && real !== configured && isWithinAllowedRoots(real, roots)
       ? { configured, real }
       : null;
-  linkedHomeCache = { home };
+  // Without a root nothing is decided yet (getAllowedRoots looks again).
+  if (roots.length > 0) linkedHomeCache = { home };
   return home;
 }
 
 function isWithinAllowedRoots(pathValue: string, roots: string[]): boolean {
-  return roots.some(
-    (root) => pathValue === root || pathValue.startsWith(`${root}/`),
-  );
+  return roots.some((root) => isAtOrBelow(pathValue, root));
+}
+
+// The absolute path of a place in a root, spelled as in the request. The root
+// can be "/".
+function pathInRoot(root: string, relPath: string): string {
+  if (!relPath) return root;
+  return root === "/" ? `/${relPath}` : `${root}/${relPath}`;
 }
 
 // "…outside the allowed roots or does not exist" wording for a path refused by
@@ -5892,6 +5920,8 @@ async function resolveAllowedPath(
 //     that is still within roots (so a stale/deleted saved cwd — e.g. a
 //     files.defaultCwd whose directory was later removed — falls back to a
 //     valid root instead of hard-failing terminal creation).
+//   - Path within roots that is no folder       → the folder that holds it,
+//     found in the same way.
 // Security is preserved: the first existing ancestor is realpath-resolved and
 // checked against the roots, so a missing path whose nearest real ancestor is
 // out of bounds (e.g. /tmp/gone → /tmp) still returns null; and a path whose
@@ -5913,11 +5943,15 @@ async function resolveTerminalStartDir(
     if (way.there) {
       // As in resolveAllowedPath: the walk's place is asked, not the request's.
       const realPath = await fs.realpath(way.path).catch(() => null);
-      return realPath === way.path &&
-        !isReservedTrashPath(realPath) &&
-        isWithinAllowedRoots(realPath, roots)
-        ? realPath
-        : null;
+      if (
+        realPath !== way.path ||
+        isReservedTrashPath(realPath) ||
+        !isWithinAllowedRoots(realPath, roots)
+      )
+        return null;
+      const found = await fs.stat(realPath).catch(() => null);
+      if (!found) return null;
+      if (found.isDirectory()) return realPath;
     }
     const parent = dirname(candidate);
     if (parent === candidate) return null; // reached filesystem root
@@ -6870,9 +6904,7 @@ export function normalizeBrokeredSearchPath(
   let rel = rawPath;
   if (rel === ".") rel = "";
   else if (rel.startsWith("./")) rel = rel.slice(2);
-  const base = reldir ? `${root}/${reldir}` : root;
-  if (!rel) return base;
-  return `${base}/${rel}`;
+  return pathInRoot(pathInRoot(root, reldir), rel);
 }
 
 // Rewrites a raw NUL-delimited grep result line ("relpath\0lineno:text") so its
@@ -6907,11 +6939,11 @@ function postFilterBrokeredMatches(
   root: string,
   reldir: string,
 ): ScopedSearchMatch[] {
-  const base = reldir ? `${root}/${reldir}` : root;
+  const base = pathInRoot(root, reldir);
   const filtered: ScopedSearchMatch[] = [];
   for (const m of matches) {
     if (isSecretSearchMatch(m.path)) continue;
-    if (m.path !== base && !m.path.startsWith(`${base}/`)) continue;
+    if (!isAtOrBelow(m.path, base)) continue;
     filtered.push(m);
   }
   return filtered;
@@ -7287,14 +7319,16 @@ function commonAncestorDir(a: string, b: string): string {
 const RENAME_EXISTS_MESSAGE =
   "A file or folder with that name already exists";
 
-// A revision the git routes pass as an argument: hex/HEAD/refname with an
-// optional ~N/^N, never a leading dash (argv-flag smuggling). Passed
-// argv-style, never through a shell.
+// One commit that the git routes pass as an argument: hex/HEAD/refname with an
+// optional ~N/^N, never a leading dash (argv-flag smuggling) and never a range
+// ("a..b"; no name of a branch or tag holds two dots). Passed argv-style, never
+// through a shell.
 export function isSafeGitRevision(value: string): boolean {
   return (
     value.length > 0 &&
     !value.startsWith("-") &&
-    /^([a-f0-9]{4,40}|HEAD|[\w\-\/.]+)(~\d+|\^\d+)?$/i.test(value)
+    !value.includes("..") &&
+    /^([a-f0-9]{4,40}|HEAD|[\w\-\/.]+)(~\d*|\^\d*)?$/i.test(value)
   );
 }
 
@@ -7466,27 +7500,19 @@ function gitRevisionUnknown(stderr: string): boolean {
   );
 }
 
-// The same, or a range whose full commit id is not there: git takes any full
-// id as a name and fails only when it reads the commit.
-function gitRevisionMissing(stderr: string): boolean {
-  return (
-    gitRevisionUnknown(stderr) ||
-    (!gitObjectNotHere(stderr) &&
-      gitFatalMessage(stderr).startsWith("fatal: Invalid revision range "))
-  );
-}
-
-// The one failure of GET /api/git/show that is not git's own: see
-// gitFoldersUnreadable.
+// The two failures of GET /api/git/show that are not git's own: see
+// gitFoldersUnreadable and gitHistoryEndsBefore.
 const GIT_SHOW_TOO_DEEP_MESSAGE =
   "This file lies in too many folders inside each other to tell whether it was there at that commit.";
+const GIT_HISTORY_ENDS_MESSAGE =
+  "The history of this copy ends here, so the older side is not on the server's disk.";
 
 // The answer of GET /api/git/show when git failed for another reason than a
 // file that is not there. A commit or a repository that is not there is 404
 // as well: the page shows the side before the first commit as empty, and any
 // other such side as a failure (gitShowSide in web/git-error.js).
 export function classifyGitShowFailure(exitCode: number, stderr: string) {
-  if (gitRevisionMissing(stderr)) {
+  if (gitRevisionUnknown(stderr)) {
     return { status: 404 as const, body: { error: "Commit not found" } };
   }
   if (gitNoWorkTreeMessage(stderr) === "not_a_repository") {
@@ -7537,12 +7563,10 @@ async function canonicalReplaceCandidate(
   if (ctx.kind === "legacy") {
     // Also refuses the Trash, the state folder and a way that leaves the roots.
     const real = await resolveAllowedPath(absPath);
-    return real && (real === root || real.startsWith(`${root}/`)) ? real : null;
+    return real && isAtOrBelow(real, root) ? real : null;
   }
   const canon = canonicalizeLexical(absPath);
-  if (!canon) return null;
-  if (canon === root || canon.startsWith(`${root}/`)) return canon;
-  return null;
+  return canon && isAtOrBelow(canon, root) ? canon : null;
 }
 
 // BROKERED IDENTITY NOTE: scripts/broker/deckterm-fs-helper's `stat` op
@@ -7585,7 +7609,7 @@ async function buildReplacePreview(
   replacement: string,
   explicitPaths: string[] | null,
 ): Promise<{ status: number; body: Record<string, unknown> }> {
-  const resolvedDir = reldir ? `${root}/${reldir}` : root;
+  const resolvedDir = pathInRoot(root, reldir);
 
   let candidateAbsPaths: string[];
   let searchTruncated = false;
@@ -7599,7 +7623,7 @@ async function buildReplacePreview(
 
   if (explicitPaths && explicitPaths.length > 0) {
     candidateAbsPaths = explicitPaths.map((p) =>
-      p.startsWith("/") ? p : `${resolvedDir}/${p}`,
+      p.startsWith("/") ? p : pathInRoot(resolvedDir, p),
     );
   } else if (ctx.kind === "legacy") {
     const result = await runScopedSearch({
@@ -7925,6 +7949,8 @@ async function applyReplace(
     // "left_in_trash": the file's earlier content is the Trash item
     // trashItemId, because something new has the name.
     reason?: string;
+    // Beside "no_copy": the cause that the Trash names (trashErrorDetail).
+    detail?: string;
     trashItemId?: string;
   }> = [];
   const counts: Record<ReplaceFileResultState, number> = {
@@ -8031,7 +8057,7 @@ async function applyReplace(
         results.push({ path: p, state: "dropped_symlink" });
         counts.dropped_symlink++;
       } else {
-        results.push({ path: p, state: "error", reason: "no_copy" });
+        results.push({ path: p, state: "error", reason: "no_copy", ...trashErrorDetail(err) });
         counts.error++;
       }
       continue;
@@ -8406,7 +8432,7 @@ async function walkScopedFileTree(
   let scanned = 0;
   let dirsVisited = 0;
   const startedAt = Date.now();
-  const isRootOrInside = (p: string) => p === root || p.startsWith(`${root}/`);
+  const isRootOrInside = (p: string) => isAtOrBelow(p, root);
 
   type StackEntry = { dir: string; rel: string; depth: number };
   const stack: StackEntry[] = [{ dir: root, rel: "", depth: 0 }];
@@ -8615,7 +8641,7 @@ async function listGitScopedFiles(
   const entries = listing.stdout.split("\0");
   // A cut-off listing ends mid-path: drop the partial last entry.
   if (truncated) entries.pop();
-  const isInside = (p: string) => p === base || p.startsWith(`${base}/`);
+  const isInside = (p: string) => isAtOrBelow(p, base);
   const seen = new Set<string>();
   const files: ScopedTreeFile[] = [];
   // Where each folder of the listing leads, looked up once: git still names
@@ -8684,10 +8710,7 @@ function resolveFoundationRootIdForPath(
   pathValue: string,
 ): string | null {
   const matchingRoots = state.roots
-    .filter(
-      (root) =>
-        pathValue === root.path || pathValue.startsWith(`${root.path}/`),
-    )
+    .filter((root) => isAtOrBelow(pathValue, root.path))
     .sort((a, b) => b.path.length - a.path.length);
   return matchingRoots[0]?.id || null;
 }
@@ -10988,6 +11011,13 @@ function markTerminalSessionEnded(db: Database, id: string) {
   takenDownSessionNames.delete(id);
 }
 
+/** The journal's line for a session that went although DeckTerm did not end
+ *  it. Whether its program exited, was killed, or tmux went with all of its
+ *  sessions is not known here, so the line does not say it. */
+function logSessionGone(id: string, how: string): void {
+  console.log(`[sessions] Terminal ${id} is gone, not ended by DeckTerm (${how})`);
+}
+
 /** The session list's `endFailed`: DeckTerm could not end this session yet and
  *  tries again. */
 function automaticEndIsRetried(state: FoundationState, id: string): boolean {
@@ -11161,14 +11191,22 @@ async function stopSessionOfRevoked(term: Terminal): Promise<void> {
 // The steps that take a terminal down. One that fails (a process that has
 // exited, a socket that is closed) must not skip those after it.
 
+const ACCOUNT_LINK_CHANGED_TEXT =
+  "\r\nThe link to this terminal's Unix account has changed; an administrator can say more.\r\n";
+
 function closeSocketsOfRevoked(term: Terminal, reason: string) {
   try {
-    // What is sent here is written into the terminal. An account that is turned
-    // off is told by the close itself, and the last output stays as it was.
+    // What is sent here is written into the terminal, so never the reason itself.
+    // An account that is turned off is told by the close itself, and the last
+    // output stays as it was. A changed link to a Unix account gets a sentence,
+    // and the page connects again as after any other close.
     if (reason === ACCOUNT_OFF_CLOSE.reason) {
       closeTerminalSockets(term.id, undefined, ACCOUNT_OFF_CLOSE);
     } else {
-      closeTerminalSockets(term.id, reason);
+      closeTerminalSockets(
+        term.id,
+        reason.startsWith("os_mapping") ? ACCOUNT_LINK_CHANGED_TEXT : undefined,
+      );
     }
   } catch (err) {
     logFailure("revocation", `closeTerminalSockets failed for ${term.id}`, err);
@@ -13340,7 +13378,14 @@ async function createManagedTerminal({
       void trackShutdownWrite(getFoundationState()
         .then((state) => {
           if (keptAtExit || rowsKeptForRevocation.has(id)) return;
+          const wasActive = getTerminalSession(state.db, id)?.status === "active";
           markTerminalSessionEnded(state.db, id);
+          if (wasActive) {
+            logSessionGone(
+              id,
+              `${activeSessionName ? "tmux client" : "program"} exited: code ${exitCode}, signal ${signalCode ?? "none"}`,
+            );
+          }
         })
         .catch((err) => logFailure("sessions", `failed to mark session ${id} ended`, err)));
     }
@@ -19188,6 +19233,15 @@ export function createWebApp(
         : undefined,
     });
     if (result.ok) {
+      console.log(
+        `[sessions] Ended terminal ${id}, as ${endedBySomeoneElse ? "another person" : "its person"} asked${
+          result.outcome === "kept_for_view"
+            ? " (its tmux session goes on in another terminal)"
+            : result.outcome === "already_gone"
+              ? " (its session was gone already)"
+              : ""
+        }`,
+      );
       return c.json({
         ok: true,
         // Another view of the same tmux session is open: only this terminal
@@ -19488,9 +19542,7 @@ export function createWebApp(
       return result;
     };
 
-    const displayPath = scoped.relPath
-      ? `${scoped.root}/${scoped.relPath}`
-      : scoped.root;
+    const displayPath = pathInRoot(scoped.root, scoped.relPath);
     try {
       return c.json(
         await readDirectory(scoped.root, scoped.relPath, displayPath),
@@ -19504,7 +19556,7 @@ export function createWebApp(
         const fb = await resolveScopedFsPath(c, execCtx.ctx, fallbackPath);
         if (fb.ok) {
           fellBack = true;
-          const fbDisplay = fb.relPath ? `${fb.root}/${fb.relPath}` : fb.root;
+          const fbDisplay = pathInRoot(fb.root, fb.relPath);
           return c.json(await readDirectory(fb.root, fb.relPath, fbDisplay));
         }
       }
@@ -20019,7 +20071,7 @@ export function createWebApp(
         );
       }
       return c.json({
-        path: scoped.relPath ? `${scoped.root}/${scoped.relPath}` : scoped.root,
+        path: pathInRoot(scoped.root, scoped.relPath),
         content: data.toString("utf8"),
         mtimeMs: fileStat.mtimeMs,
         size: fileStat.size,
@@ -20061,9 +20113,7 @@ export function createWebApp(
     if (!scoped.ok)
       return c.json(scoped.body, { status: scoped.status as any });
     const fx = getFsExecutor(execCtx.ctx);
-    const displayPath = scoped.relPath
-      ? `${scoped.root}/${scoped.relPath}`
-      : scoped.root;
+    const displayPath = pathInRoot(scoped.root, scoped.relPath);
 
     try {
       // "Keep mine" after a save conflict (audit R6): the version on disk
@@ -20132,6 +20182,7 @@ export function createWebApp(
               error:
                 "The version on disk could not be moved to the Trash, so your version was not saved. Your text is still in the editor.",
               reason: "save_trash_failed",
+              ...trashErrorDetail(err),
             },
             409,
           );
@@ -20774,6 +20825,7 @@ export function createWebApp(
               {
                 error: `The old "${fileName}" could not be moved to the Trash, so nothing was replaced and nothing was uploaded.`,
                 reason: "upload_replace_not_trashed",
+                ...trashErrorDetail(err),
                 name: fileName,
               },
               409,
@@ -20850,7 +20902,7 @@ export function createWebApp(
         const savedRel = scoped.relPath
           ? `${scoped.relPath}/${savedName}`
           : savedName;
-        const destDisplay = `${scoped.root}/${savedRel}`;
+        const destDisplay = pathInRoot(scoped.root, savedRel);
         debug(`File uploaded: ${destDisplay}`);
 
         return c.json({
@@ -20892,9 +20944,7 @@ export function createWebApp(
     if (!scoped.ok)
       return c.json(scoped.body, { status: scoped.status as any });
     const fx = getFsExecutor(execCtx.ctx);
-    const dirDisplay = scoped.relPath
-      ? `${scoped.root}/${scoped.relPath}`
-      : scoped.root;
+    const dirDisplay = pathInRoot(scoped.root, scoped.relPath);
 
     const mkdirChange = await beginPanelChange(c, "file.mkdir", scoped.rootId, {
       brokered: fx.brokered,
@@ -20936,9 +20986,7 @@ export function createWebApp(
     // Security: never delete a root itself. The reconstructed abs path guards the
     // legacy realpath'd roots; brokered additionally can never target the root
     // (relPath === "" is refused by the helper) — belt and suspenders here.
-    const absPath = scoped.relPath
-      ? `${scoped.root}/${scoped.relPath}`
-      : scoped.root;
+    const absPath = pathInRoot(scoped.root, scoped.relPath);
     const protectedRoots = await getAllowedRealRoots();
     if (
       scoped.relPath === "" ||
@@ -20986,7 +21034,7 @@ export function createWebApp(
     } catch (err) {
       if (err instanceof FileTrashError)
         return c.json(
-          { error: err.message, reason: err.code },
+          { error: err.message, reason: err.code, ...trashErrorDetail(err) },
           err.code === "collision" || err.code === "not_moved" ? 409 : 403,
         );
       if (err instanceof FsExecError)
@@ -21045,7 +21093,7 @@ export function createWebApp(
       const withItem = failedItem ? { item: failedItem } : {};
       if (error instanceof FileTrashError)
         return c.json(
-          { error: error.message, reason: error.code, ...withItem },
+          { error: error.message, reason: error.code, ...trashErrorDetail(error), ...withItem },
           error.code === "not_found"
             ? 404
             : error.code === "binding_changed"
@@ -21573,9 +21621,40 @@ export function createWebApp(
       folder = folder.slice(0, folder.lastIndexOf("/"));
       const list = await gitShowAt(git, ref, folder);
       if (list.ok) return null;
-      if (!gitRevisionMissing(list.stderr)) return list;
+      if (!gitRevisionUnknown(list.stderr)) return list;
     }
     return null;
+  }
+
+  // For a revision that git does not know: whether it is the parent of a commit
+  // that is there and names it, and only the parent is not on the disk. That is
+  // the edge of a repository cloned with --depth, where git's own words are
+  // those of a first commit. The raw form prints the parents that the commit
+  // itself names; every other read follows the edge. The root helper takes no
+  // form of git log that tells them, so with per-user isolation it stays open.
+  async function gitHistoryEndsBefore(git: GitCwd, revision: string): Promise<boolean> {
+    const asked = /^(.+)([~^])(\d*)$/.exec(revision);
+    if (!asked || git.ctx.kind === "brokered") return false;
+    const [, from, sign] = asked;
+    const steps = asked[3] === "" ? 1 : Number(asked[3]);
+    if (steps < 1) return false;
+    const rawCommit = (commit: string) =>
+      runGit(
+        git,
+        ["log", "--no-walk", "--max-count=1", "--format=raw", commit, "--"],
+        undefined,
+        GIT_PROBE_ENV,
+      );
+    const child = await rawCommit(sign === "~" && steps > 1 ? `${from}~${steps - 1}` : from);
+    if (!child.ok) return false;
+    const parents = child.output
+      .split("\n\n", 1)[0]
+      .split("\n")
+      .filter((line) => line.startsWith("parent "));
+    const parent = parents[sign === "~" ? 0 : steps - 1]?.slice("parent ".length);
+    if (!parent) return false;
+    const there = await rawCommit(parent);
+    return !there.ok && gitFatalMessage(there.stderr).startsWith("fatal: bad object ");
   }
 
   // What a commit or the index (":0") holds at a path: a file's text or a
@@ -22915,13 +22994,8 @@ export function createWebApp(
     if (!g.ok) {
       return c.json(g.body, { status: g.status as any });
     }
-    // Same ref validation as /api/git/show: hex/HEAD/refname + optional ~N/^N,
-    // never a leading dash (argv-flag smuggling), passed argv-style (no shell).
-    if (
-      !commit ||
-      commit.startsWith("-") ||
-      !/^([a-f0-9]{4,40}|HEAD|[\w\-\/.]+)(~\d+|\^\d+)?$/i.test(commit)
-    ) {
+    // Same ref validation as /api/git/show.
+    if (!commit || !isSafeGitRevision(commit)) {
       return c.json({ error: "Invalid commit reference" }, 400);
     }
     // After the ref check, before the git call: it may outlast Bun's 10 s
@@ -23122,8 +23196,9 @@ export function createWebApp(
   // untracked: true means the untracked files at the paths and nothing else,
   // which is what the panel's Untracked rows ask for: a staged deletion and a
   // new file at its path are two rows with one path.
-  // `kept` in the answer: untracked folders of which something stayed
-  // (ignored files); they are not among the discarded ones. `staged`: files
+  // `kept` in the answer: untracked files that are still there and untracked
+  // folders of which something stayed (git clean leaves what is ignored by
+  // then); they are not among the discarded ones. `staged`: files
   // that were left because all their changes are staged.
   app.post("/api/git/discard", async (c) => {
     const body = await readJsonObjectBody(c.req);
@@ -23284,7 +23359,7 @@ export function createWebApp(
           );
         }
         // Looked at before the restore, so that a failure there can tell too.
-        kept = await foldersLeft(fx, g.git.root, g.git.reldir, folders);
+        kept = await untrackedLeft(fx, g.git.root, g.git.reldir, untracked);
       }
       const removed = untracked.filter((path) => !kept.includes(path));
       const done: string[] = [];
@@ -23442,12 +23517,8 @@ export function createWebApp(
     // and the ref is passed argv-style to `git show <ref>:<path>` — no shell).
     // Reject leading-dash refs so an option-shaped ref (e.g. "--stat", "-C")
     // can't be smuggled as a git argv flag even though the ref is spawned
-    // argv-style. `[\w\-\/.]+` permits an interior dash but never a leading one.
-    if (
-      !commit ||
-      commit.startsWith("-") ||
-      !/^([a-f0-9]{4,40}|HEAD|[\w\-\/.]+)(~\d+|\^\d+)?$/i.test(commit)
-    ) {
+    // argv-style. A range is no commit (isSafeGitRevision).
+    if (!commit || !isSafeGitRevision(commit)) {
       return c.json({ error: "Invalid commit reference" }, 400);
     }
 
@@ -23487,7 +23558,7 @@ export function createWebApp(
 
       if (!ok) {
         let failed = { code: exitCode, stderr };
-        if (gitRevisionMissing(stderr)) {
+        if (gitRevisionUnknown(stderr)) {
           // The file or the commit is not there. It is the file when git can
           // read the commit, its list of files and those of the folders on the
           // way; the index (":0") has no commit that could be missing.
@@ -23498,6 +23569,12 @@ export function createWebApp(
           }
           if (!unreadable) {
             return c.json({ error: "File not found at commit" }, 404);
+          }
+          if (
+            gitRevisionUnknown(unreadable.stderr) &&
+            (await gitHistoryEndsBefore(g.git, ref))
+          ) {
+            return c.json({ error: "Git show failed", message: GIT_HISTORY_ENDS_MESSAGE }, 409);
           }
           failed = unreadable;
         }

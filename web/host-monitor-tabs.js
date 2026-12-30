@@ -1,5 +1,6 @@
-// The Monitor's six tabs and its line on top (design:
-// docs/plans/2026-12-24-host-monitor-tabs-design.md) as data: which tabs there are, on
+// The Monitor's three tabs and its line on top (designs:
+// docs/plans/2026-12-24-host-monitor-tabs-design.md and
+// docs/plans/2026-12-29-host-monitor-one-screen-design.md) as data: which tabs there are, on
 // which one a part lives, what each asks the server for, and the words of the line.
 // Pure; web/host-monitor-view.js draws it. The answers it reads are those of
 // web/host-monitor-data.js, whose rules and texts it uses.
@@ -16,11 +17,8 @@
 
   const TABS = [
     { id: "overview", label: "Overview" },
-    { id: "measuring", label: "Measuring" },
-    { id: "services", label: "Services" },
-    { id: "cards", label: "Cards" },
+    { id: "runs", label: "Runs" },
     { id: "server", label: "Server" },
-    { id: "events", label: "Events" },
   ];
 
   const cardsOf = (summary) => (Array.isArray(summary?.gpus) ? summary.gpus : []);
@@ -28,22 +26,17 @@
   // The ids that are offered. tellsRuns: whether this server answers for its runs.
   // Before the first summary nothing is known, so every tab is offered.
   function tabsFor(summary, { tellsRuns = false } = {}) {
-    const offered = {
-      measuring: () => tellsRuns,
-      services: () => [summary.holders, summary.engines, summary.services].some((told) => told !== undefined),
-      cards: () => cardsOf(summary).length > 0 || summary.provider !== "none",
-    };
-    return TABS.map(({ id }) => id).filter((id) => !summary || (offered[id]?.() ?? true));
+    return TABS.map(({ id }) => id).filter((id) => !summary || id !== "runs" || tellsRuns);
   }
 
-  // The parts that are none of the cards' and the server's panels, and the two panels
-  // that stand on another tab than their series says.
+  // The parts that are none of the cards' and the server's panels, and the panels that
+  // stand on another tab than their series says.
   const TAB_OF_PART = new Map([
-    [data.CARDS_PLACE, "cards"],
-    [data.HOLDERS_PLACE, "services"],
-    [data.SERVICES_PLACE, "services"],
+    [data.CARDS_PLACE, "overview"],
+    [data.HOLDERS_PLACE, "server"],
+    [data.SERVICES_PLACE, "overview"],
     [data.HEALTH_SERIES, "server"],
-    [data.ENGINE_PANEL.series, "services"],
+    [data.ENGINE_PANEL.series, "overview"],
     [data.ENERGY_PANEL.series, "server"],
   ]);
 
@@ -52,25 +45,34 @@
     if (TAB_OF_PART.has(place)) return TAB_OF_PART.get(place);
     const panel = data.panelForSeries(place);
     if (!panel) return null;
-    return data.isCardPanel(panel) ? "cards" : "server";
+    return data.isCardPanel(panel) ? "overview" : "server";
   }
 
-  // Beside the summary, which every tab asks for.
+  // Beside the summary, which every tab asks for. Server asks for the services too: their
+  // names stand beside the processes on the cards. The events are asked for by their detail.
   const ASKS = new Map([
-    ["overview", ["runs"]],
-    ["measuring", ["runs"]],
-    ["services", ["history", "runs", "services"]],
-    ["cards", ["history", "runs"]],
-    ["server", ["history", "runs", "energy"]],
-    ["events", ["events"]],
+    ["overview", ["history", "runs", "services"]],
+    ["runs", ["runs"]],
+    ["server", ["history", "runs", "energy", "services"]],
   ]);
 
   function asksOf(tab) {
     const asks = (what) => (ASKS.get(tab) ?? []).includes(what);
-    return { history: asks("history"), runs: asks("runs"), events: asks("events"), energy: asks("energy"), services: asks("services") };
+    return { history: asks("history"), runs: asks("runs"), energy: asks("energy"), services: asks("services") };
   }
 
-  // What the tile of a card in the reading says of who holds it (holderLine).
+  // The tabs beside which a detail of each kind stays open when the tab changes
+  // (web/host-monitor-view.js): a service only beside the list that it is in.
+  const EVERY_TAB = TABS.map(({ id }) => id);
+  const DETAIL_TABS = new Map([
+    ["run", EVERY_TAB],
+    ["card", EVERY_TAB],
+    ["events", EVERY_TAB],
+    ["service", ["overview"]],
+  ]);
+  const keepsDetail = (tab, kind) => (DETAIL_TABS.get(kind) ?? []).includes(tab);
+
+  // What is said of who holds a card of the reading (holderLine).
   function cardLine(summary, { index, memoryUsedBytes, utilPercent, powerW }, { missedPolls = 0 } = {}) {
     const unheld = data.unheldState(summary, index, { missedPolls });
     return data.holderLine(summary.holders, index, { memoryUsedBytes, utilPercent, powerW, unheld });
@@ -86,13 +88,13 @@
     return !OLD_STATES.includes(data.stateLine(summary, { missedPolls }).kind);
   }
 
-  // Who has the cards, and the tab that has more of it; null: there is nothing to say it
-  // of, or the server does not tell. A card counts as held when a listed holder has it.
+  // Who has the cards; null: there is nothing to say it of, or the server does not tell. A
+  // card counts as held when a listed holder has it.
   function cardsPart(summary, { missedPolls = 0 } = {}) {
     const gpus = cardsOf(summary);
     if (gpus.length === 0 || summary.holders === undefined) return null;
     if (!knowsHolders(summary, { missedPolls })) {
-      return { text: "Who has the cards is not known", title: "", tab: "services" };
+      return { text: "Which cards are in use is not known", title: "" };
     }
     // In the order of their first card, whatever the order of the answer.
     const holders = data.holderRows(summary.holders).map(({ id, cards }) => {
@@ -111,12 +113,12 @@
     const unlisted = gpus.filter((gpu) => !held.has(gpu.index) && cardLine(summary, gpu, { missedPolls }).text !== "Free").length;
     if (held.size === 0) {
       const text = unlisted === 0 ? "Cards free" : `${unlisted} of ${gpus.length} cards in use, no process listed`;
-      return { text, title, tab: "cards" };
+      return { text, title };
     }
     const most = holders.reduce((first, holder) => (holder.held.length > first.held.length ? holder : first));
     const more = holders.length > 1 ? ` +${holders.length - 1}` : "";
-    const rest = unlisted > 0 ? ` · ${unlisted} with no process listed` : "";
-    return { text: `${held.size} of ${gpus.length} cards held: ${most.short}${more}${rest}`, title, tab: "services" };
+    const rest = unlisted > 0 ? ` · ${unlisted} more with no process listed` : "";
+    return { text: `${held.size} of ${gpus.length} cards in use: ${most.short}${more}${rest}`, title };
   }
 
   // The first thing that needs a look, the place it leads to, and how many more there
@@ -129,7 +131,18 @@
     return { clear: false, text: first.text, panel: first.panel ?? null, more: others.length };
   }
 
-  const HostMonitorTabs = { TABS, asksOf, cardLine, cardsPart, knowsHolders, lookPart, tabOf, tabsFor };
+  // How many of the services that the host defines are ready, which is more than that they
+  // run: the summary counts those whose model is loaded. null: the server tells of none. As
+  // everywhere, an answer that the page could not renew is not of now.
+  function servicesPart(summary, { missedPolls = 0 } = {}) {
+    if (!summary?.services) return null;
+    const { defined, ready } = summary.services;
+    const answers = data.stateLine({ enabled: true, provider: "none" }, { missedPolls }).kind === "none";
+    if (!answers || data.known(defined) === null || data.known(ready) === null) return { text: "Services: not known now" };
+    return { text: defined === 0 ? "Services: none defined" : `Services: ${ready} of ${defined} ready` };
+  }
+
+  const HostMonitorTabs = { TABS, asksOf, cardLine, cardsPart, keepsDetail, knowsHolders, lookPart, servicesPart, tabOf, tabsFor };
 
   if (typeof window !== "undefined") {
     window.HostMonitorTabs = HostMonitorTabs;

@@ -1,5 +1,5 @@
 // The Monitor's part "Reserved": who has reserved the cards, first on Overview and first on
-// Measuring. What it says comes from web/host-monitor-slot.js.
+// Runs. What it says comes from web/host-monitor-slot.js.
 // A part of web/host-monitor-view.js, which joins it with the others.
 
 // Wrapped so its helpers never leak into (or clash with) the other classic
@@ -31,7 +31,8 @@
     function drawReserved() {
       const told = slot.slotWords(view.summary, { missedPolls: view.missed });
       for (const { el, words } of view.ui.reserved.values()) {
-        el.hidden = told === null;
+        // An enlarged chart has the room for itself.
+        el.hidden = told === null || view.enlarged !== null;
         if (told === null) continue;
         for (const name of WORDS) {
           write(words[name], told[name]);

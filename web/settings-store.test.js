@@ -888,6 +888,140 @@ test("a turned-off account: a first load without an answer is not tried again, a
   }
 });
 
+// Requests that never end. fetchImpl behaves as the browser's fetch: it gives
+// up when its signal does. `hang`: "answer" (none comes) or "body" (its text
+// never ends). passLimit() lets the time limit of every open request pass.
+function hangingServer() {
+  const server = { hang: null, asked: [], limits: [], settings: {} };
+  server.fetchImpl = async (_url, options = {}) => {
+    const method = options.method || "GET";
+    server.asked.push(method);
+    const never = () =>
+      new Promise((_resolve, reject) =>
+        options.signal?.addEventListener("abort", () => reject(options.signal.reason)),
+      );
+    if (server.hang === "answer") return never();
+    if (server.hang === "body") return { ok: true, status: 200, json: never };
+    if (method === "PUT") Object.assign(server.settings, JSON.parse(options.body).settings);
+    return jsonResponse({ settings: { ...server.settings }, owner: "o1", versions: {} });
+  };
+  server.passLimit = () => {
+    for (const { controller } of server.limits.splice(0))
+      controller.abort(new DOMException("too late", "TimeoutError"));
+  };
+  return server;
+}
+
+// Runs with a stand-in for AbortSignal.timeout, so that no test waits.
+async function withRequestLimits(server, run) {
+  const real = AbortSignal.timeout;
+  AbortSignal.timeout = (ms) => {
+    const controller = new AbortController();
+    server.limits.push({ ms, controller });
+    return controller.signal;
+  };
+  try {
+    await run();
+  } finally {
+    AbortSignal.timeout = real;
+  }
+}
+const within = (promise) => Promise.race([promise, Bun.sleep(500).then(() => "still waiting")]);
+
+test("a save that gets no answer ends after 20 s as one that failed on the network, and the later ones go out", async () => {
+  const server = hangingServer();
+  await withRequestLimits(server, async () => {
+    const store = createSettingsStore({
+      fetchImpl: server.fetchImpl,
+      storage: createFakeStorage(),
+      scheduler: createFakeScheduler(),
+    });
+    await store.load();
+    server.limits.length = 0;
+    server.hang = "answer";
+    store.set("dock.height", 40);
+    const first = store.flush().then(() => "saved", () => "failed");
+    store.set("dock.enabled", true);
+    const second = store.flush().then(() => "saved", () => "failed");
+    await Bun.sleep(0);
+    expect(server.limits.map(({ ms }) => ms)).toEqual([20000]);
+    server.hang = null;
+    server.passLimit();
+    expect([await within(first), await within(second)]).toEqual(["failed", "saved"]);
+    expect(server.settings).toEqual({ "dock.height": 40, "dock.enabled": true });
+    // The read in front of a list change, whose answer begins and never ends.
+    const add = (list) => [...(list || []), { name: "a", command: "x" }];
+    store.setRebased(LIST, add([]), add);
+    server.asked.length = 0;
+    server.hang = "body";
+    const read = store.flush().then(() => "saved", () => "failed");
+    await Bun.sleep(0);
+    server.hang = null;
+    server.passLimit();
+    expect(await within(read)).toBe("failed");
+    expect(server.asked).toEqual(["GET"]);
+    await store.flush();
+    expect(server.settings[LIST]).toEqual([{ name: "a", command: "x" }]);
+  });
+});
+
+test("a first load that gets no answer ends after 20 s: the browser's copy is shown and the load is tried again", async () => {
+  for (const hang of ["answer", "body"]) {
+    const server = hangingServer();
+    await withRequestLimits(server, async () => {
+      const storage = createFakeStorage();
+      storage.setItem("deckterm.settings.cache.v1", JSON.stringify({ "dock.height": 30, "deckterm.copyOwner": "o1" }));
+      const waits = [];
+      const store = createSettingsStore({
+        fetchImpl: server.fetchImpl,
+        storage,
+        scheduler: { schedule: (_fn, ms) => waits.push(ms), cancel() {} },
+      });
+      server.hang = hang;
+      const load = store.load().then(() => "ended");
+      await Bun.sleep(0);
+      expect(server.limits.map(({ ms }) => ms)).toEqual([20000]);
+      server.passLimit();
+      expect([hang, await within(load)]).toEqual([hang, "ended"]);
+      expect([store.get("dock.height"), store.owner, waits]).toEqual([30, null, [5000]]);
+    });
+  }
+});
+
+test("a refused first load, then reidentify: no save goes out before its own answer names the owner", async () => {
+  const asked = [];
+  const held = [];
+  let refuse = true;
+  const store = createSettingsStore({
+    fetchImpl: async (_url, options = {}) => {
+      asked.push(options.method || "GET");
+      if (refuse) return jsonResponse({}, 403);
+      if (options.method !== "PUT") await new Promise((resolve) => held.push(resolve));
+      return jsonResponse({ settings: {}, owner: "o1", versions: {} });
+    },
+    storage: createFakeStorage(),
+    scheduler: createFakeScheduler(),
+  });
+  await store.load();
+  refuse = false;
+  asked.length = 0;
+  const again = store.reidentify();
+  await Bun.sleep(0);
+  store.set("dock.height", 40);
+  const flush = store.flush().catch(() => {});
+  await Bun.sleep(0);
+  // The flush only reads: whose settings these are is not known yet.
+  expect([asked, store.owner]).toEqual([["GET", "GET"], null]);
+  for (const answer of held) answer();
+  await flush;
+  expect(await again).toBe(true);
+  // Made before the owner was named: dropped, not sent.
+  expect(asked).toEqual(["GET", "GET"]);
+  store.set("dock.height", 50);
+  await store.flush();
+  expect(asked).toEqual(["GET", "GET", "PUT"]);
+});
+
 // A first load without an answer. The browser's copy is shown meanwhile, and
 // it may be another person's: it carries the owner tag of the person it was
 // made for, nothing is written before an answer names who is signed in, and
@@ -1232,7 +1366,7 @@ test("a refused read in front of a write sends nothing and keeps the change", as
 test("restoring the editor tabs writes nothing, also when no tab could be opened again", async () => {
   const EditorTabs = require("./editor-tabs.js");
   const { page, sets } = await editorTabsPage(EditorTabs, { "layout.editorTabs": ANN_TABS });
-  page.canReopenTab = async () => false; // the server does not answer
+  page.canReopenTab = async () => false; // the server refuses every one
   await page.restoreEditorTabs();
   expect(page.editorTabs.model.state.tabs).toEqual([]);
   page.canReopenTab = async () => true;

@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import FeatureGuide from "./feature-guide";
 import PaletteProviders from "./palette-providers";
 import HostMonitor, { createChipLinks, createHostMonitorStrip, createSummaryPoll } from "./host-monitor";
+import HostMonitorData from "./host-monitor-data";
 import HostMonitorDetail from "./host-monitor-detail";
 import HostMonitorTabs from "./host-monitor-tabs";
 import NavigationSurface from "./navigation-surface";
@@ -714,9 +715,9 @@ describe("the sign that something needs a look", () => {
     const { onGroup, onChip, tick, changes, root } = await start([watching(0), watching(1), watching(2), watching(0)]);
     expect(root.find("host-look-sign")).toEqual([]);
     await tick();
-    expect(onGroup()).toEqual(["1 thing needs a look"]);
+    expect(onGroup()).toEqual(["1 alert"]);
     await tick();
-    expect(onGroup()).toEqual(["2 things need a look"]);
+    expect(onGroup()).toEqual(["2 alerts"]);
     expect(root.find("host-look-sign")).toHaveLength(1);
     expect(root.find("host-look-sign")[0].attributes.role).toBe("img");
     await tick();
@@ -744,19 +745,19 @@ describe("the sign that something needs a look", () => {
     for (const [place, words] of ["when the host paused", "when reading paused", "when reading paused"].entries()) {
       const held = { quiet: true, quietState: "on", paused: HELD_BY[place] };
       const { onGroup, tick, root } = await start([watching(1, held), watching(2, held), watching(0, held), watching(0, { ...held, watch: null }), watching(1)]);
-      expect(onGroup()).toEqual([`1 thing needed a look ${words}`]);
-      expect(root.find("host-look-sign")[0].title).toBe(`1 thing needed a look ${words}`);
+      expect(onGroup()).toEqual([`1 alert ${words}`]);
+      expect(root.find("host-look-sign")[0].title).toBe(`1 alert ${words}`);
       await tick();
-      expect(onGroup()).toEqual([`2 things needed a look ${words}`]);
-      await tick();
-      expect(onGroup()).toEqual([]);
+      expect(onGroup()).toEqual([`2 alerts ${words}`]);
       await tick();
       expect(onGroup()).toEqual([]);
       await tick();
-      expect(onGroup()).toEqual(["1 thing needs a look"]);
+      expect(onGroup()).toEqual([]);
+      await tick();
+      expect(onGroup()).toEqual(["1 alert"]);
       // On the chip too, where there is no group.
       const chip = await start([watching(1, { ...alone, ...held })]);
-      expect(chip.onChip()).toEqual([`1 thing needed a look ${words}`]);
+      expect(chip.onChip()).toEqual([`1 alert ${words}`]);
     }
   });
 
@@ -764,7 +765,7 @@ describe("the sign that something needs a look", () => {
     const { state, root, chip, told, onGroup, onChip, tick } = await start([watching(0, alone), watching(1, alone), watching(0, alone)]);
     expect([root.hidden, told, onChip()]).toEqual([true, [true], []]);
     await tick();
-    expect([onGroup(), onChip()]).toEqual([[], ["1 thing needs a look"]]);
+    expect([onGroup(), onChip()]).toEqual([[], ["1 alert"]]);
     expect(chip.attributes["aria-describedby"]).toBe(chip.find("host-look-sign")[0].id);
     await tick();
     expect(onChip()).toEqual([]);
@@ -1299,7 +1300,8 @@ describe("the strip on a page", () => {
 });
 
 // The address and the history of one browser tab, as far as the page uses them. back()
-// is only noted: a browser goes later, and tells the page then; here that is go().
+// and go() of its history are only noted: a browser goes later, and tells the page then; here
+// that is go() of the browser.
 function fakeBrowser(url, state = null) {
   const entries = [{ url, state }];
   const browser = { entries, at: 0, calls: [], listeners: {}, refuses: false };
@@ -1335,6 +1337,7 @@ function fakeBrowser(url, state = null) {
       entries[browser.at] = entry;
     }),
     back: () => browser.calls.push(["back"]),
+    go: (steps) => browser.calls.push(["go", steps]),
   };
   browser.go = (steps) => {
     browser.at += steps;
@@ -1430,6 +1433,7 @@ describe("the Monitor's window and sheet", () => {
           "closeMonitorPanel",
           "writeMonitorAddress",
           "monitorPlaceFor",
+          "monitorSteps",
           "leaveMonitorDetail",
           "followMonitorAddress",
           "openMonitorFromAddress",
@@ -1589,11 +1593,11 @@ describe("the Monitor's window and sheet", () => {
 
   describe("its address", () => {
     const REF = "3f9a0c51d2e7";
-    const place = (overrides = {}) => ({ tab: "overview", detail: null, rangeS: 900, mode: "cards", ...overrides });
-    const aRun = place({ tab: "measuring", detail: { kind: "run", ref: REF }, rangeS: 3600 });
-    const RUN_URL = `/?monitor=run&run=${REF}&from=measuring&range=3600`;
-    const aCard = place({ tab: "measuring", detail: { kind: "card", index: 2 }, rangeS: 3600 });
-    const CARD_URL = "/?monitor=card&card=2&from=measuring&range=3600";
+    const place = (overrides = {}) => ({ tab: "overview", detail: null, rangeS: 21_600, mode: "summary", figure: "power", ...overrides });
+    const aRun = place({ tab: "runs", detail: { kind: "run", ref: REF }, rangeS: 3600 });
+    const RUN_URL = `/?monitor=run&run=${REF}&from=runs&range=3600`;
+    const aCard = place({ tab: "runs", detail: { kind: "card", index: 2 }, rangeS: 3600 });
+    const CARD_URL = "/?monitor=card&card=2&from=runs&range=3600";
     const isOpen = ({ panel }) => !panel.classList.contains("hidden");
 
     // A page that listens, with the Monitor closed.
@@ -1625,8 +1629,8 @@ describe("the Monitor's window and sheet", () => {
       await manager.openMonitorPanel();
       expect(browser.calls).toEqual([["replace", "/?debug=1&monitor=overview#top"]]);
       expect(page.openedAt).toBeUndefined();
-      await manager.openMonitorPanel({ series: "gpus.temp" });
-      expect(browser.calls.at(-1)).toEqual(["replace", "/?debug=1&monitor=cards#top"]);
+      await manager.openMonitorPanel({ series: "host.cpu" });
+      expect(browser.calls.at(-1)).toEqual(["replace", "/?debug=1&monitor=server#top"]);
       // Pressed again it changes nothing.
       await manager.openMonitorPanel();
       expect(browser.calls.length).toBe(2);
@@ -1634,14 +1638,14 @@ describe("the Monitor's window and sheet", () => {
       expect(browser.calls.at(-1)).toEqual(["replace", "/?debug=1#top"]);
       // The view shows the tab it had, and so says the address.
       await manager.openMonitorPanel();
-      expect(browser.calls.at(-1)).toEqual(["replace", "/?debug=1&monitor=cards#top"]);
+      expect(browser.calls.at(-1)).toEqual(["replace", "/?debug=1&monitor=server#top"]);
       expect(browser.entries.length).toBe(1);
     });
 
     test("a change in the view replaces the entry and keeps its state; a detail adds one that says so", async () => {
       const { page, browser } = await openPage("/?debug=1", { state: { other: 1 } });
-      page.options.onPlace(place({ tab: "measuring", rangeS: 3600, mode: "summary" }), { added: false });
-      expect(browser.calls).toEqual([["replace", "/?debug=1&monitor=measuring&range=3600&cards=summary"]]);
+      page.options.onPlace(place({ tab: "runs", rangeS: 3600, mode: "cards", figure: "all" }), { added: false });
+      expect(browser.calls).toEqual([["replace", "/?debug=1&monitor=runs&range=3600&cards=each&figure=all"]]);
       expect(browser.history.state).toEqual({ other: 1 });
       page.options.onPlace(aRun, { added: true });
       expect(browser.calls.at(-1)).toEqual(["add", `/?debug=1&${RUN_URL.slice(2)}`]);
@@ -1669,7 +1673,7 @@ describe("the Monitor's window and sheet", () => {
 
     test("Back in a detail goes one step in the browser, once, and the view follows it", async () => {
       const { log, page, browser } = await openPage();
-      page.options.onPlace(place({ tab: "measuring", rangeS: 3600 }), { added: false });
+      page.options.onPlace(place({ tab: "runs", rangeS: 3600 }), { added: false });
       page.options.onPlace(aRun, { added: true });
       page.options.onPlace(aCard, { added: true });
       browser.calls.length = 0;
@@ -1683,12 +1687,60 @@ describe("the Monitor's window and sheet", () => {
       page.options.onBack();
       expect(browser.calls).toEqual([["back"], ["back"]]);
       browser.go(-1);
-      expect(log.at(-1)).toEqual(["view goes to", place({ tab: "measuring", rangeS: 3600 })]);
+      expect(log.at(-1)).toEqual(["view goes to", place({ tab: "runs", rangeS: 3600 })]);
       browser.go(1);
       expect(log.at(-1)).toEqual(["view goes to", aRun]);
       // Nothing was written on the way.
       expect(browser.calls).toEqual([["back"], ["back"]]);
-      expect(browser.entries.map(({ url }) => url)).toEqual(["/?monitor=measuring&range=3600", RUN_URL, CARD_URL]);
+      expect(browser.entries.map(({ url }) => url)).toEqual(["/?monitor=runs&range=3600", RUN_URL, CARD_URL]);
+    });
+
+    test("\"Close\" leaves every detail in one step, and the entry it ends on says what is shown", async () => {
+      const { log, page, browser } = await openPage();
+      page.options.onPlace(aRun, { added: true });
+      page.options.onPlace(aCard, { added: true });
+      expect(browser.entries.map(({ state }) => state)).toEqual([null, { monitorAdded: true }, { monitorAdded: true, monitorSteps: 2 }]);
+      // Beside the detail the tab and the range could be changed.
+      page.options.onPlace({ ...aCard, tab: "server", rangeS: 86_400 }, { added: false });
+      browser.calls.length = 0;
+      page.options.onBack({ closes: true, keeps: true });
+      page.options.onBack({ closes: true, keeps: true });
+      expect([browser.calls, log]).toEqual([[["go", -2]], []]);
+      browser.go(-2);
+      expect(log).toEqual([["view goes to", place({ tab: "server", rangeS: 86_400 })]]);
+      expect(browser.calls.slice(1)).toEqual([["replace", "/?monitor=server&range=86400"]]);
+      expect([browser.at, browser.entries.length]).toEqual([0, 3]);
+      // Going forward and back in the browser itself follows the entries as they are.
+      browser.go(1);
+      expect(log.at(-1)).toEqual(["view goes to", aRun]);
+      browser.go(-1);
+      expect(log.at(-1)).toEqual(["view goes to", place({ tab: "server", rangeS: 86_400 })]);
+      expect(browser.calls).toHaveLength(2);
+    });
+
+    test("one step back to the detail before keeps the tab and the range of now as well", async () => {
+      const { log, page, browser } = await openPage();
+      page.options.onPlace(aRun, { added: true });
+      page.options.onPlace(aCard, { added: true });
+      page.options.onPlace({ ...aCard, rangeS: 86_400 }, { added: false });
+      browser.calls.length = 0;
+      page.options.onBack({ closes: false, keeps: true });
+      expect(browser.calls).toEqual([["back"]]);
+      browser.go(-1);
+      expect(log).toEqual([["view goes to", { ...aRun, rangeS: 86_400 }]]);
+      expect(browser.location.search).toContain("range=86400");
+      expect(browser.history.state).toEqual({ monitorAdded: true });
+    });
+
+    test("\"Close\" in a detail behind which there is only one from outside shows the tab, in the same entry", async () => {
+      const { log, page, browser } = await start(RUN_URL);
+      page.options.onPlace(aCard, { added: true });
+      expect(browser.history.state).toEqual({ monitorAdded: true, monitorSteps: 0 });
+      log.length = 0;
+      browser.calls.length = 0;
+      page.options.onBack({ closes: true, keeps: true });
+      expect(browser.calls).toEqual([["replace", "/?monitor=runs&range=3600"]]);
+      expect(log).toEqual([["view goes to", place({ tab: "runs", rangeS: 3600 })]]);
     });
 
     test("Back in a detail that was opened from outside shows the tab under it", async () => {
@@ -1696,8 +1748,8 @@ describe("the Monitor's window and sheet", () => {
       expect(page.openedAt).toEqual(aRun);
       log.length = 0;
       page.options.onBack();
-      expect(browser.calls).toEqual([["replace", "/?monitor=measuring&range=3600"]]);
-      expect(log).toEqual([["view goes to", place({ tab: "measuring", rangeS: 3600 })]]);
+      expect(browser.calls).toEqual([["replace", "/?monitor=runs&range=3600"]]);
+      expect(log).toEqual([["view goes to", place({ tab: "runs", rangeS: 3600 })]]);
     });
 
     test("an entry that the page added is known as its own after a reload too", async () => {
@@ -1738,23 +1790,29 @@ describe("the Monitor's window and sheet", () => {
     test("a refused change of the current entry moves nothing", async () => {
       const { log, page, browser } = await openPage("/?monitor=overview");
       browser.refuses = true;
-      page.options.onPlace(place({ tab: "events" }), { added: false });
+      page.options.onPlace(place({ tab: "runs" }), { added: false });
       expect([log, browser.calls, browser.location.search]).toEqual([[], [], "?monitor=overview"]);
     });
 
     test("where the view cannot show a place as it is named, the one it shows has the last word", async () => {
-      const h = pageAt("/?monitor=cards&cards=7");
+      const h = pageAt("/?monitor=overview&cards=7");
+      let shown = place();
       const { createHostMonitorView } = h.page.window.HostMonitorView;
       h.page.window.HostMonitorView.createHostMonitorView = (options) => ({
         ...createHostMonitorView(options),
-        open: () => options.onPlace(place({ tab: "cards" }), { added: false }),
+        open: () => options.onPlace(shown, { added: false }),
       });
       await h.manager.openMonitorFromAddress();
-      expect(h.browser.calls).toEqual([["replace", "/?monitor=cards"]]);
-      expect(h.manager.monitorPlace).toEqual(place({ tab: "cards" }));
+      expect(h.browser.calls).toEqual([["replace", "/?monitor=overview"]]);
+      expect(h.manager.monitorPlace).toEqual(place());
       // A figure of the toolbar whose tab is not there.
       await h.manager.openMonitorPanel({ series: "host.cpu" });
-      expect(h.browser.location.search).toBe("?monitor=cards");
+      expect(h.browser.location.search).toBe("?monitor=overview");
+      // One of the cards: only the view knows which of their charts it leads to.
+      shown = place({ figure: "temperature" });
+      await h.manager.openMonitorPanel({ series: "gpus.temp" });
+      expect(h.browser.location.search).toBe("?monitor=overview&figure=temperature");
+      expect(h.manager.monitorPlace).toEqual(shown);
       expect([h.browser.entries.length, h.log.filter(Array.isArray)]).toEqual([1, []]);
     });
 
@@ -1765,9 +1823,9 @@ describe("the Monitor's window and sheet", () => {
       h.page.options.onPlace(aRun, { added: false });
       h.browser.calls.length = 0;
       h.browser.go(-1);
-      expect(h.log).toEqual([["view goes to", place({ tab: "measuring", rangeS: 3600 })]]);
+      expect(h.log).toEqual([["view goes to", place({ tab: "runs", rangeS: 3600 })]]);
       // In the same entry: a reload opens the Monitor there again.
-      expect(h.browser.calls).toEqual([["replace", "/?debug=1&monitor=measuring&range=3600"]]);
+      expect(h.browser.calls).toEqual([["replace", "/?debug=1&monitor=runs&range=3600"]]);
       expect([h.browser.at, h.browser.entries.length, h.browser.history.state]).toEqual([0, 2, null]);
       expect(isOpen(h)).toBe(true);
     });
@@ -1824,9 +1882,28 @@ describe("the Monitor's window and sheet", () => {
       const unknown = await start("/?monitor=nowhere");
       expect(unknown.page.openedAt).toEqual(place());
       expect(unknown.browser.location.search).toBe("?monitor=overview");
-      const malformed = await start("/?monitor=run&run=../x&from=events");
-      expect(malformed.page.openedAt).toEqual(place({ tab: "events" }));
-      expect(malformed.browser.location.search).toBe("?monitor=events");
+      const malformed = await start("/?monitor=run&run=../x&from=server");
+      expect(malformed.page.openedAt).toEqual(place({ tab: "server" }));
+      expect(malformed.browser.location.search).toBe("?monitor=server");
+    });
+
+    test("an address of before opens where its tab went, and is written anew in the same entry", async () => {
+      const each = { mode: "cards", figure: "all" };
+      const cases = [
+        ["measuring&range=3600", place({ tab: "runs", rangeS: 3600 }), "runs&range=3600"],
+        ["cards", place(each), "overview&cards=each&figure=all"],
+        ["cards&cards=2", place({ ...each, mode: 2 }), "overview&cards=2&figure=all"],
+        // Which part of the tab is meant only the view has to know.
+        ["services", place({ part: HostMonitorData.SERVICES_PLACE }), "overview"],
+        ["events", place({ detail: { kind: "events" } }), "events&from=overview"],
+        ["card&card=2&from=cards", place({ ...each, detail: { kind: "card", index: 2 } }), "card&card=2&from=overview&cards=each&figure=all"],
+      ];
+      for (const [old, shown, now] of cases) {
+        const h = await start(`/?debug=1&monitor=${old}`);
+        expect([old, h.page.openedAt]).toEqual([old, shown]);
+        expect([old, h.browser.location.search]).toEqual([old, `?debug=1&monitor=${now}`]);
+        expect([old, h.browser.entries.length]).toEqual([old, 1]);
+      }
     });
 
     test("a session in the address wins on a phone; a desktop follows both", async () => {
@@ -1837,8 +1914,8 @@ describe("the Monitor's window and sheet", () => {
       const desktop = await start("/?session=abc&monitor=events&debug=1");
       expect(desktop.log.slice(0, 2)).toEqual(["session abc", "view made"]);
       expect(isOpen(desktop)).toBe(true);
-      expect(desktop.page.openedAt).toEqual(place({ tab: "events" }));
-      expect(desktop.browser.location.search).toBe("?debug=1&monitor=events");
+      expect(desktop.page.openedAt).toEqual(place({ detail: { kind: "events" } }));
+      expect(desktop.browser.location.search).toBe("?debug=1&monitor=events&from=overview");
       // Without a session a phone follows the address too.
       expect(isOpen(await start("/?monitor=events", { windowed: false }))).toBe(true);
     });

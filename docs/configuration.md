@@ -19,8 +19,8 @@ form; switches take only `1` or `0`. The bounds are in
 | `PORT` | `4174` | HTTP port. The installer picks the first free port from 4173. |
 | `HOST` | `127.0.0.1` | Bind address. Any address that is not loopback needs `TRUSTED_ORIGINS`. |
 | `DECKTERM_STATE_DIR` | `~/.deckterm` of the service account | The state folder: database, setup token file, `runtime.json`, tmux sockets and transcripts, backups, task workspaces. The Files and search panels do not open it, and do not rename, move or delete a folder that holds it. Where it lies inside a git repository (a home folder kept in git), the Git panel works in that repository only while the repository ignores the folder (a line such as `/.deckterm/` in its `.gitignore`) and keeps none of its files. |
-| `ALLOWED_FILE_ROOTS` | the service account's home folder | Folders, separated by commas, that the Files, Git and search panels may use. |
-| `DECKTERM_ALLOW_ROOT_FILESYSTEM` | unset | `1` allows `/` itself in `ALLOWED_FILE_ROOTS`; otherwise it is refused. |
+| `ALLOWED_FILE_ROOTS` | the service account's home folder | Folders, separated by commas, that the Files, Git and search panels and new terminals may use. A folder that is not there is left out. When none of them is there, every path is refused; the home folder stands in only for a setting that is empty or not there. |
+| `DECKTERM_ALLOW_ROOT_FILESYSTEM` | unset | `1` allows `/` itself in `ALLOWED_FILE_ROOTS`; otherwise it is refused. `/` means every folder, but for DeckTerm's own state folder and the Trash. The Trash has no place in `/`, so what needs it (delete, replace in files, an upload over a file) works only in folders that the setting names beside `/`. |
 | `TMUX_BACKEND` | unset (off) | `1` keeps every terminal in tmux, so sessions survive reconnects and restarts. The installer sets `1`. |
 | `TMUX_SESSION_NAMESPACE` | `p<PORT>` | Name part of DeckTerm's tmux socket and sessions; two instances must differ. Sessions are found by this name: end them before changing it or `PORT`. |
 | `TMUX_REQUIRE_EXTERNAL_SERVER` | unset | `1`: never start the tmux server from the service; it must come from the optional tmux unit (`deploy/README.md`). |
@@ -153,10 +153,11 @@ reader too. The state file is a help for waiting and no proof: check from outsid
 read in the time of the measurement tells `GET /api/host/reads?fromS=…&toS=…`.
 
 Those who may read the monitor also get the **Monitor** (More menu, command palette, or a click on a GPU figure or on
-the CPU, RAM or Disk chip): one tile per card and charts of the recorded history from 5 minutes to 30 days
-(`docs/plans/2026-12-22-host-monitor-view-design.md`), and how much energy the cards took in that time, in all, per card
-and per hour or day (`docs/plans/2026-12-23-host-monitor-energy-design.md`). It reads only what the sampler recorded and
-never causes a query of the cards. `GET /api/host/energy?edges=...&cards=0,1` answers with the energy between each two of 2 to
+the CPU, RAM or Disk chip), with three tabs: Overview (what runs on which card, the lanes and charts over time, the
+defined services), Runs, and Server (`docs/plans/2026-12-29-host-monitor-one-screen-design.md`). It shows the recorded
+history from 5 minutes to 30 days (`docs/plans/2026-12-22-host-monitor-view-design.md`), and how much energy the
+cards took in that time, in all, per card and per hour or day (`docs/plans/2026-12-23-host-monitor-energy-design.md`).
+It reads only what the sampler recorded and never causes a query of the cards. `GET /api/host/energy?edges=...&cards=0,1` answers with the energy between each two of 2 to
 64 moments (seconds since the epoch, ascending, within the last 31 days), of all cards and of up to 32 single ones, and with
 how long was read; it is open to those who may read the history. On a server without cards it shows the server's own charts.
 
@@ -247,7 +248,7 @@ that is not kept is an answer without a run (status 200); when not every record 
 be read, or the run was not found and the records were never read yet, the answer is 503 (`runs_unreadable`), as nobody knows
 then whether it is kept.
 
-The Monitor's first line says **what needs a look** now, and its "Events" what did in the chosen range
+The Monitor's first line says **what needs a look** now, as "Alerts", and the "Event history" what did in the chosen range
 (`docs/plans/2026-12-23-host-monitor-watch-design.md`): a card within 5 degrees of the temperature at which it slows
 down, a card that is gone, a card reader that is silent, a filesystem at least 90 % full, less than 5 % of the memory
 free, an engine that has requests waiting and wrote nothing for 2 minutes, and the runs that began and ended. Of the
@@ -256,7 +257,7 @@ memory errors whose count grew within the last hour, a sensor within 5 degrees o
 row are further below it), and three reads in a row in which all work waited for memory for at least 10 % of the time.
 It is worked out from the readings above and reads nothing itself. `GET /api/host/events?rangeS=3600` has the same range and the same
 readers as the runs, at most 500 entries, the stretches without any sample or from before events were kept (`unknown`) and
-those in which who held the cards was not read (`holdersUnread`, the same as the runs' `unknown`). "Nothing needs a look" is
+those in which who held the cards was not read (`holdersUnread`, the same as the runs' `unknown`). "No alerts" is
 said after three samples of the server since a start and, with cards, after three answers in a row of their reader since a
 start or a pause. It does not wait for the rules that need longer: three reads of the server's health for the memory
 pressure, two minutes for an engine. A card that is gone is told, also across restarts, until it is back or for 7 days

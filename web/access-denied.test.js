@@ -1069,6 +1069,31 @@ test("the server's own sentence is kept; the copy is used when the answer has on
   expect(perm.text).toContain("not allowed");
 });
 
+test("no_trash_place: where only \"/\" is allowed, a refusal says what the Trash needs; every other changed binding keeps its sentence", () => {
+  const needs = 'the Trash needs an allowed folder other than "/": an administrator can name one beside it in ALLOWED_FILE_ROOTS.';
+  const textOf = (reason, detail) => describeAccessDenied({ error: "Not done here", reason, detail }).text;
+  const sentence = "T" + needs.slice(1);
+  expect(textOf("binding_changed", "no_trash_place")).toBe(sentence);
+  // The same words as the server's own.
+  expect(readFileSync(join(BACKEND, "services", "file-trash.ts"), "utf8")).toContain(sentence);
+  for (const reason of ["save_trash_failed", "upload_replace_not_trashed"]) {
+    expect(textOf(reason, "no_trash_place")).toContain(needs);
+    expect(describeAccessDenied({ reason }).text).not.toContain(needs);
+  }
+  // Whatever the server's words are, also when they read as a sentence.
+  for (const error of [
+    "trash item no longer matches the current root or Unix mapping",
+    "reserved trash directory is owned by a different Unix uid",
+    "reserved trash directory must have mode 0700",
+    "current actor is required",
+    "Reserved trash directory must have mode 0700",
+  ]) {
+    expect(describeAccessDenied({ error, reason: "binding_changed" }).text).toBe(
+      "This folder or your link to a Unix account has changed since the item went to the Trash, so DeckTerm cannot do this any more. Ask an administrator if you need the item back.",
+    );
+  }
+});
+
 // The end of a session (DELETE /api/terminals/:id) that the server could not
 // prove, or could not record.
 const SESSION_STOP_FAILED =

@@ -4003,7 +4003,8 @@ class GitManager {
     this.state = {
       cwd: null,
       files: { staged: [], changes: [] },
-      branches: { current: "", list: [] },
+      branches: { current: "", list: null }, // list null: not read yet
+      branchesCwd: null, // the folder the branches were asked in
       commits: [],
       stashes: [],
       stashesError: null, // why the stash list could not be read
@@ -4032,6 +4033,8 @@ class GitManager {
     this._refreshGeneration = 0;
     // Counts the timeline requests: only the newest one's answer is shown.
     this._timelineRequest = 0;
+    // The same for the diff pane.
+    this._diffRequest = 0;
     this.init();
   }
 
@@ -4542,28 +4545,50 @@ class GitManager {
   async loadBranches() {
     if (window.AccessDenied?.callerAccountOff?.())
       return window.terminalManager?.explainAccountOff?.();
+    const cwd = this.state.cwd || this.currentCwd;
+    this.state.branchesCwd = cwd;
+    // The panel has moved to another folder: neither the list nor an error of
+    // this one belongs there. Nothing is handed back then.
+    const stale = () => (this.state.cwd || this.currentCwd) !== cwd;
     try {
-      const cwd = this.state.cwd || this.currentCwd;
       const res = await fetch(
         `/api/git/branches?cwd=${encodeURIComponent(cwd)}`,
       );
       const data = await res.json();
+      if (stale()) return;
 
-      if (data.error) {
-        return;
+      // The list from before stays, and the panel's line says why.
+      if (!res.ok || data.error || !Array.isArray(data.branches)) {
+        const error =
+          res.ok && !data.error
+            ? "The server's answer could not be read."
+            : formatGitError(data, "The branches could not be read", res.status);
+        this.showCommitStatus(error, "error");
+        return { ok: false, error };
       }
 
-      this.state.branches.list = data.branches || [];
+      this.showCommitStatus("");
+      this.state.branches.list = data.branches;
       this.state.branches.current = data.current || this.state.branches.current;
       this.renderBranches();
+      return { ok: true };
     } catch (err) {
+      if (stale()) return;
       console.error("Load branches error:", err);
+      const error = "The branches could not be read: network error";
+      this.showCommitStatus(error, "error");
+      return { ok: false, error };
     }
   }
 
   renderBranches() {
     const container = this.panel.querySelector("#git-branches");
+    if (!this.state.branches.list) {
+      container.innerHTML = "";
+      return;
+    }
 
+    const cwd = this.state.branchesCwd;
     const html = this.state.branches.list
       .map((branch) => {
         const isCurrent = branch === this.state.branches.current;
@@ -4583,19 +4608,21 @@ class GitManager {
       .querySelectorAll(".git-branch-item:not(.current)")
       .forEach((el) => {
         el.addEventListener("click", () => {
-          this.switchBranch(el.dataset.branch);
+          this.switchBranch(el.dataset.branch, cwd);
         });
       });
   }
 
-  async switchBranch(branch) {
+  // `cwd`: the folder whose list the pressed row came from. Nothing is sent
+  // once the panel has left it.
+  async switchBranch(branch, cwd = this.state.cwd || this.currentCwd) {
+    if (cwd !== (this.state.cwd || this.currentCwd)) return;
     if (branch === this.state.branches.current) return;
     if (window.AccessDenied?.callerAccountOff?.())
       return window.terminalManager?.explainAccountOff?.();
 
     let status = 0;
     try {
-      const cwd = this.state.cwd || this.currentCwd;
       const res = await fetch("/api/git/checkout", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -4621,7 +4648,9 @@ class GitManager {
       this.showCommitStatus("");
       // Refresh everything
       await this.refresh();
-      this.toggleBranches(); // Hide branch list
+      // Hide the branch list, unless it is another folder's by now.
+      if ((this.state.cwd || this.currentCwd) === cwd)
+        this.panel.querySelector("#git-branches")?.classList.add("hidden");
       return { ok: true };
     } catch (err) {
       console.error("Switch branch error:", err);
@@ -4630,7 +4659,7 @@ class GitManager {
         title: "Couldn't switch branch",
         status,
         message: "The server's answer could not be read.",
-        retry: () => this.switchBranch(branch),
+        retry: () => this.switchBranch(branch, cwd),
       });
     }
   }
@@ -4733,8 +4762,8 @@ class GitManager {
     const generation = ++this._refreshGeneration;
     const stale = () => generation !== this._refreshGeneration;
 
-    // The commit list, the stashes and the file timeline belong to one folder:
-    // another folder starts with empty ones, not with the rows of the one before.
+    // The commit list, the stashes, the file timeline, the branches, the selected
+    // file and its diff belong to one folder: another folder starts without them.
     if (this.state.historyCwd !== cwd) {
       this.state.historyCwd = cwd;
       this.state.commits = [];
@@ -4742,9 +4771,22 @@ class GitManager {
       this.state.historyLoading = true;
       this.state.stashes = [];
       this.state.stashesError = null;
+      this.state.branches = { current: "", list: null };
+      this.state.branchesCwd = null;
+      this.panel.querySelector("#git-branch").textContent = "";
       this.renderHistory();
       this.renderStashes();
       this.clearTimeline();
+      this.renderBranches();
+      this.state.selectedPath = null;
+      this.state.selectedIndex = -1;
+      this.state.selectedUntracked = false;
+      this.state.selectedCommit = null;
+      this.state.diffMode = "working";
+      this.updateDiffModeUI();
+      this.highlightSelectedFile();
+      this.clearDiff();
+      tm?.scmView?.clearBranches?.();
     }
 
     try {
@@ -4796,6 +4838,15 @@ class GitManager {
       // so the IDE Source Control view may have rendered the previous cwd's
       // result; re-render it from the settled state (deduped by signature).
       tm?.scmView?.render?.();
+      // An open list of branches is read once for a folder the panel came to:
+      // the IDE's section, else the panel's own.
+      if (
+        this.state.branchesCwd !== cwd &&
+        !tm?.scmView?.readShownBranches?.() &&
+        !this.panel.classList.contains("hidden") &&
+        !this.panel.querySelector("#git-branches").classList.contains("hidden")
+      )
+        void this.loadBranches();
 
       if (prevSelectedPath) {
         const allFiles = this.getAllFiles();
@@ -4927,12 +4978,7 @@ class GitManager {
     this.renderSyncState();
     this.renderStashes();
     this.renderHistory();
-    const diffTitle = this.panel.querySelector("#git-diff-title");
-    if (diffTitle) diffTitle.textContent = "Diff";
-    const diffEl = this.panel.querySelector("#git-diff");
-    if (diffEl) diffEl.innerHTML = "";
-    this._mergeView?.destroy?.();
-    this._mergeView = null;
+    this.clearDiff();
     this.panel.querySelector("#git-files").innerHTML = notRepository
       ? notRepositoryStateHtml(cwd, (t) => this.escapeHtml(t))
       : `<p class="error">${this.escapeHtml(this.state.error)}</p>`;
@@ -5494,12 +5540,14 @@ class GitManager {
         if (!stale) void this.refresh();
         return { ok: false, error };
       }
-      this.showCommitStatus("");
+      // Silent, unless something is still on the disk.
+      const note = discardKeptNote(data.kept);
+      this.showCommitStatus(note);
       if (this.state.selectedPath === file.path) {
         this.state.selectedPath = null;
       }
       await this.refresh();
-      return { ok: true };
+      return note ? { ok: true, note } : { ok: true };
     } catch (err) {
       console.error("Discard error:", err);
       const error = "Discard failed: network error";
@@ -5703,9 +5751,26 @@ class GitManager {
     return "..." + path.slice(-maxLen + 3);
   }
 
+  // Empties the diff pane, as before a file is chosen; a diff still on its way
+  // is dropped when it comes.
+  clearDiff() {
+    this._diffRequest += 1;
+    const diffTitle = this.panel.querySelector("#git-diff-title");
+    if (diffTitle) diffTitle.textContent = "Diff";
+    const diffEl = this.panel.querySelector("#git-diff");
+    if (diffEl) {
+      diffEl.innerHTML = "";
+      // Without a file the timeline view has no diff pane (updateRightViewUI).
+      diffEl.classList.toggle("hidden", this.state.rightView === "timeline");
+    }
+    this._mergeView?.destroy?.();
+    this._mergeView = null;
+  }
+
   async showDiff(path) {
     if (window.AccessDenied?.callerAccountOff?.())
       return window.terminalManager?.explainAccountOff?.();
+    const request = ++this._diffRequest;
     const mode = this.state.diffMode || "working";
     this.state.selectedPath = path || this.state.selectedPath;
     const resolvedPath = path || this.state.selectedPath;
@@ -5740,6 +5805,8 @@ class GitManager {
         }),
         this.fetchDiffSource(sources.modified, resolvedPath),
       ]);
+      // Another diff or another folder is shown by now.
+      if (request !== this._diffRequest) return;
       if (original === null || modified === null) {
         // Binary/unreadable on either side — the unified patch still renders,
         // or says why it cannot.
@@ -5748,6 +5815,7 @@ class GitManager {
       }
       await this.renderMergeDiff(original, modified, resolvedPath);
     } catch (err) {
+      if (request !== this._diffRequest) return;
       console.warn("Merge diff failed, falling back to patch:", err);
       await this.showPatchDiff(resolvedPath);
     }
@@ -5758,6 +5826,7 @@ class GitManager {
     // The top folder of the status this path was listed by, read here before
     // any wait: a status that arrives meanwhile must not change it (gitTopBody).
     const seenTop = this.state.root;
+    const request = this._diffRequest;
     try {
       const cwd = this.state.cwd || this.currentCwd;
       const mode = this.state.diffMode || "working";
@@ -5774,6 +5843,7 @@ class GitManager {
 
       const res = await fetch(`/api/git/diff?${params.toString()}`);
       const data = await res.json();
+      if (request !== this._diffRequest) return;
 
       if (data.error) {
         // formatGitError adds the server's reason (a refused path call says
@@ -5786,6 +5856,7 @@ class GitManager {
 
       this.showDiffContent(data.diff, path || "");
     } catch (err) {
+      if (request !== this._diffRequest) return;
       console.error("Diff error:", err);
       this.panel.querySelector("#git-diff").innerHTML =
         '<p class="error">Failed to load diff</p>';
@@ -5848,6 +5919,10 @@ class GitManager {
 
   async renderMergeDiff(original, modified, relPath) {
     const container = this.panel.querySelector("#git-diff");
+    // The first diff waits for the editor's code.
+    const request = this._diffRequest;
+    this.cm ||= await import("/vendor/codemirror.js");
+    if (request !== this._diffRequest) return;
     this._mergeView?.destroy?.();
     this._mergeView = null;
     this._mergeView = await this.buildMergeView(
@@ -5951,7 +6026,11 @@ class GitManager {
 
     container.innerHTML = '<p class="muted centered">Loading history…</p>';
     try {
-      const params = new URLSearchParams({ cwd, path: resolvedPath });
+      const params = new URLSearchParams({
+        cwd,
+        path: resolvedPath,
+        limit: window.GitTimeline.TIMELINE_LIMIT,
+      });
       withGitTopParam(params, seenTop);
       const res = await fetch(`/api/git/log?${params.toString()}`);
       const data = await res.json();
@@ -6035,25 +6114,24 @@ class GitManager {
       return;
     }
 
+    const request = ++this._diffRequest;
     const diffEl = this.panel.querySelector("#git-diff");
     if (diffEl) diffEl.classList.remove("hidden");
     diffEl.innerHTML = '<p class="muted">Loading…</p>';
     this.panel.querySelector("#git-diff-title").textContent =
       `${path} @ ${entry.shortHash}`;
 
-    // prevCommit = next-older revision of THIS file (or undefined at root).
+    // prevCommit = next-older revision of THIS file (undefined for the last
+    // row, which is compared with the commit's parent).
     const prevEntry = entries[index + 1];
-    const { ref, prevRef } = window.GitTimeline.revPairForCommit(
-      entry,
-      entry.isRoot,
-      prevEntry,
-    );
+    const { ref, prevRef } = window.GitTimeline.revPairForCommit(entry, prevEntry);
 
     try {
       const [original, modified] = await Promise.all([
-        this.fetchRevisionContent(prevRef, path),
+        this.fetchRevisionContent(prevRef, path, { noCommitIsEmpty: !prevEntry }),
         this.fetchRevisionContent(ref, path),
       ]);
+      if (request !== this._diffRequest) return;
       const error = original.error || modified.error;
       if (error) {
         diffEl.innerHTML = `<p class="error">${this.escapeHtml(error)}</p>`;
@@ -6061,17 +6139,15 @@ class GitManager {
       }
       await this.renderMergeDiff(original.text, modified.text, path);
     } catch (err) {
+      if (request !== this._diffRequest) return;
       console.error("Timeline diff error:", err);
       diffEl.innerHTML = '<p class="error">Failed to load revision diff</p>';
     }
   }
 
   // One side of a diff via /api/git/show: { text }, or { error } with the
-  // sentence to show (gitShowSide in git-error.js, which takes `options`). The
-  // side before a file's first commit is empty without asking: the empty tree
-  // is no commit.
+  // sentence to show (gitShowSide in git-error.js, which takes `options`).
   async fetchRevisionContent(ref, relPath, options) {
-    if (ref === window.GitTimeline.EMPTY_TREE_SHA) return { text: "" };
     let answer = null;
     try {
       const cwd = this.state.cwd || this.currentCwd;
@@ -11570,7 +11646,7 @@ class TerminalManager {
       },
       onPlace: (place, { added = false } = {}) =>
         this.writeMonitorAddress(place, { added }),
-      onBack: () => this.leaveMonitorDetail(),
+      onBack: (how) => this.leaveMonitorDetail(how),
     };
     try {
       return create(options);
@@ -11590,19 +11666,28 @@ class TerminalManager {
   // Writes what the Monitor shows into the page's query, or with null that it
   // is closed; every other parameter stays. added: as a new entry in the
   // browser's history, so that Back returns from it. That entry's state says
-  // that the page made it: only then is there surely a step to go back. When the
+  // that the page made it: only then is there surely a step to go back. For a
+  // detail that was opened out of another one it also says how many steps back
+  // the last entry without a detail is; 0: there is none. When the
   // browser refuses to add it, the view goes back to what the current one says.
   writeMonitorAddress(place, { added = false } = {}) {
     const address = window.HostMonitorDetail;
     if (!address) return;
+    const outOfDetail = Boolean(this.monitorPlace?.detail);
     const search = address.writeAddress(location.search, place);
     // Kept after a close too: the next opening shows the same tab.
     if (place) this.monitorPlace = address.parseAddress(search);
     if (search === location.search) return;
     const url = `${location.pathname}${search}${location.hash}`;
     try {
-      if (added) history.pushState({ monitorAdded: true }, "", url);
-      else history.replaceState(history.state, "", url);
+      if (added) {
+        const state = { monitorAdded: true };
+        if (outOfDetail) {
+          const steps = this.monitorSteps();
+          state.monitorSteps = steps === 0 ? 0 : steps + 1;
+        }
+        history.pushState(state, "", url);
+      } else history.replaceState(history.state, "", url);
     } catch {
       // Keep going: a browser may refuse many changes in a short time. But a
       // detail without an entry of its own must not stand there: Back would
@@ -11623,15 +11708,26 @@ class TerminalManager {
     return { ...last, tab, detail: home === null ? last.detail : null };
   }
 
-  // "Back" or Escape in a detail. One step in the browser where the page made
-  // the entry; popstate then shows the place. Else, as with an address opened
-  // from outside, the tab under the detail takes over the entry.
-  leaveMonitorDetail() {
+  // How many steps back in the browser the last entry without a detail is, by
+  // the shown one; 0: the page did not make them all.
+  monitorSteps() {
+    const { monitorAdded, monitorSteps = 1 } = history.state ?? {};
+    return monitorAdded === true ? monitorSteps : 0;
+  }
+
+  // "Back", "Close" or Escape in a detail. One step in the browser where the
+  // page made the entry, and as many as there are details with closes; popstate
+  // then shows the place. Else, as with an address opened from outside, the tab
+  // under the detail takes over the entry. keeps: the entry that is shown then
+  // gets the tab, the range and the choice of cards of now.
+  leaveMonitorDetail({ closes = false, keeps = false } = {}) {
     // A second press before the browser has gone back would leave the page.
     if (this.monitorGoesBack) return;
-    if (history.state?.monitorAdded === true) {
+    if (closes ? this.monitorSteps() > 0 : history.state?.monitorAdded === true) {
       this.monitorGoesBack = true;
-      history.back();
+      this.monitorKeeps = keeps;
+      if (closes) history.go(-this.monitorSteps());
+      else history.back();
       return;
     }
     this.writeMonitorAddress({ ...this.monitorPlace, detail: null });
@@ -11640,17 +11736,24 @@ class TerminalManager {
 
   // The browser went back or forward. That never opens a closed Monitor, and
   // an address without a place leaves an open one on its tab: the entry gets
-  // that place, or a reload of it would close the Monitor.
+  // that place, or a reload of it would close the Monitor. What could be changed
+  // beside the detail that was left by its own button stays (leaveMonitorDetail).
   followMonitorAddress() {
     this.monitorGoesBack = false;
+    const kept = this.monitorKeeps;
+    this.monitorKeeps = false;
     const panel = this.getMonitorPanel();
     if (!panel || panel.classList.contains("hidden")) {
       this.writeMonitorAddress(null);
       return;
     }
     const place = window.HostMonitorDetail?.parseAddress(location.search);
-    if (place) this.monitorPlace = place;
-    else this.writeMonitorAddress({ ...this.monitorPlace, detail: null });
+    if (place && !kept) this.monitorPlace = place;
+    else
+      this.writeMonitorAddress({
+        ...this.monitorPlace,
+        detail: place?.detail ?? null,
+      });
     this.monitorView?.goTo(this.monitorPlace);
   }
 
@@ -11733,6 +11836,7 @@ class TerminalManager {
     this.monitorResizeObserver?.disconnect();
     this.monitorView?.close();
     this.monitorGoesBack = false;
+    this.monitorKeeps = false;
     this.writeMonitorAddress(null);
     panel.classList.add("hidden");
     panel.setAttribute("aria-hidden", "true");
@@ -14824,6 +14928,8 @@ class TerminalManager {
   }
 
   async switchGitBranchFromPalette(cwd, branch) {
+    // A palette that was open when the account was turned off has old rows.
+    if (window.AccessDenied?.callerAccountOff?.()) return this.explainAccountOff();
     const nextCwd = String(cwd || "").trim();
     const nextBranch = String(branch || "").trim();
     if (!nextCwd || !nextBranch) return;
@@ -17813,8 +17919,8 @@ class TerminalManager {
       // Persist descriptors only (never content). Debounced via settingsStore.
       // Also notify the SCM History view so file-scoped (6b) history follows the
       // active editor file when the active tab changes.
-      // Restoring is not a change: tabs that could not be opened again while
-      // the server was away must not be saved as closed.
+      // Restoring is not a change: a tab that the check at a reload left out
+      // must not be saved as closed.
       onChange: (state) => {
         if (!this.restoringEditorTabs)
           this.settingsStore?.set(
@@ -17927,18 +18033,30 @@ class TerminalManager {
   // Mount a file editor into a tab body via FileEditor.mountInto (reuses the
   // gated load + the phase-3 gutter). Editing the file pins the preview tab
   // (VS Code "edit promotes to pinned"). The returned handle drives refresh.
+  // False when the tab stays but shows only why the file could not be read.
   async mountEditorFileTab(hostEl, tab) {
     if (!this.fileEditor?.mountInto) return;
     const key = window.EditorTabs.tabKey(tab);
+    let failure = null;
     const handle = await this.fileEditor.mountInto(hostEl, tab.ref, {
       onEdit: () => this.editorTabs?.model.pin(key),
       // Seed the initial debounce from the current editor.autosave setting
       // (applyEditorAutosave keeps every ALREADY-open tab's interval live —
       // this only covers the mount-time value for a freshly opened tab).
       autosaveMs: this.editorAutosaveMs ?? null,
+      onLoadFailure: (answer) => (failure = answer),
     });
     if (!handle) {
-      // Load failed (binary / 403 / 404): drop the tab so we don't leave an
+      // The server was away, busy or cannot show this file: the tab stays and
+      // says so. Closing it here would also take it out of the saved tabs.
+      if (failure && ![403, 404].includes(failure.status)) {
+        const line = document.createElement("p");
+        line.className = "muted";
+        line.textContent = failure.text;
+        hostEl.replaceChildren(line);
+        return false;
+      }
+      // Binary by its name, 403 or 404: drop the tab so we don't leave an
       // empty body. Silent — matches the revalidation contract.
       this.editorTabs?.closeKey(key);
       return;
@@ -18074,6 +18192,7 @@ class TerminalManager {
     this.editorTabs.model.activate(keys[nextIndex]);
   }
 
+  // False when the tab shows only why a side could not be read.
   async mountEditorDiffTab(hostEl, tab) {
     const r = tab.ref || {};
     const key = window.EditorTabs.tabKey(tab);
@@ -18083,14 +18202,12 @@ class TerminalManager {
       err.className = "muted";
       err.textContent = text;
       hostEl.appendChild(err);
+      return false;
     };
     try {
       const [original, modified] = await this.fetchDiffTabSources(r);
       const error = original.error || modified.error;
-      if (error) {
-        showFailure(error);
-        return;
-      }
+      if (error) return showFailure(error);
       // Reuse the GitManager's CodeMirror merge-view machinery (split/inline per
       // the diff-layout preference) — rendered into the tab body, not #git-diff.
       if (window.gitManager?.renderMergeDiffInto) {
@@ -18112,7 +18229,7 @@ class TerminalManager {
         }
       }
     } catch {
-      showFailure("Failed to load diff.");
+      return showFailure("Failed to load diff.");
     }
   }
 
@@ -18223,8 +18340,8 @@ class TerminalManager {
   }
 
   // Persist + revalidated restore (Codex xhigh). Reads the v3 descriptors and
-  // re-opens each through the gated file/git endpoints; anything that fails
-  // (deleted / moved / unauthorized) is SILENTLY dropped. Only runs in IDE mode
+  // re-opens each through the gated file/git endpoints; a tab that cannot be
+  // opened again (canReopenTab) is SILENTLY dropped. Only runs in IDE mode
   // (the editor area must exist); terminal mode leaves the descriptors persisted.
   async restoreEditorTabs() {
     // First of all: every call makes an older restore stale, also one that
@@ -18265,11 +18382,12 @@ class TerminalManager {
   }
 
   // Probe whether a persisted tab can still be opened through the capability
-  // layer. We attempt the SAME gated load(s) the body mount would do and DROP on
-  // access-denied / server-error / malformed / network failure (the spec
-  // requires silently dropping unauthorized or invalid tabs — not restoring them
-  // as an empty diff). The probe never renders — it only validates access +
-  // existence. A throw (network) drops; we never trust a cached/200-on-error.
+  // layer. We attempt the SAME gated load(s) the body mount would do. A file tab
+  // is dropped only when the answer says that the file is not there (404) or
+  // that the person may not open it (403); after any other failure, no answer
+  // among them, it stays, and opening it says why. A diff tab has a rule of its
+  // own (canReopenDiffTab). The probe never renders — it only validates access +
+  // existence.
   async canReopenTab(tab) {
     // Settings tabs: always restorable — no network probe needed (Codex fix 1,
     // type-scoped restore). filterRestoredTabs handles deduplication.
@@ -18278,35 +18396,36 @@ class TerminalManager {
       if (tab.type === window.EditorTabs.TAB_DIFF) {
         return await this.canReopenDiffTab(tab);
       }
-      // File tab: must resolve OK (a 404/403/5xx all drop it).
       const res = await fetch(
         `/api/files/content?path=${encodeURIComponent(tab.ref)}`,
       );
-      return res.ok;
+      return ![403, 404].includes(res.status);
     } catch {
-      return false;
+      return true;
     }
   }
 
   // Diff-tab revalidation. A diff renders through one or two GATED endpoints
   // depending on its mode; every probe it needs must be "renderable" or the tab
-  // is dropped. Renderable = HTTP 200 OR 404 (a 404 is a legitimate add/delete
-  // side of a diff — e.g. a tracked-but-deleted working file, or a file that
-  // doesn't exist on one of the two compared refs). NOT renderable = 401/403
-  // (access denied → root no longer authorized), 400 (malformed ref), 5xx
-  // (server error), or a network throw — all DROP. We require ALL probes to be
-  // renderable, so an access-denied git side drops even if the working file is
-  // still readable.
+  // is dropped. NOT renderable = 400 (malformed ref) and 401/403 (access denied →
+  // root no longer authorized). Everything else is renderable, no answer too: a
+  // 404 is a legitimate add/delete side of a diff (a file that doesn't exist on
+  // one of the two compared refs), and after any other failure the tab says why,
+  // as one opened by hand. For the file on the disk a 403 with `missing` is that
+  // 404 where per-user isolation is off (gitDiskSide in git-error.js). We require
+  // ALL probes to be renderable, so an access-denied git side drops even if the
+  // working file is still readable.
   async canReopenDiffTab(tab) {
     const r = tab.ref || {};
     const cwd = (r.cwd || this.currentCwd || "").replace(/\/$/, "");
     const mode = r.mode || "working";
 
-    // Probe a gated endpoint; resolve true when its status is renderable.
-    const probe = async (url) => {
-      const res = await fetch(url);
-      // 200 → fine; 404 → meaningful add/delete side; everything else drops.
-      return res.ok || res.status === 404;
+    // Probe a gated endpoint. `missing`: a 403 that says so is a deleted file.
+    const probe = async (url, { missing = false } = {}) => {
+      const res = await fetch(url).catch(() => null);
+      if (missing && res?.status === 403)
+        return (await res.json().catch(() => null))?.missing === true;
+      return ![400, 401, 403].includes(res?.status);
     };
     const showProbe = (commit) =>
       probe(
@@ -18317,7 +18436,9 @@ class TerminalManager {
       if (await this.gitRepoRootUnknown(cwd)) return true;
       const root = await this.gitRepoRoot(cwd);
       const abs = gitTopFilePath(cwd, r.relPath, root);
-      return probe(`/api/files/content?path=${encodeURIComponent(abs)}`);
+      return probe(`/api/files/content?path=${encodeURIComponent(abs)}`, {
+        missing: true,
+      });
     };
 
     // Map mode → the exact (endpoint, ref) probes the diff actually renders.

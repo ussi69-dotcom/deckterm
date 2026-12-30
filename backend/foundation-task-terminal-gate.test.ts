@@ -608,6 +608,29 @@ test("H: a task whose folder no longer exists is not started in a fallback folde
   expect(await taskStatus(task.id)).toBe("ready");
 });
 
+test("H: a task whose folder is a plain file by now is not started in the folder that holds it", async () => {
+  const folder = join(allowedRoot, "file-h");
+  await mkdir(folder);
+  setRole("owner");
+  const { task } = await createTaskWith({ projectRoot: folder, useWorktree: false });
+  if (!task) throw new Error("no task");
+  await rm(folder, { recursive: true, force: true });
+  await writeFile(folder, "a file");
+  const sessionsBefore = sessionCount();
+  try {
+    for (const action of ["start", "run-checks"]) {
+      const res = await post(`/api/tasks/${task.id}/${action}`);
+      const { reason } = (await res.json()) as { reason: string };
+      expect([action, res.status, reason]).toEqual([action, 409, "task_folder_unavailable"]);
+    }
+    expect(sessionCount()).toBe(sessionsBefore);
+  } finally {
+    await killAllTerminals();
+    await rm(folder, { force: true });
+  }
+  expect(await taskStatus(task.id)).toBe("ready");
+});
+
 test("D: a denied judge makes the server run nothing (no git before the gate)", async () => {
   const repo = await createRepo("repo-d");
   setRole("owner");

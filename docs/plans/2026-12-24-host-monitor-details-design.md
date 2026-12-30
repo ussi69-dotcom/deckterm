@@ -3,6 +3,10 @@
 Date: 24 December 2026. Builds on [the tabs](2026-12-24-host-monitor-tabs-design.md) and on the designs of the record of
 runs, of their comparison and of the run records, all named `host-monitor` in this folder.
 
+Since 29 December 2026 there are three tabs, and what is called Measuring here is Runs. A detail stands beside the
+tab's content where the Monitor is at least 1100 px wide: see "A detail at the side" in [one screen](2026-12-29-host-monitor-one-screen-design.md). What is said here of the covered
+tab, of "Back" and of a press on a tab holds below that width, and at every width for what the Monitor reads.
+
 ## What this is
 
 DeckTerm is a terminal workspace in the browser. Its **Monitor** shows the server's GPU cards and the server itself, on

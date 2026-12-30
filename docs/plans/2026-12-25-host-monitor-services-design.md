@@ -1,5 +1,8 @@
 # Host monitor: services and their control: design
 
+Since 29 December 2026 there is no tab Services: the list of the defined services stands on Overview, below the
+charts: see [one screen](2026-12-29-host-monitor-one-screen-design.md).
+
 Date: 25 December 2026. Builds on [the host monitor](2026-12-22-host-monitor-design.md), on [who holds the
 cards](2026-12-22-host-monitor-holders-design.md), on [the tabs](2026-12-24-host-monitor-tabs-design.md), on [the
 details](2026-12-24-host-monitor-details-design.md), on [what the Monitor

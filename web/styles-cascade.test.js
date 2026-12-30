@@ -1224,7 +1224,7 @@ test("the room for what stays on top belongs to what is scrolled to, never to th
     expect(resolve(`.host-monitor-content ${control}`, "scroll-margin-top", () => true)).toBe("var(--host-monitor-top, 96px)");
   }
   const margins = rules.filter(({ decls }) => Object.keys(decls).some((name) => name.startsWith("scroll-margin")));
-  expect(margins.flatMap(({ selectors }) => selectors).filter((selector) => /monitor-(bar|look$|range|quiet|confirm|mode)/.test(selector))).toEqual([]);
+  expect(margins.flatMap(({ selectors }) => selectors).filter((selector) => /monitor-(bar|look$|range|other-ranges|all-ranges|resume|more$|menu|confirm)/.test(selector))).toEqual([]);
 });
 
 // The room above a part of the Monitor's content when it is scrolled to, from every
@@ -1260,7 +1260,7 @@ test("the cards and the holders: a jump to them ends as at a panel, with the sam
   // What takes the focus and is no part to jump to has the bare height.
   expect(roomAbove([".host-monitor-holder", "[tabindex]"])).toBe("var(--host-monitor-top, 96px)");
   expect(roomAbove([".host-monitor-look-list", "[tabindex]"])).toBe("var(--host-monitor-top, 96px)");
-  for (const part of [".host-monitor-tiles", ".host-monitor-holders"]) {
+  for (const part of [".host-monitor-overview-now", ".host-monitor-holders", ".host-monitor-production"]) {
     expect({ part, room: roomAbove([part, "[tabindex]"]) }).toEqual({ part, room });
     expect(resolve(`${part}.is-called`, "outline")).toBe(resolve(".host-monitor-panel.is-called", "outline"));
   }

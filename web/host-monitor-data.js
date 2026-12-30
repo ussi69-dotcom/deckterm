@@ -25,14 +25,16 @@
   // The charts of the Monitor share one cursor.
   const SYNC_KEY = "host-monitor";
 
+  // seldom: it stands in a menu behind the others where these have a button each.
   const RANGES = [
-    { label: "5 min", seconds: 300 },
-    { label: "15 min", seconds: 900, initial: true },
+    { label: "5 min", seconds: 300, seldom: true },
+    { label: "15 min", seconds: 900 },
     { label: "1 h", seconds: 3600 },
-    { label: "6 h", seconds: 6 * 3600 },
+    // Long enough to have what ran before what runs now.
+    { label: "6 h", seconds: 6 * 3600, initial: true },
     { label: "24 h", seconds: 24 * 3600 },
-    { label: "7 d", seconds: 7 * 86400 },
-    { label: "30 d", seconds: 30 * 86400 },
+    { label: "7 days", seconds: 7 * 86400, seldom: true },
+    { label: "30 days", seconds: 30 * 86400, seldom: true },
   ];
 
   // One look per card for as long as the page lives; colour says which card,
@@ -412,9 +414,18 @@
     return known(lineOf(history, key)?.avg[index]);
   }
 
+  // The history of a line that is drawn: all of its key, or only the steps that are its own.
+  function drawnLine(history, { key, of = key, only = null }) {
+    const line = lineOf(history, of);
+    if (line === null || only === null) return line;
+    const own = (values) => values?.map((value, step) => (only[step] ? value : null));
+    return { ...line, avg: own(line.avg), min: own(line.min), max: own(line.max) };
+  }
+
   // Which step holds a line's newest value; null when the line ended earlier.
-  function newestIndex(history, key) {
-    const values = lineOf(history, key)?.avg ?? [];
+  const newestIndex = (history, key) => newestOf(lineOf(history, key));
+  function newestOf(line) {
+    const values = line?.avg ?? [];
     for (let i = values.length - 1; i >= 0 && i >= values.length - FRESH_STEPS; i -= 1) {
       if (known(values[i]) !== null) return i;
     }
@@ -431,8 +442,13 @@
   const cardsOf = (summary) => (Array.isArray(summary?.gpus) ? summary.gpus : []);
   const cardOf = (summary, index) => cardsOf(summary).find((gpu) => gpu.index === index) ?? null;
 
+  // The least room for the names of the vertical axis on Overview, so that its charts and its
+  // lanes begin at one place.
+  const TIMELINE_AXIS_PX = 72;
+
   // series: the panel's name everywhere, and the toolbar figure that leads here. all / one: the value now for all cards and for one.
-  // several: the word before a value of more than one card.
+  // several: the word before a value of more than one card; a mean of the cards in one moment, so
+  // that "average" stays the word for one over time. axisWidth: that room.
   const PANELS = [
     {
       series: "gpus.util",
@@ -441,6 +457,7 @@
       format: percentText,
       together: "mean",
       several: "Mean ",
+      axisWidth: TIMELINE_AXIS_PX,
       all: ({ totals }) => percentText(totals?.utilPercent),
       one: (gpu) => percentText(gpu?.utilPercent),
     },
@@ -451,6 +468,7 @@
       format: bytesText,
       together: "total",
       several: "",
+      axisWidth: TIMELINE_AXIS_PX,
       all: ({ totals }) => memoryPair(totals?.memoryUsedBytes, totals?.memoryTotalBytes),
       one: (gpu) => memoryPair(gpu?.memoryUsedBytes, gpu?.memoryTotalBytes),
     },
@@ -461,6 +479,7 @@
       format: degreesText,
       together: "the hottest",
       several: "Hottest ",
+      axisWidth: TIMELINE_AXIS_PX,
       all: ({ totals }, several) => {
         const text = degreesText(totals?.hottestC);
         const named = several && known(totals?.hottestC) !== null && known(totals?.hottestIndex) !== null;
@@ -475,6 +494,7 @@
       format: wattsText,
       together: "total",
       several: "Total ",
+      axisWidth: TIMELINE_AXIS_PX,
       all: ({ totals }) => wattsText(totals?.powerW),
       one: (gpu) => wattsText(gpu?.powerW),
     },
@@ -501,6 +521,24 @@
     },
   ];
 
+  // The choice of cards as the Monitor opens: one line for all of them together.
+  const USUAL_MODE = "summary";
+  // What "The cards over time" can show, each choice with the series of its charts. The last
+  // one has all that there are; the first one is the usual.
+  const CARD_FIGURES = [
+    { id: "power", label: "Power", series: ["gpus.power"] },
+    { id: "busy", label: "Busy", series: ["gpus.util"] },
+    { id: "memory", label: "Memory", series: ["gpus.mem"] },
+    { id: "temperature", label: "Temperature", series: ["gpus.temp"] },
+    { id: "all", label: "All four", series: ["gpus.power", "gpus.util", "gpus.mem", "gpus.temp"] },
+  ];
+  const USUAL_FIGURE = CARD_FIGURES[0].id;
+  const figureNamed = (id) => CARD_FIGURES.find((figure) => figure.id === id) ?? null;
+  // The choice that shows this series alone; null: it is none of the cards' charts.
+  const figureOf = (series) => CARD_FIGURES.find((figure) => figure.series.includes(series))?.id ?? null;
+  // Is this series in view with that choice? Those that are none of the cards' charts always are.
+  const figureShows = (id, series) => figureOf(series) === null || figureNamed(id).series.includes(series);
+
   // The engines' own panel, there only while the server reads engines. Its
   // lines are the engines', whichever cards the others show.
   const ENGINE_PANEL = {
@@ -512,6 +550,7 @@
     number: rateNumber,
     axis: (value) => (Math.round(value * 100) / 100).toLocaleString("en-US"),
     nothing: "No engine reported in this range",
+    axisWidth: TIMELINE_AXIS_PX,
     // The sum; an engine that is not known may have written more. Holders that
     // share a page are each told its rate: it counts once for their port.
     now: ({ engines }) => {
@@ -596,8 +635,8 @@
   // the hottest of that kind. Every line is asked for, as a kind that is gone now may
   // have been there in the range; one without a value in it is not drawn.
   const HEALTH_SERIES = "host.health";
-  // Three parts that are no panel: the cards' tiles, the holders with their engines, and the
-  // services that the host defines.
+  // Three parts that are no panel: what runs now on each card, the processes on the cards with
+  // their engines, and the services that the host defines.
   const CARDS_PLACE = "cards";
   const HOLDERS_PLACE = "holders";
   const SERVICES_PLACE = "defined-services";
@@ -758,6 +797,7 @@
       all: (summary) => summary.totals?.powerLimitW,
       label: (value) => `Limit ${wattsText(value)}`,
     },
+    // server: one limit, whatever cards are chosen.
     "host.mem": {
       server: (summary) => summary.host?.memoryTotalBytes,
       label: (value) => `Capacity ${bytesText(value)}`,
@@ -816,8 +856,8 @@
   // title: the name in full, sample: the pattern for the legend, where the mark
   // does not say it; both only of the engines' lines, of EXTRA_PANELS, of
   // HEALTH_PANELS and of GROUP_PANELS.
-  function linesOf(panel, { keys, history, summary, runs, volumes }) {
-    if (panel === ENGINE_PANEL) return engineLines({ keys, history, summary, runs });
+  function linesOf(panel, { keys, history, summary, runs, volumes, looks }) {
+    if (panel === ENGINE_PANEL) return engineLines({ keys, history, summary, runs, looks });
     if (HEALTH_PANELS.includes(panel)) return extraLines(panel, { keys: keys.filter((key) => !isEmptyLine(history, key)), volumes });
     if (EXTRA_PANELS.includes(panel)) return extraLines(panel, { keys, volumes });
     if (Object.values(GROUP_PANELS).includes(panel)) return groupLines({ keys, history, summary });
@@ -895,25 +935,27 @@
   // index: the step under the cursor, or null for the newest values, which a panel
   // with lineNow takes from the summary and the others from the history. span: the
   // lowest and highest value of that step where it covers several samples.
-  // summary, runs: for the names of the engines. volumes: the filesystems the
-  // keys are of; detail: what more there is to say of one now.
+  // summary, runs: for the names of the engines, and for their looks unless looks has them
+  // (modelLooks). volumes: the filesystems the keys are of; detail: what more there is to
+  // say of one now.
   // While the summary's pause file holds there is no newest value of a figure of the
   // machine: in a long range the last steps are hours, and the last figure in them would
   // read as if it were of now. Only the counts of reads go on. Where such a file is set, the
   // same holds for the cards and the engines in a pause by the switch alone.
   // readUntil: what readUntil() gives, for a legend that tells of now: after a pause a step that
   // begins before its end is not the newest value either. null: of a time that may be long over.
-  function legendFor(panel, { keys, history, index = null, summary = null, runs = null, volumes = [], readUntil: until = null }) {
+  function legendFor(panel, { keys, history, index = null, summary = null, runs = null, volumes = [], looks, readUntil: until = null }) {
     const format = panel.pastFormat ?? panel.format;
     const held = index === null && hostPauses(summary);
     const cardsHeld = held || (index === null && hasPauseFile(summary) && cardsRest(summary));
-    return linesOf(panel, { keys, history, summary, runs, volumes }).map(({ key, card, label, style, title = "", sample = "" }) => {
+    return linesOf(panel, { keys, history, summary, runs, volumes, looks }).map((each) => {
+      const { key, card, label, style, title = "", sample = "" } = each;
+      const line = drawnLine(history, each);
       const unread = isOfCards(key) ? cardsHeld : held && !isCount(key);
       const now = index === null && !unread ? panel.lineNow?.(summary, key) : null;
-      const newest = unread ? null : newestIndex(history, key);
+      const newest = unread ? null : newestOf(line);
       const isOld = newest !== null && until !== null && isFromBefore(key, history.t[newest] * 1000, { summary, until });
       const row = index ?? (isOld ? null : newest);
-      const line = lineOf(history, key);
       const low = format(row === null ? null : line?.min?.[row]);
       const high = format(row === null ? null : line?.max?.[row]);
       return {
@@ -924,7 +966,7 @@
         label,
         title,
         sample,
-        text: now?.text ?? format(row === null ? null : valueAt(history, key, row)),
+        text: now?.text ?? format(row === null ? null : line?.avg[row]),
         detail: now?.detail ?? "",
         span: low === high ? "" : `${panel.number?.(line.min[row]) ?? low} to ${high}`,
       };
@@ -951,7 +993,7 @@
   // What createChart().setData() of web/host-chart.js takes for one panel.
   // top: the top its automatic axis had so far, which only grows; the result
   // holds the next one.
-  function chartInput(panel, { keys, history, summary, runs = null, volumes = [], mode, highlighted = null, top = null }) {
+  function chartInput(panel, { keys, history, summary, runs = null, volumes = [], looks, mode, highlighted = null, top = null }) {
     const { min: yMin, max } = axisFor(panel, { summary, mode });
     const nextTop = max === null ? automaticTop(panel, { keys, history, summary, mode, top }) : null;
     const yMax = max ?? nextTop ?? panel.emptyTop ?? EMPTY_TOPS[panel.series];
@@ -967,8 +1009,9 @@
     const nothing = history.t.map(() => null);
     return {
       t: history.t,
-      series: linesOf(panel, { keys, history, summary, runs, volumes }).map(({ key, label, style: { token, dash, width } }) => {
-        const line = lineOf(history, key);
+      series: linesOf(panel, { keys, history, summary, runs, volumes, looks }).map((each) => {
+        const { key, label, style: { token, dash, width } } = each;
+        const line = drawnLine(history, each);
         const drawn = { key, label, color: token, dash, width, values: scaled(line?.avg ?? nothing) };
         return line?.min && line?.max ? { ...drawn, min: scaled(line.min), max: scaled(line.max) } : drawn;
       }),
@@ -979,6 +1022,7 @@
       // The page writes the name of the limit beside the chart (limitsFor):
       // inside, it would lie over the lines near it.
       limits: limitsFor(panel, { summary, mode, highlighted }).map(({ value }) => ({ value: value / unit, label: "" })),
+      ...(panel.axisWidth && { axisWidth: panel.axisWidth }),
       syncKey: SYNC_KEY,
       highlight: highlighted === null ? null : cardKey(panel, highlighted),
     };
@@ -1107,6 +1151,15 @@
     const model = short ? shortModel(holder.model) : holder.model;
     const detail = holder.engine ? model : holder.account;
     return detail ? `${name} · ${detail}` : name;
+  }
+
+  // The same in two parts, for the head over the cards of a holder: its model, or what it is
+  // without one, and beside it the engine or the account.
+  function holderParts(holder) {
+    if (holder.engine && holder.model) return { name: shortModel(holder.model), beside: holder.engine };
+    // A container's id says which one, as in holderText.
+    const alone = holder.engine || (!holder.program && holder.kind === "container");
+    return { name: holderName(holder), beside: alone ? "" : holder.account || "" };
   }
 
   // Whether something runs on the cards now: "running" by a holder or a busy
@@ -1396,8 +1449,8 @@
   const enginesOf = (engines) => (Array.isArray(engines) ? engines : []);
   const ENGINE_KEY = /^engine\.(\d+)\./;
   const HIGHEST_PORT = 65_535;
-  // The ports of one history request.
-  const MAX_PORTS = KEYS_PER_REQUEST;
+  // As many ports as fill one history request together with the power of all cards.
+  const MAX_PORTS = KEYS_PER_REQUEST - 1;
   // The engines of one port, or the groups of one line, that a title names.
   const MAX_NAMED = 5;
   const ENGINE_UNKNOWN_TEXT = "The engine's figures are not known right now.";
@@ -1467,23 +1520,70 @@
     return `repeating-linear-gradient(90deg, ${stops.join(", ")})`;
   }
 
-  // One line per port that has something in the history. It is named after who
-  // was on the port in the range, and looks like the first card of the holder
-  // that is on it now; of lines of one colour each has a pattern of its own.
-  function engineLines({ keys, history, summary, runs }) {
-    const drawn = new Map();
+  // The look of every engine and model of the runs, by its full name (holderText), in the
+  // order in which each first began, and behind them of those on the cards that no run has
+  // yet. By it a model has one colour in the chart, on the lanes, in the table and over the
+  // cards, whichever cards it was on.
+  function modelLooks(answer, summary) {
+    const beginning = ({ startedAtS }) => known(startedAtS) ?? Infinity;
+    const holders = [...holdersOf(summary?.holders)].sort((a, b) => beginning(a) - beginning(b) || (a.id < b.id ? -1 : 1));
+    const names = new Set([...byBeginning(runsOf(answer)), ...holders].map((who) => holderText(who)));
+    return new Map([...names].map((full, place) => [full, modelLook(place)]));
+  }
+
+  // One line per port that has something in the history, named after who was on the port in
+  // the range and in the colour of that engine and model (looks: modelLooks). Where several
+  // engines followed each other on a port, each has a line of its own with its own steps
+  // (of: the key in the history, only: those steps). A line of which nobody knows whose it
+  // is looks like the server's own.
+  function engineLines({ keys, history, summary, runs, looks = modelLooks(runs, summary) }) {
+    const lines = portLines({ keys, history, summary, runs, looks }).flatMap((line) => {
+      const port = Number(ENGINE_KEY.exec(line.key)[1]);
+      const holder = holderOnPort(summary, port);
+      if (enginesOnPort(runs, port, holder).full.length < 2) return [line];
+      const parts = enginesInTime(lineOf(history, line.key), history, runs, port, holder);
+      if (parts.length === 0) return [line];
+      return parts.map(({ full, name, only }) => ({
+        key: `${line.key} ${full ?? ""}`,
+        of: line.key,
+        only,
+        full,
+        card: null,
+        port: `port ${port}`,
+        label: name ?? `port ${port}`,
+        title: full ?? "Which engine this was is not known.",
+        style: styleOfModel(looks, full),
+      }));
+    });
+    return withPatterns(lines).map((line) => {
+      const alone = line.full === null || lines.every((other) => other.key === line.key || other.label !== line.label);
+      return { ...line, label: alone ? line.label : `${line.label}, ${line.port ?? `port ${ENGINE_KEY.exec(line.key)[1]}`}` };
+    });
+  }
+
+  const styleOfModel = (looks, full) => looks.get(full)?.style ?? { ...SERVER_STYLE, mark: "" };
+
+  // Of lines that would look the same, as those of one model on two ports, each has a
+  // pattern of its own; the first keeps that of its look.
+  function withPatterns(lines) {
+    const used = new Map();
+    return lines.map((line) => {
+      const { token, dash: own } = line.style;
+      const before = used.get(token) ?? [];
+      const patterns = patternsFrom(own);
+      const dash = patterns.find((pattern) => !before.includes(pattern.join())) ?? patterns[before.length % patterns.length];
+      used.set(token, [...before, dash.join()]);
+      return { ...line, style: { ...line.style, dash }, sample: dashSample(dash) };
+    });
+  }
+
+  // port and name are only for the label.
+  function portLines({ keys, history, summary, runs, looks }) {
     const lines = keys
       .filter((key) => lineOf(history, key)?.avg.some((value) => known(value) !== null))
       .map((key) => {
         const port = Number(ENGINE_KEY.exec(key)[1]);
-        const holder = holderOnPort(summary, port);
-        const [first] = holder ? cardsHeld(holder) : [];
-        const look = first ? cardStyle(first.index) : { ...SERVER_STYLE, mark: "" };
-        const place = drawn.get(look.token) ?? 0;
-        drawn.set(look.token, place + 1);
-        const patterns = patternsFrom(look.dash);
-        const dash = patterns[place % patterns.length];
-        const { short, full } = enginesOnPort(runs, port, holder);
+        const { short, full } = enginesOnPort(runs, port, holderOnPort(summary, port));
         const more = full.length - MAX_NAMED;
         // An answer that was cut may lack older ones.
         const count = `${full.length}${runs?.truncated ? "+" : ""} engines`;
@@ -1493,8 +1593,7 @@
           port: `port ${port}`,
           name: short.length > 1 ? `port ${port} · ${count}` : (short[0] ?? null),
           title: full.slice(0, MAX_NAMED).join("; ") + (more > 0 ? ` and ${more} more` : ""),
-          style: { ...look, dash },
-          sample: dashSample(dash),
+          style: styleOfModel(looks, full.length === 1 ? full[0] : null),
         };
       });
     return lines.map(({ port, name, ...line }) => {
@@ -1502,6 +1601,107 @@
       const named = alone ? name : `${name}, ${port}`;
       return { ...line, label: name === null ? port : named };
     });
+  }
+
+  // Which engine wrote what on a port that several had in the range: one entry per engine
+  // and model with something in the history, in the order of their first step, and one
+  // without a name for the steps in which nobody is known on the port. only: which steps
+  // are its own. Empty when none of them has a step here.
+  const NEAR_RUN_S = 60;
+  function enginesInTime(line, { t, stepS }, answer, port, holder) {
+    const spans = runsOf(answer)
+      .filter((run) => portOf(run) === port)
+      .map((run) => {
+        // Another holder is on the port by now: this one is gone, only its end is not told yet.
+        const left = known(run.endedAtS) === null && holder !== null && holder.id !== run.id;
+        return { who: run, fromS: run.firstSeenS, toS: left ? run.lastSeenS : (known(run.endedAtS) ?? Infinity) };
+      });
+    if (holder !== null && !spans.some(({ who, toS }) => who.id === holder.id && toS === Infinity)) {
+      spans.push({ who: holder, fromS: Math.max(-Infinity, ...spans.map(({ toS }) => toS)), toS: Infinity });
+    }
+    // The one with most of the step, else the nearest: a page is read a little after the list.
+    const near = Math.max(stepS, NEAR_RUN_S);
+    const ownerAt = (atS) => {
+      const shares = spans
+        .map(({ who, fromS, toS }) => ({ who, fromS, share: Math.min(toS, atS + stepS) - Math.max(fromS, atS) }))
+        .filter(({ share }) => share > -near)
+        .sort((a, b) => b.share - a.share || b.fromS - a.fromS);
+      return shares[0]?.who ?? null;
+    };
+    const parts = new Map();
+    line.avg.forEach((value, step) => {
+      if (known(value) === null) return;
+      const who = ownerAt(t[step]);
+      const full = who === null ? null : holderText(who);
+      if (!parts.has(full)) parts.set(full, { full, short: who && holderText(who, { short: true }), only: t.map(() => false) });
+      parts.get(full).only[step] = true;
+    });
+    const found = [...parts.values()];
+    if (found.every(({ full }) => full === null)) return [];
+    // The same short name from two places is still two models.
+    return found.map((part) => ({ ...part, name: found.some((other) => other !== part && other.short === part.short) ? part.full : part.short }));
+  }
+
+  // The look of the model that began as this one of all. After as many as there are colours
+  // they begin again, with other patterns.
+  function modelLook(place) {
+    const { token, dash: own } = cardStyle(place);
+    const patterns = patternsFrom(own);
+    const dash = patterns[Math.floor(place / CARD_STYLES.length) % patterns.length];
+    return { style: { ...SERVER_STYLE, token, mark: "", dash }, sample: dashSample(dash) };
+  }
+
+  // The runs of the range whose engine was read, the newest first: which model it was, on
+  // which cards, from when to when, and how fast it wrote. place: where it lies in the
+  // range, in percent. look: that of its line in the panel above, or without one that of its
+  // engine and model. mean is over the whole run, highest that of the steps in the range.
+  // more: how many there are besides.
+  const MAX_ENGINE_RUNS = 12;
+  function engineRuns(answer, { keys, history, summary, looks = modelLooks(answer, summary), ...range }) {
+    const lines = history ? engineLines({ keys, history, summary, runs: answer, looks }) : [];
+    const found = runsOf(answer).flatMap((run) => {
+      const port = portOf(run);
+      if (port === null) return [];
+      const times = runTimes(run, answer, range);
+      const open = known(run.endedAtS) === null;
+      const place = open && run.firstSeenS > range.toS ? { left: 100, width: 0 } : placeInRange(run.firstSeenS, times.toS, range);
+      return place ? [{ run, port, times, open, place }] : [];
+    });
+    found.sort((a, b) => b.open - a.open || b.times.toS - a.times.toS || b.run.firstSeenS - a.run.firstSeenS || (a.run.id < b.run.id ? -1 : 1));
+    const rows = found.slice(0, MAX_ENGINE_RUNS).map(({ run, port, times, place }) => {
+      const key = `engine.${port}.out`;
+      const full = holderText(run);
+      const own = lines.filter(({ key: name, of = name }) => of === key);
+      const line = own.find((each) => each.full === full) ?? own.find((each) => each.full === undefined);
+      const { style, sample } = line ?? looks.get(full);
+      const drawn = drawnLine(history, line ?? { key });
+      const steps = (drawn?.max ?? drawn?.avg ?? []).filter((value, step) => known(value) !== null && history.t[step] + history.stepS > run.firstSeenS && history.t[step] <= times.toS);
+      return {
+        key: runKey(run),
+        line: line?.key ?? null,
+        look: { token: style.token, sample },
+        who: holderText(run, { short: true }),
+        cards: shortCards(run.cards),
+        place,
+        state: times.state,
+        before: run.firstSeenS < range.fromS,
+        from: times.began,
+        to: { running: "still running", ended: times.ended }[times.state] ?? `after ${times.ended}`,
+        length: times.length,
+        mean: FORMATS.tokens(run.usage?.tokensOutPerS),
+        highest: FORMATS.tokens(steps.length === 0 ? null : steps.reduce((most, value) => Math.max(most, value))),
+        text: runText(run, answer, range, { full: true }),
+      };
+    });
+    return { rows, more: found.length - rows.length, cut: Boolean(answer?.truncated) };
+  }
+
+  // "GPU 0 to 3", "GPU 0, 2": the cards of a run where there is little room.
+  function shortCards(indexes) {
+    const sorted = [...indexes].sort((a, b) => a - b);
+    if (sorted.length === 0) return NOT_REPORTED;
+    const inRow = sorted.length > 2 && sorted.at(-1) - sorted[0] === sorted.length - 1;
+    return `GPU ${inRow ? `${sorted[0]} to ${sorted.at(-1)}` : sorted.join(", ")}`;
   }
 
   // What an engine says about itself, under its holder's row; null without a
@@ -1524,6 +1724,23 @@
     return { text: parts.join(" · "), title: ENGINE_TITLE };
   }
 
+  // The same in parts, for the head over the cards of a holder; null without a line. A part
+  // is "" where there is nothing to say of it, and note says that nothing is known.
+  function engineParts(engines, holderId) {
+    const figures = enginesOf(engines).find((entry) => entry.holderId === holderId);
+    if (!figures) return null;
+    const { requestsRunning, requestsWaiting, tokensOutPerS, firstTokenS } = figures;
+    const nothing = [requestsRunning, requestsWaiting, tokensOutPerS, firstTokenS].every((value) => known(value) === null);
+    if (nothing) return { tokens: "", queue: "", firstToken: "", note: ENGINE_UNKNOWN_TEXT, title: "" };
+    return {
+      tokens: known(tokensOutPerS) === null ? `${NOT_REPORTED} tokens/s` : FORMATS.tokens(tokensOutPerS),
+      queue: `${FORMATS.requests(requestsRunning)} running, ${FORMATS.requests(requestsWaiting)} waiting`,
+      firstToken: known(firstTokenS) === null ? "" : `first token ${FORMATS.seconds(firstTokenS)}`,
+      note: "",
+      title: ENGINE_TITLE,
+    };
+  }
+
   // ---------------------------------------------------------------- runs
 
   // HostRuns, the answer of /api/host/runs: a run is a holder from the first
@@ -1533,6 +1750,7 @@
   // recorded belongs to it, so nothing of their cards, engine or model is known. Its id is the
   // key. A server from before them sends no such field.
   const recordedOf = (answer) => (Array.isArray(answer?.recorded) ? answer.recorded : []);
+  const byBeginning = (runs) => [...runs].sort((a, b) => a.firstSeenS - b.firstSeenS || (a.id < b.id ? -1 : 1));
   // The holder's id alone may come back after a stretch nobody saw.
   const runKey = ({ id, firstSeenS }) => `${id}@${firstSeenS}`;
   // A start this little before the first sight is the time until the next list
@@ -1621,6 +1839,19 @@
     };
   }
 
+  // Since when a holder is there and for how long: by its run that goes on (run, or null; answer
+  // and range are the runs'), else by its own start. "" where that is not known. atMs: when
+  // the holders were read.
+  function heldTimes({ startedAtS }, { run, answer, range, atMs }) {
+    if (run) {
+      const { began, length } = runTimes(run, answer, range);
+      return { since: began, lasted: length };
+    }
+    if (known(startedAtS) === null || known(atMs) === null) return { since: "", lasted: "" };
+    const nowS = atMs / 1000;
+    return { since: whenText(startedAtS, { toS: nowS, rangeS: range.rangeS }), lasted: runningText(nowS - startedAtS) };
+  }
+
   // What the cards of a run did meanwhile (HostRunUsage), in words. usage: null
   // when that is not known; a server from before these figures sends no field.
   const tellsUsage = (answer) => runsOf(answer).some(({ usage }) => usage !== undefined);
@@ -1695,7 +1926,7 @@
       `busy ${busy}${busy === NOT_REPORTED ? "" : " on average"}`,
       energy === NOT_REPORTED ? `energy ${energy}` : energy,
     ];
-    if (full) parts.push(`mean power ${power}`, `hottest ${hottest}`);
+    if (full) parts.push(`average power ${power}`, `hottest ${hottest}`);
     return `${subject}: ${parts.join(", ")}.${full && covered ? ` Figures for ${covered}.` : ""}`;
   }
 
@@ -1881,10 +2112,10 @@
   // One lane per card shown, with places in percent of the range, and one for the runs
   // known from their record alone. fromS, toS: the range drawn, which is the charts' own;
   // it may end a little after the answer. row: runs that share a card at the same time lie
-  // below each other.
-  function runBand(answer, { cards, rangeS, fromS = answer.fromS, toS = answer.toS, old = false }) {
+  // below each other. looks: with them (modelLooks) every segment has the colour of its model.
+  function runBand(answer, { cards, rangeS, fromS = answer.fromS, toS = answer.toS, old = false, looks = null }) {
     const range = { fromS, toS, rangeS, old };
-    const runs = [...runsOf(answer)].sort((a, b) => a.firstSeenS - b.firstSeenS || (a.id < b.id ? -1 : 1));
+    const runs = byBeginning(runsOf(answer));
     const unread = unreadStretches(answer, range).flatMap((stretch) => {
       const place = placeInRange(stretch.fromS, stretch.toS, range);
       if (!place || place.width === 0) return [];
@@ -1910,6 +2141,7 @@
             before: run.firstSeenS < fromS,
             label: holderText(run, { short: true }),
             text: runText(run, answer, range),
+            ...(looks && { token: looks.get(holderText(run)).style.token }),
           },
         ];
       });
@@ -1996,7 +2228,7 @@
         known(coveredS) === null || known(tokensCoveredS) === null ? null : Math.min(coveredS, tokensCoveredS),
     },
     power: {
-      label: "Mean power",
+      label: "Average power",
       unit: " W",
       write: threeDigits,
       differences: IN_PERCENT,
@@ -2505,7 +2737,7 @@
     const alone = configurations.every(({ statistics }) => (statistics?.count ?? 0) < 2);
     const count = configurations.length;
     return {
-      line: `Runs compared (${count} ${count === 1 ? "configuration" : "configurations"})`,
+      line: `Compare configurations (${count})`,
       figure: chosen,
       choices: [...figures].map(([name, { label }]) => ({ name, label })),
       // Whether a run here has a record of its own, and so a label.
@@ -2559,11 +2791,10 @@
     title: "Energy",
     sentence:
       "An estimate from the cards' own power figures at the Monitor's sampling pace, without the rest of the server. A plain figure stands for the whole time when at least nine tenths of it were read; \"at least\" is what the readings give.",
-    hint: 'Choose "Cards" above for each card\'s share.',
     apart:
       "The cards' figures do not add up to the total: a card may have been read for less of the time, or the server has a card that is not listed here.",
   };
-  const NO_BARS_TEXT = "Choose 24 h for a bar per hour, 7 d or 30 d for a bar per day.";
+  const NO_BARS_TEXT = "Choose 24 h for a bar per hour, 7 days or 30 days for a bar per day.";
   const NO_ENERGY_TEXT = "No data in this range";
   // The cards' figures and the total are the same up to this share of the total.
   const SAME_SHARE = 0.01;
@@ -3044,7 +3275,7 @@
   function happeningText({ kind, unseen, run }) {
     const who = holderText(run, { short: true });
     const where = `${who} on ${run.cards.map((index) => `GPU ${index}`).join(", ")}`;
-    if (kind === "run-began" && unseen) return `A run was already going: ${where} (it began while the holders were not read)`;
+    if (kind === "run-began" && unseen) return `A run was already going: ${where} (it began while the processes on the cards were not read)`;
     if (kind === "run-began") return `A run began: ${where}`;
     const seconds = (run.endedUnseen ? run.lastSeenS : (known(run.endedAtS) ?? run.lastSeenS)) - countedFromS(run);
     if (!run.endedUnseen) return `A run ended after ${run.beganUnseen ? "at least " : ""}${heldText(seconds)}: ${who}`;
@@ -3115,7 +3346,7 @@
     const sentences = [];
     if (nothing.length > 0) sentences.push(`Nothing was watched ${stretchesText(nothing, range)}: what happened then is not known.`);
     if (holders.length > 0) {
-      sentences.push(`Who held the cards was not read ${stretchesText(holders, range)}: runs that began or ended then are told later or not at all.`);
+      sentences.push(`The processes on the cards were not read ${stretchesText(holders, range)}: runs that began or ended then are told later or not at all.`);
     }
     return sentences.join(" ");
   }
@@ -3123,7 +3354,7 @@
   // The same in a few words, for the line that opens the list.
   function unwatchedMark(answer, { rangeS }) {
     if ((answer?.unknown ?? []).length > 0) return "not watched all the time";
-    return holdersOnlyUnread(answer, rangeS).length > 0 ? "holders not read all the time" : "";
+    return holdersOnlyUnread(answer, rangeS).length > 0 ? "processes not read all the time" : "";
   }
 
   // Does the answer have other concerns without an end than the summary says hold
@@ -3137,6 +3368,7 @@
 
   const HostMonitorData = {
     CARDS_PLACE,
+    CARD_FIGURES,
     CARD_STYLES,
     CUT_TEXT,
     ENERGY_PANEL,
@@ -3157,6 +3389,8 @@
     RECORDED_CUT_TEXT,
     SERVICES_PLACE,
     SUMMARY_STYLE,
+    USUAL_FIGURE,
+    USUAL_MODE,
     axisFor,
     barSpan,
     cardKey,
@@ -3173,18 +3407,25 @@
     energyEdges,
     energyPanel,
     engineLine,
+    engineParts,
     enginePorts,
+    engineRuns,
     eventRows,
+    figureNamed,
+    figureOf,
+    figureShows,
     eventsBehind,
     extraPanels,
     groupRows,
     groupsSentence,
     healthFacts,
     heldFigure,
+    heldTimes,
     heldValue,
     heldWords,
     holderLine,
     holderName,
+    holderParts,
     holderRows,
     holderText,
     holderUsage,
@@ -3197,6 +3438,7 @@
     legendFor,
     limitsFor,
     mergeHistories,
+    modelLooks,
     momentText,
     namedCard,
     nearestInTime,
@@ -3217,6 +3459,7 @@
     runningText,
     sensorRows,
     shareOfRange,
+    shortCards,
     stateLine,
     steadyFigures,
     styleOf,

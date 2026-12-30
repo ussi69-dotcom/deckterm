@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   SETTINGS,
@@ -243,6 +243,7 @@ describe("the host monitor's settings", () => {
       // The folder may be written in another form, and has a default.
       { DECKTERM_STATE_DIR: "/srv/example/./state/", [name]: " /srv/example/state/host-monitor-reader.json " },
       { HOME: "/home/example", [name]: "/home/example/.deckterm/host-monitor-reader.json" },
+      { [name]: `${homedir()}/.deckterm/host-monitor-reader.json` },
     ]) {
       expect(checkSettings(env)).toEqual([
         {

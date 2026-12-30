@@ -223,13 +223,16 @@ const personStatus = ({ disabled = true, source = "cloudflare_access" } = {}) =>
   roots: [],
 });
 
-// Runs with the account flag as it is after a page load, and leaves it so.
+// Runs with the account flag as it is after a page load, and leaves it so. What
+// a status answer said about Setup is taken back too: other test files run in
+// the same process.
 async function withFreshFlag(run) {
   AccessDenied.setCallerAccountOff(false);
   try {
     await run();
   } finally {
     AccessDenied.setCallerAccountOff(false);
+    AccessDenied.clearCallerMaySetup();
   }
 }
 
@@ -893,7 +896,7 @@ test("nothing the person presses sends a request while the account is turned off
     let explained = 0;
     const SessionActions = require("./session-actions.js");
     const AgentOverview = require("./agent-overview.js");
-    const git = { show: async () => void asked.push("GET /api/git/status"), hide() {} };
+    const git = { show: async () => void asked.push("GET /api/git/status"), hide() {}, state: { cwd: "/other" } };
     const page = buildMethods(
       [
         "scheduleTerminalClose",
@@ -907,6 +910,7 @@ test("nothing the person presses sends a request while the account is turned off
         "undoRecentSessionClose",
         "openSettings",
         "openFileExplorer",
+        "switchGitBranchFromPalette",
       ],
       {
         window: { AccessDenied, SessionActions, AgentOverview, gitManager: git },
@@ -949,6 +953,7 @@ test("nothing the person presses sends a request while the account is turned off
     page.createTerminal = async () => void asked.push("create");
     page.estimateInitialTerminalSize = () => ({ cols: 80, rows: 24 });
     page.isIdeModeActive = () => true;
+    page.commandPaletteGitCache = new Map();
     page.editorTabs = { openSettings: () => asked.push("Settings") };
     page.getActiveWorkspaceContext = () => ({ workspaceId: "ws-1", cwd: "/x" });
     page.isWindowedSurfaces = () => false;
@@ -971,6 +976,7 @@ test("nothing the person presses sends a request while the account is turned off
       Settings: () => page.openSettings(),
       Files: () => page.openFileExplorer(),
       Git: () => page.openGitPanel(),
+      "a branch in an open command palette": () => page.switchGitBranchFromPalette("/x", "next"),
       "the close of a tab": () => page.scheduleTerminalClose("t1", { label: "proj", canUndo: true }),
     };
     for (const [name, press] of Object.entries(presses)) {
@@ -994,7 +1000,7 @@ test("nothing the person presses sends a request while the account is turned off
 test("a press in an open Git panel sends nothing while the account is turned off, and the panel's own reads show the sentence", () =>
   withFreshFlag(async () => {
     const GitScm = require("./git-scm.js");
-    const { formatGitError, gitDiskSide, gitShowSide } = require("./git-error.js");
+    const { discardKeptNote, formatGitError, gitDiskSide, gitShowSide } = require("./git-error.js");
     const { GitStatusStore } = require("./git-status-store.js");
     const asked = [];
     let explained = 0;
@@ -1020,9 +1026,10 @@ test("a press in an open Git panel sends nothing while the account is turned off
       commitWith: [{ message: "one" }],
     };
     const git = buildMethods(
-      [...Object.keys(presses), "refresh", "showPatchDiff", "fetchDiffSource", "fetchRevisionContent", "statusAbsPath", "renderStatusFailure"],
+      [...Object.keys(presses), "refresh", "showPatchDiff", "fetchDiffSource", "fetchRevisionContent", "statusAbsPath", "renderStatusFailure", "clearDiff"],
       {
         ...GitScm,
+        discardKeptNote,
         formatGitError,
         gitDiskSide,
         gitShowSide,
@@ -1068,9 +1075,10 @@ test("a press in an open Git panel sends nothing while the account is turned off
           historyCwd: "/x",
           branches: {},
           selectedPath: "a.txt",
-          timelineEntries: [{ hash: "abc", shortHash: "abc", isRoot: true }],
+          timelineEntries: [{ hash: "abc", shortHash: "abc" }],
         };
         git._timelineRequest = 0;
+        git._diffRequest = 0;
         asked.length = 0;
         explained = 0;
         const result = await git[name](...args);
@@ -1464,14 +1472,12 @@ function historyDiff(answers, asked) {
   );
   const drawn = [];
   Object.assign(git, {
+    _diffRequest: 0,
     panel: { querySelector: () => element },
     state: {
       cwd: "/x",
       timelinePath: "a.txt",
-      timelineEntries: [
-        { hash: "new", shortHash: "new" },
-        { hash: "old", shortHash: "old", isRoot: true },
-      ],
+      timelineEntries: require("./git-timeline.js").buildTimelineEntries([{ hash: "new" }, { hash: "old" }]),
     },
     escapeHtml: (text) => String(text).replaceAll("<", "&lt;").replaceAll(">", "&gt;"),
     renderMergeDiff: async (...args) => void drawn.push(args),
@@ -1490,16 +1496,32 @@ test("Git panel history: a side that could not be read is told in place of the d
   }
 });
 
-test("Git panel history: a file that is not there at a commit, and the side before its first commit, stay empty", async () => {
+test("Git panel history: a file that is not there at a commit is an empty side", async () => {
   const absent = historyDiff({ old: NO_FILE, new: textAnswer("2") });
   await absent.git.showTimelineDiff(0);
   expect(absent.drawn).toEqual([["", "2", "a.txt"]]);
-  // Nothing comes before the first commit, so the server is not asked for it.
-  const asked = [];
-  const first = historyDiff({ old: textAnswer("1") }, asked);
-  await first.git.showTimelineDiff(1);
-  expect(first.drawn).toEqual([["", "1", "a.txt"]]);
-  expect(asked).toEqual(["old"]);
+});
+
+// The commit that added the file, a first commit, or the end of a cut list: the
+// server says which.
+test("Git panel history: the last row compares with the commit's parent, and says so when that is not on the disk", async () => {
+  for (const [parent, before] of [
+    [textAnswer("0"), "0"],
+    [NO_FILE, ""],
+    [NO_COMMIT, ""],
+  ]) {
+    const asked = [];
+    const { git, drawn } = historyDiff({ "old~1": parent, old: textAnswer("1") }, asked);
+    await git.showTimelineDiff(1);
+    expect(asked).toEqual(["old~1", "old"]);
+    expect(drawn).toEqual([[before, "1", "a.txt"]]);
+  }
+  const message = "The history of this copy ends here, so the older side is not on the server's disk.";
+  const edge = { status: 409, json: async () => ({ error: "Git show failed", message }) };
+  const { git, element, drawn } = historyDiff({ "old~1": edge, old: textAnswer("1") });
+  await git.showTimelineDiff(1);
+  expect(drawn).toEqual([]);
+  expect(element.innerHTML).toBe(`<p class="error">Git show failed: ${message}</p>`);
 });
 
 // The panel's ordinary diff of a.txt. `disk`: the answer of the files route,
@@ -1527,6 +1549,7 @@ async function panelDiff(mode, answers, { disk = textAnswer("disk"), file = { pa
     APP.indexOf("\nclass GitManager {"),
   );
   Object.assign(git, {
+    _diffRequest: 0,
     panel: { querySelector: () => element },
     state: { cwd: "/x", root: "/x", diffMode: mode, selectedCommit: commit },
     findFile: () => file,
@@ -1629,8 +1652,8 @@ async function openDiffTabWith(ref, answers, { disk = textAnswer("disk"), status
     },
   });
   page.gitStatusStore = { getStatus: async () => status };
-  await page.mountEditorDiffTab(host, { ref: { cwd: "/x", relPath: "a.txt", ...ref } });
-  return { drawn, notices, asked, shown: host.children.map((el) => [el.tag, el.className, el.textContent]) };
+  const result = await page.mountEditorDiffTab(host, { ref: { cwd: "/x", relPath: "a.txt", ...ref } });
+  return { result, drawn, notices, asked, shown: host.children.map((el) => [el.tag, el.className, el.textContent]) };
 }
 
 test("IDE diff tab: a side that could not be read is told in place of the diff, in every mode", async () => {
@@ -1647,12 +1670,136 @@ test("IDE diff tab: a side that could not be read is told in place of the diff, 
         const tab = await openDiffTabWith(ref, { ...answers, [failing]: answer });
         expect([ref.mode, failing, tab.drawn]).toEqual([ref.mode, failing, []]);
         expect(tab.shown).toEqual([["p", "muted", sentence]]);
+        expect(tab.result).toBe(false); // the tab bar asks again when it is selected again
       }
     }
   }
   // The commit itself is not there.
   const gone = await openDiffTabWith({ mode: "commit", commit: "c1" }, { "c1~1": NO_COMMIT, c1: NO_COMMIT });
   expect([gone.drawn, gone.shown]).toEqual([[], [["p", "muted", "Commit not found"]]]);
+});
+
+test("IDE diff tab: at a reload it goes only on a malformed reference or a refusal; after any other answer, or none, it stays", async () => {
+  const EditorTabs = require("./editor-tabs.js");
+  const text = textAnswer("x");
+  const canReopen = (ref, answers, disk = text) => {
+    const show = showRoute(answers);
+    const page = buildMethods(["canReopenTab", "canReopenDiffTab", "gitRepoRoot", "gitRepoRootUnknown"], {
+      ...require("./git-scm.js"),
+      fetch: (url) => (url.startsWith("/api/files/content?") ? Promise.resolve(disk) : show(url)),
+      window: { EditorTabs },
+    });
+    page.gitStatusStore = { getStatus: async () => GIT_STATUS };
+    return page.canReopenTab(EditorTabs.makeDiffTab({ cwd: "/x", relPath: "a.txt", ...ref }));
+  };
+  for (const [ref, commits] of [
+    [{ mode: "commit", commit: "c1" }, ["c1~1", "c1"]],
+    [{ mode: "staged" }, ["HEAD", "INDEX"]],
+    [{ mode: "working" }, ["HEAD"]],
+  ]) {
+    for (const failing of commits) {
+      for (const [answer, stays] of [
+        [jsonAnswer(409, { error: "Git show failed", message: NOT_HERE }), true],
+        [jsonAnswer(502, { error: "Git show failed", message: "fatal: odd" }), true],
+        [NO_FILE, true],
+        [jsonAnswer(400, { error: "Git show failed" }), false],
+        [jsonAnswer(403, USER_DISABLED), false],
+        [jsonAnswer(401, {}), false],
+        [jsonAnswer(429, {}), true],
+        [jsonAnswer(500, {}), true],
+        [null, true],
+      ]) {
+        const answers = Object.fromEntries(commits.map((commit) => [commit, text]));
+        expect([ref.mode, failing, answer?.status, await canReopen(ref, { ...answers, [failing]: answer })]).toEqual([
+          ref.mode,
+          failing,
+          answer?.status,
+          stays,
+        ]);
+      }
+    }
+  }
+  // The file on the disk of a working-tree diff: a deleted one is an empty side.
+  const refused = { error: "Forbidden path", reason: "no_matching_root" };
+  for (const [disk, stays] of [
+    [jsonAnswer(403, { ...refused, missing: true }), true],
+    [jsonAnswer(404, { error: "Cannot read file", reason: "not_found" }), true],
+    [jsonAnswer(403, refused), false],
+    [jsonAnswer(403, { ...refused, missing: "yes" }), false],
+    [jsonAnswer(403, null), false],
+    [jsonAnswer(400, { error: "Not a file" }), false],
+    [jsonAnswer(500, {}), true],
+  ]) {
+    expect([await disk.json(), await canReopen({ mode: "working" }, { HEAD: text }, disk)]).toEqual([
+      await disk.json(),
+      stays,
+    ]);
+  }
+  const unread = jsonAnswer(409, { error: "Git show failed", message: NOT_HERE });
+  expect(await canReopen({ mode: "conflict" }, { STAGE2: unread, STAGE3: unread })).toBe(true);
+  // One side without an answer does not outweigh the refusal of the other.
+  expect(await canReopen({ mode: "staged" }, { INDEX: jsonAnswer(403, USER_DISABLED) })).toBe(false);
+  // What the tab shows then is the test above.
+});
+
+// `answers` by path of the file, null = no answer at all.
+function fileTabPage(answers) {
+  const EditorTabs = require("./editor-tabs.js");
+  const { FileEditor } = require("./file-editor.js");
+  const asked = [];
+  const fetch = async (url) => {
+    const path = new URL(url, "http://page.test").searchParams.get("path");
+    asked.push(path);
+    if (!answers[path]) throw new TypeError("Failed to fetch");
+    return answers[path];
+  };
+  const page = buildMethods(["canReopenTab", "mountEditorFileTab"], {
+    fetch,
+    document: { createElement: (tag) => ({ tag }) },
+    window: { EditorTabs },
+  });
+  const closed = [];
+  page.fileEditor = new FileEditor({ fetchImpl: fetch, alertImpl: (text) => closed.push(`alert: ${text}`) });
+  page.editorTabs = { closeKey: (key) => void closed.push(key) };
+  return { page, asked, closed, EditorTabs };
+}
+const FILE_ANSWERS = [
+  // [answer, the sentence of a tab that stays, or null for one that goes]
+  [jsonAnswer(404, { error: "Cannot read file", reason: "not_found" }), null],
+  [jsonAnswer(403, { error: "Forbidden path", reason: "no_matching_root", missing: true }), null],
+  [jsonAnswer(403, USER_DISABLED), null],
+  [
+    jsonAnswer(429, { error: "Too many requests" }),
+    AccessDenied.refusalText({ error: "Too many requests" }, { status: 429, fallback: "" }),
+  ],
+  [jsonAnswer(500, { error: "The disk is full" }), "The disk is full"],
+  [jsonAnswer(502, {}), "Cannot open file for editing"],
+  [jsonAnswer(413, { error: "File too large to edit" }), "File too large to edit"],
+  [null, "Cannot open file for editing"],
+];
+
+test("IDE file tab: at a reload it goes only when the answer says that the file is not there or not allowed, after one request", async () => {
+  for (const [answer, sentence] of [[textAnswer("x"), "opens"], ...FILE_ANSWERS]) {
+    const { page, asked, EditorTabs } = fileTabPage({ "/x/a.txt": answer });
+    const stays = await page.canReopenTab(EditorTabs.makeFileTab("/x/a.txt"));
+    expect([answer?.status, stays, asked]).toEqual([answer?.status, sentence !== null, ["/x/a.txt"]]);
+  }
+});
+
+test("IDE file tab: one that could not be read stays open and says why; one that is not there or not allowed is closed", async () => {
+  for (const [answer, sentence] of FILE_ANSWERS) {
+    const { page, closed, EditorTabs } = fileTabPage({ "/x/a.txt": answer });
+    const host = { children: [], replaceChildren(...els) { this.children = els; } };
+    const tab = EditorTabs.makeFileTab("/x/a.txt");
+    const shown = await page.mountEditorFileTab(host, tab);
+    expect([answer?.status, closed, host.children.map((el) => [el.tag, el.className, el.textContent])]).toEqual(
+      sentence === null
+        ? [answer?.status, [EditorTabs.tabKey(tab)], []]
+        : [answer?.status, [], [["p", "muted", sentence]]],
+    );
+    // The tab bar asks again for a body that could not be shown.
+    if (sentence) expect(shown).toBe(false);
+  }
 });
 
 test("IDE diff tab: a file that is not there, and the side before the first commit, stay empty", async () => {

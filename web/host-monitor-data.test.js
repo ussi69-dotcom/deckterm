@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   CARDS_PLACE,
+  CARD_FIGURES,
   CARD_STYLES,
   ENERGY_PANEL,
   ENGINE_PANEL,
@@ -15,6 +16,8 @@ import {
   RANGES,
   SERVICES_PLACE,
   SUMMARY_STYLE,
+  USUAL_FIGURE,
+  USUAL_MODE,
   axisFor,
   cardStyle,
   cardsNow,
@@ -31,8 +34,12 @@ import {
   concernText,
   engineLine,
   enginePorts,
+  engineRuns,
   eventRows,
   extraPanels,
+  figureNamed,
+  figureOf,
+  figureShows,
   groupRows,
   groupsSentence,
   healthFacts,
@@ -45,6 +52,7 @@ import {
   legendFor,
   limitsFor,
   mergeHistories,
+  modelLooks,
   momentText,
   newestValue,
   panelForSeries,
@@ -144,17 +152,17 @@ const heldSummary = (cause, { quietState = "on", ...overrides } = {}) => {
 };
 
 describe("ranges", () => {
-  test("seven ranges from five minutes to thirty days, 15 minutes first shown", () => {
+  test("seven ranges from five minutes to thirty days, 6 hours first shown", () => {
     expect(RANGES.map(({ label, seconds }) => [label, seconds])).toEqual([
       ["5 min", 300],
       ["15 min", 900],
       ["1 h", 3600],
       ["6 h", 21600],
       ["24 h", 86400],
-      ["7 d", 604800],
-      ["30 d", 2592000],
+      ["7 days", 604800],
+      ["30 days", 2592000],
     ]);
-    expect(RANGES.filter((range) => range.initial).map((range) => range.seconds)).toEqual([900]);
+    expect(RANGES.filter((range) => range.initial).map((range) => range.seconds)).toEqual([21_600]);
   });
 
   // The rule of query() in backend/services/host-monitor-store.ts: samples up
@@ -506,6 +514,7 @@ describe("what a chart is given", () => {
       // The name is written beside the chart: inside it, it would lie over lines.
       limits: [{ value: 300, label: "" }],
       syncKey: "host-monitor",
+      axisWidth: 72,
       highlight: "gpu.1.power",
     });
     expect(format(1500)).toBe("1.50 kW");
@@ -1197,6 +1206,27 @@ describe("the rows of the holders' table", () => {
   });
 });
 
+describe("the choice of a figure for the cards' charts", () => {
+  test("power is the usual one, for all cards together; the last choice has every chart of the cards", () => {
+    expect([USUAL_MODE, USUAL_FIGURE]).toEqual(["summary", "power"]);
+    expect(CARD_FIGURES.map(({ label }) => label)).toEqual(["Power", "Busy", "Memory", "Temperature", "All four"]);
+    const ofCards = PANELS.filter((panel) => !isServerPanel(panel)).map(({ series }) => series);
+    expect([...CARD_FIGURES.at(-1).series].sort()).toEqual(ofCards.sort());
+  });
+
+  test("which choice shows a chart alone, and which charts are in view with a choice", () => {
+    expect(["gpus.power", "gpus.util", "gpus.mem", "gpus.temp", "host.cpu", "engines.out", "nothing"].map(figureOf)).toEqual([
+      "power", "busy", "memory", "temperature", null, null, null,
+    ]);
+    const shown = (id) => [...PANELS, ENGINE_PANEL].map(({ series }) => series).filter((series) => figureShows(id, series));
+    // The server's and the engines' charts do not follow it.
+    const others = ["host.cpu", "host.mem", "host.load", "engines.out"];
+    expect(shown("busy")).toEqual(["gpus.util", ...others]);
+    expect(shown("all")).toEqual(["gpus.util", "gpus.mem", "gpus.temp", "gpus.power", ...others]);
+    expect([figureNamed("memory")?.label, figureNamed("noise"), figureNamed(null)]).toEqual(["Memory", null, null]);
+  });
+});
+
 test("colours, marks and dashes: a token per card, four dash patterns, one summary line", () => {
   expect(CARD_STYLES.map((style) => style.token)).toEqual([0, 1, 2, 3, 4, 5, 6, 7].map((i) => `--chart-gpu-${i}`));
   const dashes = CARD_STYLES.map((style) => JSON.stringify(style.dash));
@@ -1522,7 +1552,7 @@ describe("what a run used", () => {
   test("the figures of a row, each with its unit, and all of them in its text", () => {
     expect(row(usage())).toMatchObject({ busy: "87%", energy: "192 Wh", power: "640 W", hottest: "78 °C", covered: "" });
     expect(row(usage()).text).toEndWith(
-      "for 6 min. Its cards: busy 87% on average, 192 Wh, mean power 640 W, hottest 78 °C.",
+      "for 6 min. Its cards: busy 87% on average, 192 Wh, average power 640 W, hottest 78 °C.",
     );
   });
 
@@ -1538,14 +1568,14 @@ describe("what a run used", () => {
     expect(row(null).text).toEndWith("for 6 min. Its cards: n/a.");
     const none = usage({ utilPercent: null, powerW: null, energyWh: null, hottestC: null, coveredS: 0 });
     expect(row(none)).toMatchObject({ ...nothing, covered: "none of 18 min" });
-    expect(row(none).text).toContain("Its cards: busy n/a, energy n/a, mean power n/a, hottest n/a.");
+    expect(row(none).text).toContain("Its cards: busy n/a, energy n/a, average power n/a, hottest n/a.");
     expect(row(usage({ utilPercent: 0 })).busy).toBe("0%");
   });
 
   test("less than nine tenths covered: at least that much, and how much the figures cover", () => {
     const partly = row(usage({ coveredS: 540, lengthS: 780 }));
     expect(partly).toMatchObject({ busy: "87%", energy: "at least 192 Wh", covered: "9 of 13 min" });
-    expect(partly.text).toEndWith("at least 192 Wh, mean power 640 W, hottest 78 °C. Figures for 9 of 13 min.");
+    expect(partly.text).toEndWith("at least 192 Wh, average power 640 W, hottest 78 °C. Figures for 9 of 13 min.");
     const covered = (coveredS, lengthS) => row(usage({ coveredS, lengthS })).covered;
     expect(covered(900, 1000)).toBe("");
     expect(covered(899, 1000)).toBe("14 of 16 min");
@@ -1619,7 +1649,7 @@ describe("what a holder has used so far", () => {
     expect(used.get("c:one")).toEqual({
       busy: "87%",
       energy: "192 Wh",
-      text: "Its cards so far: busy 87% on average, 192 Wh, mean power 640 W, hottest 78 °C.",
+      text: "Its cards so far: busy 87% on average, 192 Wh, average power 640 W, hottest 78 °C.",
     });
     // A holder newer than the answer.
     expect(used.get("p:two")).toEqual({ busy: "n/a", energy: "n/a", text: "" });
@@ -1793,11 +1823,11 @@ describe("the engines' panel", () => {
     expect(holderRows(holders({ ...vllm, settings, enginePort: 18_000 }))[0].settings).toEqual(settings);
   });
 
-  test("never more ports than fill one request: those of now, then the newest runs'", () => {
+  test("never more ports than fill one request with the power of all cards: those of now, then the newest runs'", () => {
     const many = answerOf(Array.from({ length: 40 }, (_, i) => run({ enginePort: 9000 + i })));
     const ports = enginePorts(both, many);
-    expect(ports).toHaveLength(16);
-    expect(ports.slice(0, 3)).toEqual([8000, 8001, 9026]);
+    expect(ports).toHaveLength(15);
+    expect(ports.slice(0, 3)).toEqual([8000, 8001, 9027]);
     expect(ports.at(-1)).toBe(9039);
   });
 
@@ -1839,10 +1869,10 @@ describe("the engines' panel", () => {
   const keys = ["engine.8000.out", "engine.8001.out", "engine.9000.out", "engine.9001.out", "engine.9002.out"];
   const legend = (s, options = {}) => legendFor(ENGINE_PANEL, { keys, history, summary: s, ...options });
 
-  test("a line per port with something in the range, by its holder's name and first card", () => {
+  test("a line per port with something in the range, by its holder's name and in the colour of its model", () => {
     expect(legend(both, { index: 0 }).map(({ mark, token, label, text, span }) => [mark, token, label, text, span])).toEqual([
-      ["■", "--chart-gpu-1", "vLLM · example-model-70b", "100 tokens/s", "90 to 110 tokens/s"],
-      ["▲", "--chart-gpu-2", "vLLM · another-model-8b", "1,000 tokens/s", ""],
+      ["", "--chart-gpu-0", "vLLM · example-model-70b", "100 tokens/s", "90 to 110 tokens/s"],
+      ["", "--chart-gpu-1", "vLLM · another-model-8b", "1,000 tokens/s", ""],
       ["", "--chart-summary", "port 9000", "50 tokens/s", ""],
     ]);
     expect(legend(both).map(({ card }) => card)).toEqual([null, null, null]);
@@ -1923,6 +1953,119 @@ describe("the engines' panel", () => {
     });
   });
 
+  describe("engines that followed each other on a port", () => {
+    const key = "engine.8000.out";
+    const minutes = (from, count) => Array.from({ length: count }, (_, i) => at(14, from + i));
+    const drawn = { t: minutes(16, 12), stepS: 60, series: [{ key, avg: [null, 9, 10, 11, 12, null, null, 50, 60, 70, 80, 90] }] };
+    const first = run({ id: "c:a", model: "org/a", enginePort: 8000, firstSeenS: at(14, 18), lastSeenS: at(14, 20, 50), endedAtS: at(14, 21), usage: { tokensOutPerS: 11 } });
+    const second = run({ ...held, id: "c:one", enginePort: 8000, firstSeenS: at(14, 23), cards: [3, 1, 2] });
+    const s = reading([figures()], [vllm]);
+    const input = (runs, more = {}) => chartInput(ENGINE_PANEL, { keys: [key], history: drawn, summary: s, runs: answerOf(runs), mode: "cards", ...more });
+    const shape = ({ series }) => series.map(({ label, values }) => [label, values.map((value, i) => (value === null ? -1 : i)).filter((i) => i >= 0)]);
+
+    test("each has a line of its own with its own steps, and a colour of its own", () => {
+      const { series } = input([first, second]);
+      expect(shape({ series })).toEqual([["vLLM · a", [1, 2, 3, 4]], ["vLLM · example-model-70b", [7, 8, 9, 10, 11]]]);
+      expect(series.map(({ color }) => color)).toEqual(["--chart-gpu-0", "--chart-gpu-1"]);
+      const shown = legendFor(ENGINE_PANEL, { keys: [key], history: drawn, summary: s, runs: answerOf([first, second]) });
+      expect(shown.map(({ text, title }) => [text, title])).toEqual([["n/a", "vLLM · org/a"], ["90 tokens/s", "vLLM · example-org/example-model-70b"]]);
+    });
+
+    test("one that is on the port now and in no run yet has the steps after the last end", () => {
+      expect(shape(input([first]))).toEqual([["vLLM · a", [1, 2, 3, 4]], ["vLLM · example-model-70b", [7, 8, 9, 10, 11]]]);
+    });
+
+    test("steps in which nobody is known on the port keep the port's name", () => {
+      const late = { ...first, firstSeenS: at(14, 20) };
+      expect(shape(input([late, second]))).toEqual([["port 8000", [1, 2]], ["vLLM · a", [3, 4]], ["vLLM · example-model-70b", [7, 8, 9, 10, 11]]]);
+    });
+
+    test("a row for each run whose engine was read, the newest first", () => {
+      const range = { rangeS: 900, fromS: FROM_S, toS: TO_S };
+      const told = (runs, more = {}) => engineRuns(answerOf(runs, more), { keys: [key], history: drawn, summary: s, ...range });
+      const { rows, more } = told([first, second, run({ id: "c:none" })]);
+      expect(rows.map(({ who, cards, to, length, mean, highest }) => [who, cards, to, length, mean, highest])).toEqual([
+        ["vLLM · example-model-70b", "GPU 1 to 3", "still running", "7 min", "n/a", "90 tokens/s"],
+        ["vLLM · a", "GPU 0", rows[1].to, "3 min", "11 tokens/s", "12 tokens/s"],
+      ]);
+      expect(rows[1].place).toEqual({ left: 20, width: 20 });
+      expect(rows.map(({ look }) => look.token)).toEqual(["--chart-gpu-1", "--chart-gpu-0"]);
+      expect(more).toBe(0);
+      const many = Array.from({ length: 15 }, (_, i) => run({ id: `c:${i}`, enginePort: 8000 }));
+      expect([told(many).rows.length, told(many).more]).toEqual([12, 3]);
+      expect(engineRuns(null, { keys: [], history: null, summary: null })).toEqual({ rows: [], more: 0, cut: false });
+      expect(engineRuns(answerOf([first]), { keys: [key], history: null, summary: null, ...range }).rows[0]).toMatchObject({
+        look: { token: "--chart-gpu-0", sample: "currentColor" }, highest: "n/a",
+      });
+    });
+  });
+
+  describe("a colour is a model", () => {
+    const began = (model, minute, more = {}) =>
+      run({ id: `c:${model}`, model, enginePort: 8000, firstSeenS: at(14, minute), lastSeenS: at(14, minute, 50), endedAtS: at(14, minute + 1), ...more });
+    const tokens = (looks) => [...looks].map(([full, { style }]) => [full, style.token]);
+
+    test("in the order in which each first began, whatever the order of the answer; those that no run has yet come last", () => {
+      const runs = answerOf([began("org/late", 26), began("org/early", 17), began("org/early", 28, { id: "c:again" }), run({ id: "p:script", engine: null, model: null, program: "python", account: "demo", firstSeenS: at(14, 20) })]);
+      expect(tokens(modelLooks(runs, both))).toEqual([
+        ["vLLM · org/early", "--chart-gpu-0"],
+        ["python · demo", "--chart-gpu-1"],
+        ["vLLM · org/late", "--chart-gpu-2"],
+        ["vLLM · example-org/example-model-70b", "--chart-gpu-3"],
+        ["vLLM · example-org/another-model-8b", "--chart-gpu-4"],
+      ]);
+      expect([modelLooks(null, null).size, modelLooks(answerOf([]), summary({ holders: null })).size]).toEqual([0, 0]);
+      // Of two on the cards that no run has yet, the one that started first.
+      const list = [{ ...vllm, startedAtS: 500 }, { ...other, startedAtS: 400 }];
+      expect(tokens(modelLooks(null, reading([], list))).map(([full]) => full)).toEqual(["vLLM · example-org/another-model-8b", "vLLM · example-org/example-model-70b"]);
+    });
+
+    test("the ninth has the first one's colour with another pattern", () => {
+      const nine = Array.from({ length: 9 }, (_, i) => began(`org/m${i}`, 15 + i));
+      const looks = [...modelLooks(answerOf(nine), null).values()].map(({ style: { token, dash } }) => [token, dash.join()]);
+      expect([looks[0][0], looks[8][0]]).toEqual(["--chart-gpu-0", "--chart-gpu-0"]);
+      expect(looks[8][1]).not.toBe(looks[0][1]);
+    });
+
+    test("the same in the chart, on the lanes, in the table and in the legend, also for a port with one engine", () => {
+      const key = "engine.8000.out";
+      const minutes = Array.from({ length: 15 }, (_, i) => at(14, 15 + i));
+      // Something only in the minutes of the two runs on the first port.
+      const history = { t: minutes, stepS: 60, series: [{ key, avg: minutes.map((_, i) => (i === 1 || i === 9 ? 5 : null)) }, { key: "engine.8001.out", avg: minutes.map(() => 7) }] };
+      const keys = [key, "engine.8001.out"];
+      // On port 8000 one after the other; on 8001 one alone, which began between them.
+      const runs = answerOf([began("org/a", 16), began("org/b", 24), began("org/c", 20, { enginePort: 8001, cards: [2, 3] })]);
+      const colourOf = { "vLLM · a": "--chart-gpu-0", "vLLM · c": "--chart-gpu-1", "vLLM · b": "--chart-gpu-2" };
+      const free = reading([], []);
+      const range = { rangeS: 900, fromS: FROM_S, toS: TO_S };
+      const looks = modelLooks(runs, free);
+      const ofChart = chartInput(ENGINE_PANEL, { keys, history, summary: free, runs, mode: "cards" }).series.map(({ label, color }) => [label, color]);
+      const ofLegend = legendFor(ENGINE_PANEL, { keys, history, summary: free, runs }).map(({ label, token }) => [label, token]);
+      const ofTable = engineRuns(runs, { keys, history, summary: free, ...range }).rows.map(({ who, look }) => [who, look.token]);
+      const ofLanes = runBand(runs, { cards: [0, 1, 2, 3], ...range, looks }).lanes.flatMap(({ segments }) => segments.map(({ label, token }) => [label, token]));
+      for (const told of [ofChart, ofLegend, ofTable, ofLanes]) expect(Object.fromEntries(told)).toEqual(colourOf);
+      // On both of its cards.
+      expect(ofLanes.filter(([label]) => label === "vLLM · c")).toHaveLength(2);
+      // The band on Runs keeps the colour of each lane's card.
+      expect(runBand(runs, { cards: [0], ...range }).lanes[0].segments[0]).not.toHaveProperty("token");
+    });
+  });
+
+  test("the cards' charts as Overview opens with them: one line for all cards, with the total and its limit", () => {
+    const POWER = panelForSeries("gpus.power");
+    const s = summary({ totals: { count: 4, powerW: 350, powerLimitW: 1200 } });
+    const history = { t: [0, 60], stepS: 60, series: [line("gpus.power", [300, 350])] };
+    expect(keysFor({ mode: "summary", cards: [0, 1], ports: [8000] })).toMatchObject({ "gpus.power": ["gpus.power"], "engines.out": ["engine.8000.out"] });
+    expect(valueNow(POWER, s, "summary")).toBe("Total 350 W");
+    expect(limitsFor(POWER, { summary: s, mode: "summary" })).toEqual([{ value: 1200, label: "Limit 1.20 kW" }]);
+    const input = chartInput(POWER, { keys: ["gpus.power"], history, summary: s, mode: "summary" });
+    expect(input.series.map(({ label, color, values }) => [label, color, values])).toEqual([["All cards, total", "--chart-summary", [300, 350]]]);
+    // All charts of Overview begin where its lanes do.
+    for (const panel of PANELS.filter((each) => !isServerPanel(each))) {
+      expect(panel.axisWidth).toBe(chartInput(ENGINE_PANEL, { keys: [], history, summary: s, mode: "summary" }).axisWidth);
+    }
+  });
+
   describe("lines that would look the same", () => {
     const LONG = [9, 4];
     const SHORT = [3, 3];
@@ -1938,13 +2081,13 @@ describe("the engines' panel", () => {
     const onCard = (index, number) =>
       holder({ id: `c:${number}`, enginePort: number, cards: [{ index, memoryUsedBytes: GIB, processes: 1 }] });
 
-    test("get the patterns of the set in the order of their ports, the first keeps the card's", () => {
+    test("one model on several ports: one colour, whichever cards it is on, and the patterns in the order of the ports", () => {
       const s = reading([], [onCard(1, 8000), onCard(2, 8001), onCard(1, 8002), onCard(1, 8003)]);
       expect(looks(s).lines).toEqual([
-        ["--chart-gpu-1", LONG],
-        ["--chart-gpu-2", SHORT],
-        ["--chart-gpu-1", SHORT],
-        ["--chart-gpu-1", MIXED],
+        ["--chart-gpu-0", []],
+        ["--chart-gpu-0", LONG],
+        ["--chart-gpu-0", SHORT],
+        ["--chart-gpu-0", MIXED],
         ["--chart-summary", []],
       ]);
     });
@@ -1970,8 +2113,8 @@ describe("the engines' panel", () => {
     const chart = (more = {}) => chartInput(ENGINE_PANEL, { keys, history, summary: both, mode: "cards", ...more });
     const { format, series, ...input } = chart();
     expect(series.map(({ color, dash, width }) => [color, dash, width])).toEqual([
+      ["--chart-gpu-0", [], 1.5],
       ["--chart-gpu-1", [9, 4], 1.5],
-      ["--chart-gpu-2", [3, 3], 1.5],
       ["--chart-summary", [], 1.5],
     ]);
     expect(series[0]).toMatchObject({ values: [100, 150], min: [90, 140], max: [110, 160] });
@@ -2831,15 +2974,15 @@ describe("what needs a look", () => {
   const watching = (concerns, overrides = {}) => summary({ watch: { atMs: AT_S * 1000, concerns }, ...overrides });
 
   test("the line for none, one and several; the oldest first, as the server has them", () => {
-    expect(watchLine(watching([]))).toEqual({ text: "Nothing needs a look", items: [] });
+    expect(watchLine(watching([]))).toEqual({ text: "No alerts", items: [] });
     const gone = concern("card-gone", { card: 1 }, null, { beganAtS: AT_S - 180 });
     expect(watchLine(watching([gone]))).toEqual({
-      text: "1 thing needs a look",
+      text: "1 alert",
       items: [{ id: "card-gone", text: "GPU 1 is gone · for 3 min", panel: CARDS_PLACE }],
     });
     const silent = concern("reader-silent", {}, null, { beganAtS: AT_S - 40 });
     expect(watchLine(watching([gone, silent]))).toMatchObject({
-      text: "2 things need a look",
+      text: "2 alerts",
       items: [{}, { text: "The cards' reader is silent · for 40 s" }],
     });
   });
@@ -2926,7 +3069,7 @@ describe("what needs a look", () => {
 
   describe("a service that should run and does not", () => {
     const down = (part, reason, overrides) => concern("service-down", { service: { name: "chat-large", part, reason } }, null, overrides);
-    const TO_DO = "Start it under Services, or stop it there to leave it off";
+    const TO_DO = "Start it under Defined services, or stop it there to leave it off";
     const ANEW = `chat-large should run and does not: the host was started anew, and nothing starts it by itself. ${TO_DO}`;
     const PAST = "chat-large should have run and did not";
 
@@ -2946,7 +3089,7 @@ describe("what needs a look", () => {
 
     test("on top it leads to the part with the services, and says for how long", () => {
       expect(watchLine(watching([down("instance", "host-restarted")]))).toEqual({
-        text: "1 thing needs a look",
+        text: "1 alert",
         items: [{ id: "service-down", text: `${ANEW} · for 4 min`, panel: SERVICES_PLACE }],
       });
     });
@@ -3076,11 +3219,11 @@ describe("what needs a look", () => {
     test("every kind in the words of the past, with the reason, and no length that would stand still", () => {
       for (const [paused, clause, began] of CLAUSES) {
         const { text, items } = watchLine(held(paused, concerns));
-        expect(text).toBe(`13 things needed a look ${began}`);
+        expect(text).toBe(`13 alerts ${began}`);
         expect(items.map((item) => item.text)).toEqual(OPEN.map(([, , , past]) => `${past} · ${clause}`));
         expect(items[0]).toMatchObject({ id: "card-hot", panel: CARDS_PLACE });
       }
-      expect(watchLine(held(PRESENT, concerns.slice(0, 1))).text).toBe("1 thing needed a look when the host paused");
+      expect(watchLine(held(PRESENT, concerns.slice(0, 1))).text).toBe("1 alert when the host paused");
     });
 
     test("none is no line, and never that nothing needs a look", () => {
@@ -3103,7 +3246,7 @@ describe("what needs a look", () => {
       const goingOn = (paused, open) => ({ ...held(paused, open), host: summary().host, volumes: undefined, health: undefined });
       for (const paused of [bySwitch, undefined]) {
         expect(rows(goingOn(paused, concerns))[0]).toEqual(["GPU 2 is hot: 87 °C, 3 °C under where it slows down", "still"]);
-        expect(watchLine(goingOn(paused, [concerns[1]]))).toMatchObject({ text: "1 thing needs a look", items: [{ text: "GPU 1 is gone · for 4 min" }] });
+        expect(watchLine(goingOn(paused, [concerns[1]]))).toMatchObject({ text: "1 alert", items: [{ text: "GPU 1 is gone · for 4 min" }] });
       }
     });
 
@@ -3117,7 +3260,7 @@ describe("what needs a look", () => {
 
       test("until the first sample every kind stays in the words of the past, and is not called still open", () => {
         const { text, items } = watchLine(after());
-        expect(text).toBe("13 things needed a look when last read");
+        expect(text).toBe("13 alerts when last read");
         expect(items.map((item) => item.text)).toEqual(OPEN.map(([, , , past]) => `${past} · not read again yet`));
         const over = concern("card-gone", { card: 0 }, null, { id: "over", beganAtS: AT_S - 3000, endedAtS: AT_S - 2960 });
         const events = { fromS: AT_S - 3600, toS: AT_S, happenings: [], truncated: false, unknown: [], concerns: [over, concerns[4]] };
@@ -3140,11 +3283,11 @@ describe("what needs a look", () => {
         const [full, low] = [concerns[4], concerns[5]];
         const count = (open, overrides) => watchLine(after({ host: summary().host, watch: { atMs: AT_S * 1000, concerns: open }, ...overrides })).text;
         const volumes = { atMs: AT_S * 1000, list: [] };
-        expect(count([full])).toBe("1 thing needed a look when last read");
-        expect(count([full, low])).toBe("2 things needed a look when last read");
-        expect(count([low])).toBe("1 thing needs a look");
-        expect(count([full, low], { volumes })).toBe("2 things need a look");
-        expect(count(concerns)).toBe("13 things needed a look when last read");
+        expect(count([full])).toBe("1 alert when last read");
+        expect(count([full, low])).toBe("2 alerts when last read");
+        expect(count([low])).toBe("1 alert");
+        expect(count([full, low], { volumes })).toBe("2 alerts");
+        expect(count(concerns)).toBe("13 alerts when last read");
       });
 
       test("its own read decides, also before the first sample of the server", () => {
@@ -3188,7 +3331,7 @@ describe("what needs a look", () => {
 
       test("without the setting, and with an older server, nothing of this is said", () => {
         for (const paused of [undefined, pausedAs({ file: "none", fileSinceMs: null })]) {
-          expect(watchLine(after({}, paused)).text).toBe("13 things need a look");
+          expect(watchLine(after({}, paused)).text).toBe("13 alerts");
           expect(textOf(after({}, paused), "volume-full")).toBe("/data is full: up to 93 % · for 4 min");
         }
       });
@@ -3244,7 +3387,7 @@ describe("what needs a look", () => {
 
   test("a run that was already going when the holders were read again", () => {
     const [row] = eventRows(answer({ happenings: [{ id: "e", kind: "run-began", atS: AT_S - 900, unseen: true, run: run() }] }), { rangeS: 3600 });
-    expect(row.what).toBe("A run was already going: vLLM · example-model on GPU 0, GPU 1 (it began while the holders were not read)");
+    expect(row.what).toBe("A run was already going: vLLM · example-model on GPU 0, GPU 1 (it began while the processes on the cards were not read)");
   });
 
   test("the time in which only the holders were not read has a sentence of its own", () => {
@@ -3252,14 +3395,14 @@ describe("what needs a look", () => {
     const stretch = (from, to) => ({ fromS: AT_S - from, toS: AT_S - to });
     const pause = answer({ holdersUnread: [stretch(2000, 1400)] });
     expect(unwatchedText(pause, { rangeS: 3600 })).toBe(
-      `Who held the cards was not read from ${at(2000)} to ${at(1400)}: runs that began or ended then are told later or not at all.`,
+      `The processes on the cards were not read from ${at(2000)} to ${at(1400)}: runs that began or ended then are told later or not at all.`,
     );
-    expect(unwatchedMark(pause, { rangeS: 3600 })).toBe("holders not read all the time");
+    expect(unwatchedMark(pause, { rangeS: 3600 })).toBe("processes not read all the time");
     // Where nothing was watched the holders were not read either: that is said once.
     const both = answer({ unknown: [stretch(3600, 2000)], holdersUnread: [stretch(3600, 1970), stretch(900, 600)] });
     expect(unwatchedText(both, { rangeS: 3600 })).toBe(
       `Nothing was watched from ${at(3600)} to ${at(2000)}: what happened then is not known. ` +
-        `Who held the cards was not read from ${at(900)} to ${at(600)}: runs that began or ended then are told later or not at all.`,
+        `The processes on the cards were not read from ${at(900)} to ${at(600)}: runs that began or ended then are told later or not at all.`,
     );
     expect(unwatchedMark(both, { rangeS: 3600 })).toBe("not watched all the time");
     expect(unwatchedMark(answer({ holdersUnread: [] }), { rangeS: 3600 })).toBe("");
@@ -3475,7 +3618,7 @@ describe("energy over time", () => {
     test("a total without bars for a short range, with a line that says where they are", () => {
       const shown = shownAt("2026-02-03T14:30:00Z", { rangeS: 6 * 3600, all: steady(570) });
       expect(shown).toMatchObject({ value: "Total 3.42 kWh", known: true, bars: [], cards: [], apart: false });
-      expect(shown.note).toBe("Choose 24 h for a bar per hour, 7 d or 30 d for a bar per day.");
+      expect(shown.note).toBe("Choose 24 h for a bar per hour, 7 days or 30 days for a bar per day.");
     });
 
     test("at least, with how long was read of how long, at the bar and below the total", () => {
@@ -3493,7 +3636,7 @@ describe("energy over time", () => {
       ]);
       expect(shown.bars.map(({ state, share }) => [state, share])).toEqual([["known", 100], ["least", 50], ["unknown", null]]);
       const short = (coveredS) => shownAt("2026-02-03T14:30:00Z", { rangeS: 6 * 3600, all: { watts: () => 300, read: () => coveredS } });
-      expect(short(7800).note).toBe("Read for 2 h 10 min of 6 h. Choose 24 h for a bar per hour, 7 d or 30 d for a bar per day.");
+      expect(short(7800).note).toBe("Read for 2 h 10 min of 6 h. Choose 24 h for a bar per hour, 7 days or 30 days for a bar per day.");
       expect(short(7800).value).toBe("at least 650 Wh");
       const five = shownAt("2026-02-03T14:30:00Z", { rangeS: 300, all: { watts: () => 300, read: () => 200 } });
       expect(five.note).toStartWith("Read for 3 of 5 min. ");
@@ -3856,12 +3999,12 @@ describe("runs compared", () => {
       expect(compare([going])).toBeNull();
       expect(compare([trial(0, {}, { engine: null }), trial(1, {}, { model: null }), going])).toBeNull();
       // One that has only begun is none yet.
-      expect(compare([trial(0), { ...going, ...other }]).line).toBe("Runs compared (1 configuration)");
+      expect(compare([trial(0), { ...going, ...other }]).line).toBe("Compare configurations (1)");
     });
 
     test("the line says how many configurations there are", () => {
-      expect(compare([trial(0), trial(1)]).line).toBe("Runs compared (1 configuration)");
-      expect(compare([trial(0), trial(1, {}, other)]).line).toBe("Runs compared (2 configurations)");
+      expect(compare([trial(0), trial(1)]).line).toBe("Compare configurations (1)");
+      expect(compare([trial(0), trial(1, {}, other)]).line).toBe("Compare configurations (2)");
     });
   });
 
@@ -3966,7 +4109,7 @@ describe("runs compared", () => {
 
     test("with nothing else to compare the line stays and says why", () => {
       const compared = compare([process(0, 0), process(0, 1)]);
-      expect([compared.line, compared.models]).toEqual(["Runs compared (0 configurations)", []]);
+      expect([compared.line, compared.models]).toEqual(["Compare configurations (0)", []]);
       expect(compared.sentences).toContain(LEFT_OUT);
     });
 
@@ -3994,7 +4137,7 @@ describe("runs compared", () => {
       const compared = compare([trial(0, tokens(1840)), trial(1)]);
       expect(compared.figure).toBe("tokens");
       expect(compared.choices.map(({ label }) => label)).toEqual([
-        "Tokens per second", "Tokens per Wh", "Mean power", "Busy", "Hottest",
+        "Tokens per second", "Tokens per Wh", "Average power", "Busy", "Hottest",
       ]);
       expect(compared.sentences.join(" ")).not.toContain("engines' own figures");
     });
@@ -4286,7 +4429,7 @@ describe("runs compared", () => {
       expect(told(trial(0, tokens(1840, { coveredS: 300 })))).toEqual({
         figures: [
           { name: "tokens", label: "Tokens per second", text: "1,840/s" },
-          { name: "power", label: "Mean power", text: "1,000 W, read for 5 of 9 min" },
+          { name: "power", label: "Average power", text: "1,000 W, read for 5 of 9 min" },
           { name: "busy", label: "Busy", text: "90%, read for 5 of 9 min" },
           { name: "hottest", label: "Hottest", text: "70 °C, read for 5 of 9 min" },
         ],
@@ -4366,7 +4509,7 @@ describe("runs compared", () => {
           recorded(3, "16", 1000, {}, { model: "example-org/other" }),
           recorded(4, "32", 1100),
         ]);
-        expect(compared.line).toBe("Runs compared (5 configurations)");
+        expect(compared.line).toBe("Compare configurations (5)");
         expect(compared.models.map((group) => [group.model, group.axis, group.configurations.length])).toEqual([
           [model, null, 1], [model, "batch-size", 2], [model, "queue-depth", 1], ["example-org/other", "batch-size", 1],
         ]);
@@ -4482,7 +4625,7 @@ describe("runs compared", () => {
           { name: FIGURE, label: "tokens per s (run record)" },
           { name: "record:first_token_s", label: "first token s (run record)" },
           { name: "record:wait_s", label: "wait s (run record)" },
-          { name: "power", label: "Mean power" },
+          { name: "power", label: "Average power" },
           { name: "busy", label: "Busy" },
           { name: "hottest", label: "Hottest" },
         ]);
@@ -4492,7 +4635,7 @@ describe("runs compared", () => {
 
       test("a number whose name is that of another figure is a choice of its own", () => {
         const compared = comparing([recorded(0, "16", 1000, { numbers: [{ name: "power", value: 5 }] })]);
-        expect(compared.choices.slice(0, 2)).toEqual([{ name: "record:power", label: "power (run record)" }, { name: "power", label: "Mean power" }]);
+        expect(compared.choices.slice(0, 2)).toEqual([{ name: "record:power", label: "power (run record)" }, { name: "power", label: "Average power" }]);
         expect(configurations(compared)[0].middle).toBe("5");
       });
 
@@ -4804,7 +4947,7 @@ describe("runs compared", () => {
       const compared = together([], [missed(0, "16", 1000), missed(1, "8", 900, { reference: true }), missed(2, "16", 1020)]);
       expect(table(compared)).toEqual([[null, "batch-size", [["Recorded only · 8", "1"], ["Recorded only · 16", "2"]]]]);
       expect(compared.choices).toEqual([{ name: RATE, label: "tokens per s (run record)" }]);
-      expect(compared.line).toBe("Runs compared (2 configurations)");
+      expect(compared.line).toBe("Compare configurations (2)");
       expect(configurations(compared)[0].isReference).toBe(true);
       // A figure chosen earlier that these runs do not have gives way.
       expect(together([], [missed(0, "16", 1000)], { figure: "busy" }).figure).toBe(RATE);

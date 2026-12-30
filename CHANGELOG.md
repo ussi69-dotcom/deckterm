@@ -7,6 +7,50 @@ release candidate.
 
 ## [Unreleased]
 
+## [1.0.0-rc.25] - 2026-12-30
+
+### Security
+
+- Files, Git, search and terminals, without per-user isolation: when none of the folders in `ALLOWED_FILE_ROOTS` exists, every path is refused, and the server log says so once. Before, the service account's home folder took their place, which opened it where `DECKTERM_LEGACY_NO_BOOTSTRAP` is on; elsewhere a second check still refused it. A folder that appears later is used from the next request on; one that is set through a link needs a restart.
+
+### Added
+
+- Monitor, Overview: one screen for what runs now and what ran before. A column per card with its busy share, memory, power and temperature, and above the cards of a model its name, engine, tokens per second, queue and start. A model that runs on several cards stands over all of them. Below it, on one time axis and with one cursor: which model ran on which card, the tokens per second with a line per model, and the power of all cards. A model has the same colour in all of them.
+- Monitor: "Which model ran when", below the tokens per second: a row per run with its cards, start, end, duration, mean and highest speed.
+- Monitor: in a window at least 1100 px wide, the detail of a run, a card or a service opens at the side, and the tab beside it goes on. A press on another row shows that one in the same place. In a narrower window and on a phone it takes the content's place, as before.
+
+### Changed
+
+- Libraries are updated. On the server: `hono` 4.13.27 to 4.13.28 and `@hono/cloudflare-access` 0.4.1 to 0.4.2. In the page: the icon set (Lucide 1.94 to 1.96), of which every icon the page uses is drawn exactly as before, and the fallback diff view (diff2html 3.8.17 to 3.8.24), whose style sheet is unchanged.
+- Monitor: three tabs instead of six. Overview has the charts of the cards, the tokens per second and the defined services, Runs was called Measuring, and Server has the processes on the cards. The events open at the side. Menus choose the figure, the cards and the rarer time ranges, and "More" on top has the data sources and the pause. Old links lead to the new places. The Monitor's window opens larger, with 1240 by 780 pixels.
+- Monitor: it opens with the last 6 hours instead of 15 minutes. For API users nothing changes. Design: `docs/plans/2026-12-29-host-monitor-one-screen-design.md`.
+- Service log: a terminal that somebody ended has a line in the journal now, and so has one that went without DeckTerm, for example because its shell exited. The lines have the terminal's id and no name. Before, both ended without a line. What they say: `docs/operations-guide.md`, "Which terminals ended, and why".
+
+### Fixed
+
+- Git panel and IDE Source Control: when a discarded untracked file or folder is still on the disk, because Git ignores it by now or could not remove it, the view says so in one sentence. Before, nothing was said.
+- Git panel: after a branch is switched, the list of branches closes only when the panel still shows the folder it was switched in, and a closed list stays closed. Before, the list of another folder could close or open.
+- Git panel: when the panel moves to another folder, the diff and the selected file of the folder before go at once, and a diff that comes late is not shown. Before, the old file's name and text stayed until another file was chosen.
+- Files, Git, search and terminals, without per-user isolation: `ALLOWED_FILE_ROOTS=/` (with `DECKTERM_ALLOW_ROOT_FILESYSTEM=1`) means every folder. Before, everything below `/` was refused. What needs the Trash (delete, replace in files, an upload over a file) works only in folders that the setting names beside `/`.
+- Terminals: when the start folder of a new terminal is a file, the terminal starts in the folder that holds it. Before, it started in another folder or failed. A task whose folder has become a file is refused, also when only its checks are run.
+- Git: `GET /api/git/commit-files`, `GET /api/git/show` and `GET /api/git/diff` answer a range (`a..b`) in the place of a commit with 400 "Invalid commit reference", and take `HEAD^` and `HEAD~` like `HEAD^1` and `HEAD~1`.
+- Terminals, with per-user isolation: when a person's link to their Unix account is suspended or removed, or the account has changed, their open terminals say so in one sentence. Before, an internal word such as `os_mapping_deleted` was printed after the prompt.
+- Server: when `HOME` is not set for the service, the home folder comes from the system's account database. Before, a fixed path was used.
+- Git panel: in the history of a file with more than 50 commits, the oldest commit in the list shows what it changed. Before, it showed the whole file as added.
+- IDE mode: after a reload, a diff tab goes only when its commit or path is not valid or the person may not read it. In every other case it stays, says why when a side of the file could not be read, for example because it is not on the server's disk or the server was restarting, reads the sides again when it is selected again, and shows an empty side for a file that was deleted on the disk. Before, the tab was gone without a word.
+- IDE mode: after a reload, a file tab goes only when its file is not there or the person may not open it. When the file could not be read for another reason, for example because the server was restarting, the tab stays, says why, and reads the file again when it is selected again. A file that is opened while the server cannot read it is treated in the same way. Before, the tab was gone without a word.
+- Git panel and IDE Source Control: when the list of branches cannot be read, the view says why and keeps the list it had. Before, nothing was shown.
+- Files: where `/` is the only allowed folder, Delete and the Trash say that the Trash needs another allowed folder, which an administrator names beside `/` in `ALLOWED_FILE_ROOTS`. Replace in files, an upload over a file and a save that keeps your version say the same cause. Before, the page said that the folder or the link to a Unix account had changed, or only that the Trash could not be used. For API users: these answers have the field `detail` with the value `no_trash_place`.
+- Diff tabs of IDE mode, and a file's history in the Git panel: in a repository cloned with `--depth`, the diff of the oldest commit says that the history of this copy ends there. Before, it showed every file as added. For API users: `GET /api/git/show` answers 409 for a parent that is not on the server's disk. With per-user isolation this stays as it was.
+- Setup wizard: the example for the tunnel's configuration file is right also for a home folder, a public address or a port with characters that YAML reads as its own, such as a space followed by `#`. Such a value stands in quotes now; before, the file was broken.
+- Git panel, for API users: `POST /api/git/discard` looks at the disk after Git ran. An untracked file that is still there, for example because it became ignored in the meantime, is named in `kept`, as a folder already was. Before, it was listed as removed.
+- Git panel and IDE Source Control: an answer about the branches of a folder that the panel has left meanwhile is ignored. Before, its branches, or its error, were shown for the new folder.
+- Git panel and IDE Source Control: when the panel moves to another folder, the branches of the folder before disappear at once, and an open list of branches is read for the new folder. A branch is only ever switched in the folder whose list it was chosen from. Before, the old list stayed, and a click in it tried to switch the new folder's repository.
+- IDE Source Control: the Branches section says "No branches" only after an answer that held none. Before, it said so also when the list could not be read.
+- Settings: a request that gets no answer is given up after 20 seconds and counts as one that failed on the network, so what it held goes out with the next save. Before, no later change of a setting was saved until the page was reloaded.
+- Sign-in through Cloudflare Access: a token whose header or payload is not a JSON object is refused with 401. Before, such a request ended in a server error (500); no such token was ever accepted. The fix is in `@hono/cloudflare-access` 0.4.2.
+- Command palette: a branch in a palette that was open when the person's account was turned off sends nothing any more and leads to the card or the notice that says why.
+
 ## [1.0.0-rc.24] - 2026-12-29
 
 ### Security

@@ -502,7 +502,7 @@ class GitScmViewController {
         staged: fileSig(groups.staged),
         changes: fileSig(groups.changes),
         untracked: fileSig(groups.untracked),
-        branchList: Array.isArray(branches.list) ? branches.list : [],
+        branchList: Array.isArray(branches.list) ? branches.list : null,
         stashes: stashes.map((s) => `${s.index}:${s.message}`),
         stashesError: gm.state?.stashesError || "",
         collBranches: !!this.collapsed.branches,
@@ -865,6 +865,23 @@ class GitScmViewController {
     this.renderHistory();
   }
 
+  // The Git panel has moved to another folder: what this view shows of the old
+  // one's branches goes at once, not with the new folder's status.
+  clearBranches() {
+    if (!this.root || !this.gitManager) return;
+    this._renderSig = null; // the next render() draws them in any case
+    const branchEl = this.q(".ide-scm-branch");
+    if (branchEl) branchEl.textContent = "";
+    this.renderBranches(this.gitManager);
+  }
+
+  // Reads the branches when their section is open. False when it is not.
+  readShownBranches() {
+    if (!this.root || this.collapsed.branches) return false;
+    void this.runAction(this.gitManager?.loadBranches?.());
+    return true;
+  }
+
   renderBranches(gm) {
     const body = this.q(".ide-scm-branches-body");
     const section = this.q(".ide-scm-branches");
@@ -878,8 +895,13 @@ class GitScmViewController {
       body.innerHTML = "";
       return;
     }
-    const list = gm.state?.branches?.list || [];
+    const list = gm.state?.branches?.list;
     const current = gm.state?.branches?.current || "";
+    // Not read yet, or the read failed: the line above says why.
+    if (!Array.isArray(list)) {
+      body.innerHTML = "";
+      return;
+    }
     if (list.length === 0) {
       body.innerHTML = '<p class="ide-scm-empty">No branches</p>';
       return;
@@ -887,7 +909,7 @@ class GitScmViewController {
     body.innerHTML = list
       .map((branch) => {
         const isCurrent = branch === current;
-        return `<div class="ide-scm-branch-item ${isCurrent ? "current" : ""}" data-branch="${this.esc(branch)}"><span class="ide-scm-branch-dot">${isCurrent ? "●" : "○"}</span><span class="ide-scm-branch-name">${this.esc(branch)}</span></div>`;
+        return `<div class="ide-scm-branch-item ${isCurrent ? "current" : ""}" data-branch="${this.esc(branch)}" data-cwd="${this.esc(gm.state.branchesCwd || "")}"><span class="ide-scm-branch-dot">${isCurrent ? "●" : "○"}</span><span class="ide-scm-branch-name">${this.esc(branch)}</span></div>`;
       })
       .join("");
   }
@@ -969,16 +991,17 @@ class GitScmViewController {
     }
   }
 
-  // Runs an action of the GitManager and shows what it hands back, { ok, error? }:
-  // the sentence of a failure (the Git panel's own status line is hidden here), or
-  // an empty line once it has worked. Nothing handed back (the person answered no)
+  // Runs an action of the GitManager and shows what it hands back, { ok, error?,
+  // note? }: the sentence of a failure (the Git panel's own status line is hidden
+  // here) or of a success that has one, else an empty line once it has worked. Nothing handed back (the person answered no)
   // leaves the line as it is, and so does a success when the line changed meanwhile.
   async runAction(action, done = () => this.render()) {
     const line = () => this.q(".ide-scm-commit-status");
     const before = line()?.textContent;
     const result = await action;
     const statusEl = line();
-    if (statusEl && result && !result.ok) statusEl.textContent = result.error;
+    if (statusEl && result?.note) statusEl.textContent = result.note;
+    else if (statusEl && result && !result.ok) statusEl.textContent = result.error;
     else if (statusEl && result && statusEl.textContent === before) {
       statusEl.textContent = "";
     }
@@ -1119,7 +1142,7 @@ class GitScmViewController {
       } else if (section === "branches") {
         this.collapsed.branches = !this.collapsed.branches;
         if (!this.collapsed.branches)
-          void gm.loadBranches?.().then(() => this.render());
+          void this.runAction(gm.loadBranches?.());
         else this.render();
       } else if (section === "stashes") {
         this.collapsed.stashes = !this.collapsed.stashes;
@@ -1130,7 +1153,8 @@ class GitScmViewController {
     // Branch switch.
     const branchItem = e.target.closest(".ide-scm-branch-item:not(.current)");
     if (branchItem) {
-      void this.runAction(gm.switchBranch?.(branchItem.dataset.branch));
+      const { branch, cwd } = branchItem.dataset;
+      void this.runAction(gm.switchBranch?.(branch, cwd));
       return;
     }
     // Stash actions.

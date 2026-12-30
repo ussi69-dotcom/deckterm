@@ -1,5 +1,8 @@
 # Host monitor, slice 12: runs compared: design
 
+Since 29 December 2026 "Runs compared" is "Compare configurations" on the tab Runs, with "Median" and
+"Lowest–highest": see [one screen](2026-12-29-host-monitor-one-screen-design.md).
+
 Date: 23 December 2026. Builds on the record of runs
 ([2026-12-22-host-monitor-runs-design.md](2026-12-22-host-monitor-runs-design.md)), on what a run used
 ([2026-12-22-host-monitor-run-usage-design.md](2026-12-22-host-monitor-run-usage-design.md)) and on the engines' own figures
@@ -217,7 +220,7 @@ Opened, it has the choice of the figure (radio buttons, as "Processors" and "Mem
   time is seen: start, cards, the figure, the steady part ("9 of 13 min, 14:02 to 14:11"), and what is to be said of it. Choosing
   a run there does what choosing it in the band does: "Earlier runs" opens at its row, and its segment is lit. Its settings and
   the button "Compare against this" stand above that list.
-- **The range** is the Monitor's. A run that overlaps it counts with its whole steady part. The usual 15 minutes hold one run or
+- **The range** is the Monitor's. A run that overlaps it counts with its whole steady part. The usual 6 hours can hold only one run or
   two; with fewer than two that count in every configuration a line says "Choose a longer range to compare more runs". When the
   answer was cut at 200 runs, the sentence of the band says so.
 - **One card chosen** above the charts changes the band and not the comparison, as it does not change the earlier runs.

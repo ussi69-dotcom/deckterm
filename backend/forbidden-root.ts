@@ -122,7 +122,8 @@ export function pathText(bytes: Buffer): string | null {
   return Buffer.from(text, "utf8").equals(bytes) ? text : null;
 }
 
-function isAtOrBelow(path: string, folder: string): boolean {
+/** Is this absolute path the folder itself or inside it? "/" holds every one. */
+export function isAtOrBelow(path: string, folder: string): boolean {
   return folder === "/" || path === folder || path.startsWith(`${folder}/`);
 }
 

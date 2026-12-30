@@ -87,6 +87,14 @@ test("signed Cloudflare JWT validation caches fresh keys, refreshes expiry/rotat
     for (const kid of ["constructor", "__proto__", "toString", "hasOwnProperty"]) {
       expect(await check(await token(0, {}, { kid })), kid).toBe(401);
     }
+    // A header or payload that is JSON but no object is no token (401). Up to
+    // @hono/cloudflare-access 0.4.1 reading a field of it threw: a 500.
+    const [header, payload, signature] = signed.split(".");
+    for (const value of [null, "text", 1, []]) {
+      const shown = JSON.stringify(value);
+      expect(await check([encode(value), payload, signature].join(".")), shown).toBe(401);
+      expect(await check([header, encode(value), signature].join(".")), shown).toBe(401);
+    }
   } finally {
     Date.now = originalNow;
     globalThis.fetch = originalFetch;

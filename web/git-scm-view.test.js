@@ -775,6 +775,11 @@ test("a refused discard shows its sentence in the view, and the next one that wo
   expect(statusEl.textContent).toBe("Discard refused: What to do.");
   await press({ ok: true });
   expect(statusEl.textContent).toBe("");
+  // It worked, but something is still on the disk.
+  await press({ ok: true, note: "Still there." });
+  expect(statusEl.textContent).toBe("Still there.");
+  await press({ ok: true });
+  expect(statusEl.textContent).toBe("");
 });
 
 test("every action of the view shows the sentence of its failure, and the next one that works clears it", async () => {
@@ -823,6 +828,90 @@ test("every action of the view shows the sentence of its failure, and the next o
   ctl.onSectionsClick(press({ ".ide-scm-branch-item:not(.current)": { dataset: { branch: "next" } } }));
   await settle();
   expect(statusEl.textContent).toBe("");
+});
+
+test("opening the Branches section says why the branches could not be read", async () => {
+  const gm = makeFakeGm();
+  const { ctl, container } = makeScmController({ gm });
+  ctl.mount(container);
+  const statusEl = makeFakeEl();
+  ctl.root._subs[".ide-scm-commit-status"] = statusEl;
+  const header = { dataset: { section: "branches" } };
+  const press = () => ctl.onSectionsClick({ target: { closest: (sel) => (sel === ".ide-scm-section-header" ? header : null) } });
+  const settle = () => new Promise((r) => setTimeout(r, 0));
+  gm.loadBranches = async () => ({ ok: false, error: "Git branch failed: fatal: bad ref" });
+  press();
+  await settle();
+  expect([ctl.collapsed.branches, statusEl.textContent]).toEqual([false, "Git branch failed: fatal: bad ref"]);
+  press(); // closed again
+  gm.loadBranches = async () => ({ ok: true });
+  press();
+  await settle();
+  expect(statusEl.textContent).toBe("");
+});
+
+test("the Branches section says 'No branches' only after an answer that held none", async () => {
+  const app = await Bun.file(new URL("./app.js", import.meta.url)).text();
+  const git = app.slice(app.indexOf("\nclass GitManager {"));
+  const list = git.match(/\n {6}branches: (\{.*\}),/)[1];
+  const gm = makeFakeGm({ branches: new Function(`return ${list}`)() }); // as the panel starts
+  const { ctl, container } = makeScmController({ gm });
+  ctl.mount(container);
+  const body = makeFakeEl();
+  ctl.root._subs[".ide-scm-branches-body"] = body;
+  ctl.root._subs[".ide-scm-branches"] = makeFakeEl();
+  const header = { dataset: { section: "branches" } };
+  const press = () => ctl.onSectionsClick({ target: { closest: (sel) => (sel === ".ide-scm-section-header" ? header : null) } });
+  const settle = () => new Promise((r) => setTimeout(r, 0));
+  gm.loadBranches = async () => ({ ok: false, error: "Git branch failed" });
+  press();
+  await settle();
+  expect([ctl.collapsed.branches, body.innerHTML]).toEqual([false, ""]);
+  // The first answer that holds none, with the section open.
+  gm.state.branches.list = [];
+  ctl.render();
+  expect(body.innerHTML).toContain("No branches");
+  gm.state.branches.list = ["main"];
+  ctl.render();
+  expect(body.innerHTML).toContain('data-branch="main"');
+});
+
+test("the Branches section after a change of folder: cleared at once, read only while open, and a row carries its folder", async () => {
+  const gm = makeFakeGm({ branches: { current: "main", list: ["main", "old"] }, branchesCwd: "/repo" });
+  const { ctl, container } = makeScmController({ gm });
+  ctl.mount(container);
+  const body = makeFakeEl();
+  const current = makeFakeEl();
+  ctl.root._subs[".ide-scm-branches-body"] = body;
+  ctl.root._subs[".ide-scm-branches"] = makeFakeEl();
+  ctl.root._subs[".ide-scm-branch"] = current;
+  let reads = 0;
+  gm.loadBranches = async () => {
+    reads += 1;
+    return { ok: true };
+  };
+  expect([ctl.readShownBranches(), reads]).toEqual([false, 0]); // closed
+  ctl.collapsed.branches = false;
+  ctl.render();
+  expect([current.textContent, body.innerHTML.includes('data-branch="old" data-cwd="/repo"')]).toEqual(["main", true]);
+  const before = gm.state.branches;
+  gm.state.branches = { current: "", list: null };
+  ctl.clearBranches();
+  expect([current.textContent, body.innerHTML]).toEqual(["", ""]);
+  // Back in the same state as before the change: drawn again, not skipped.
+  gm.state.branches = before;
+  expect([ctl.readShownBranches(), reads]).toEqual([true, 1]);
+  await new Promise((r) => setTimeout(r, 0));
+  expect([current.textContent, body.innerHTML.includes('data-branch="old"')]).toEqual(["main", true]);
+  const sent = [];
+  gm.switchBranch = async (...args) => void sent.push(args);
+  const row = { dataset: { branch: "old", cwd: "/repo" } };
+  ctl.onSectionsClick({ target: { closest: (sel) => (sel === ".ide-scm-branch-item:not(.current)" ? row : null) } });
+  expect(sent).toEqual([["old", "/repo"]]);
+  // A view that is not mounted reads and draws nothing.
+  ctl.unmount();
+  ctl.clearBranches();
+  expect([ctl.readShownBranches(), reads]).toEqual([false, 1]);
 });
 
 test("an action that worked leaves the sentence of another one that failed meanwhile", async () => {

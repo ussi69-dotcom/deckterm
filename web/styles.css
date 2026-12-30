@@ -4372,9 +4372,9 @@ body.touch-input-mode .xterm .composition-view.active {
    with the line of how things are, the tabs and the shown tab's controls, and below
    it the panel of that tab. The view's own width decides the layout (container
    queries), so the same rules hold in a window, docked and on a phone. From wide to
-   narrow: the tabs and the controls in one row from 1280 px, two columns of tiles
-   below 900 px, one column of charts below 720 px. Colour says which card
-   (--chart-gpu-N), never how loaded it is. */
+   narrow: the tabs and the controls in one row from 1280 px, one column of charts below
+   720 px. Colour says which card
+   (--chart-gpu-N) or, on Overview, which model, never how loaded it is. */
 .host-monitor-view {
   container: host-monitor / inline-size;
   position: relative;
@@ -4416,7 +4416,8 @@ body.touch-input-mode .xterm .composition-view.active {
   border-bottom: 1px solid var(--border);
 }
 
-/* How things are, in one row: the collection, who has the cards, what needs a look. A
+/* How things are, in one row: the collection, who has the cards, the services that the host
+   defines, what needs a look. A
    long part is cut (its title has all of it); the state wraps instead. */
 .host-monitor-line {
   display: flex;
@@ -4426,8 +4427,8 @@ body.touch-input-mode .xterm .composition-view.active {
   min-width: 0;
 }
 
-.host-monitor-line-reads,
 .host-monitor-line-cards,
+.host-monitor-line-services,
 .host-monitor-line-look,
 .host-monitor-line-more {
   flex: 0 1 auto;
@@ -4464,12 +4465,11 @@ body.touch-input-mode .xterm .composition-view.active {
   text-overflow: ellipsis;
 }
 
-.host-monitor-line-reads,
 .host-monitor-line-more {
   flex: 0 0 auto;
 }
 
-:is(.host-monitor-line-reads, .host-monitor-line-cards, .host-monitor-line-look, .host-monitor-line-more):hover {
+:is(.host-monitor-line-cards, .host-monitor-line-services, .host-monitor-line-look, .host-monitor-line-more):hover {
   background: var(--surface-3);
 }
 
@@ -4571,16 +4571,10 @@ body.touch-input-mode .xterm .composition-view.active {
   white-space: nowrap;
 }
 
-.host-monitor-quiet {
-  position: relative;
-}
-
-.host-monitor-more,
-.host-monitor-quiet-button,
+.host-monitor-resume,
 .host-monitor-confirm-cancel,
 .host-monitor-confirm-pause,
-.host-monitor-mode,
-.host-monitor-range-menu {
+.host-monitor-menu-button {
   height: 28px;
   margin: 0;
   padding: 0 10px;
@@ -4594,20 +4588,18 @@ body.touch-input-mode .xterm .composition-view.active {
   cursor: pointer;
 }
 
-.host-monitor-more {
-  display: none;
-}
-
-.host-monitor-more:hover,
-.host-monitor-quiet-button:hover,
+.host-monitor-resume:hover,
 .host-monitor-confirm-cancel:hover,
 .host-monitor-confirm-pause:hover,
-.host-monitor-mode:hover,
-.host-monitor-range-menu:hover {
+.host-monitor-menu-button:hover {
   background: var(--surface-3);
 }
 
-.host-monitor-quiet-button:disabled {
+.host-monitor-resume {
+  flex: 0 0 auto;
+}
+
+.host-monitor-resume:disabled {
   opacity: 0.6;
   cursor: default;
 }
@@ -4615,6 +4607,80 @@ body.touch-input-mode .xterm .composition-view.active {
 .host-monitor-view :is(button, select):focus-visible {
   outline: 2px solid var(--focus-ring);
   outline-offset: 1px;
+}
+
+/* A button with what is chosen on it, and the list that it opens: under the button, and moved
+   to the left where it would reach over the edge (buildMenu in web/host-monitor-view-dom.js). */
+.host-monitor-menu {
+  position: relative;
+  flex: 0 0 auto;
+}
+
+.host-monitor-menu-button {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.host-monitor-menu-sign {
+  color: var(--muted);
+}
+
+.host-monitor-menu-list {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 0;
+  z-index: 1;
+  box-sizing: border-box;
+  min-width: 100%;
+  max-width: calc(100cqi - 16px);
+  max-height: 320px;
+  padding: var(--space-1);
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-float);
+}
+
+.host-monitor-menu-item {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 28px;
+  margin: 0;
+  padding: 0 10px;
+  background: transparent;
+  border: 0;
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+/* The chosen one has a mark, so that no colour is needed to find it. It is no part of the name
+   that is read out, which says by itself that it is chosen: the second content has an empty
+   text for it, and a browser that does not know that way of writing keeps the first. */
+.host-monitor-menu-item[role="menuitemradio"]::before {
+  flex: 0 0 18px;
+  content: "";
+}
+
+.host-monitor-menu-item[aria-checked="true"]::before {
+  content: "✓";
+  content: "✓" / "";
+}
+
+.host-monitor-menu-item:hover {
+  background: var(--surface-3);
+}
+
+/* Inside: the list cuts what stands out of it. */
+.host-monitor-view .host-monitor-menu-item:focus-visible {
+  outline-offset: -2px;
 }
 
 .host-monitor-confirm {
@@ -4727,7 +4793,14 @@ body.touch-input-mode .xterm .composition-view.active {
   color: var(--text);
 }
 
-.host-monitor-range-menu {
+/* The menu beside the group says that it has the chosen range as the group's buttons do. */
+.host-monitor-other-ranges .host-monitor-menu-button[data-chosen="true"] {
+  background: var(--surface-3);
+  box-shadow: inset 0 0 0 1px var(--text);
+}
+
+/* A narrow window has one menu for all of them. */
+.host-monitor-all-ranges {
   display: none;
 }
 
@@ -4749,6 +4822,14 @@ body.touch-input-mode .xterm .composition-view.active {
   flex: 1 0 auto;
   flex-direction: column;
   padding: var(--space-3);
+}
+
+/* The shown tab, which a detail can stand beside. */
+.host-monitor-tab-content {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+  min-width: 0;
 }
 
 /* The parts of one tab below each other. */
@@ -4841,83 +4922,8 @@ body.touch-input-mode .xterm .composition-view.active {
   text-decoration-color: currentColor;
 }
 
-/* One tile per card: one to four in a row, more in two rows. */
-.host-monitor-tiles {
-  display: grid;
-  flex: 0 0 auto;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: var(--space-2);
-  min-height: 144px;
-  color: var(--muted);
-}
-
-/* Before the first card is known: the place the tiles will take. */
-.host-monitor-tiles:not([data-count]) {
-  min-height: 156px;
-  grid-template-columns: minmax(0, 1fr);
-  place-items: center;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-}
-
 .host-monitor-view[data-state="loading"] :is(.host-monitor-panel-value, .host-monitor-server-value) {
   visibility: hidden;
-}
-
-/* A single card is as wide as the chart below it. */
-.host-monitor-tiles[data-count="1"],
-.host-monitor-tiles[data-count="2"] {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-}
-
-.host-monitor-tiles[data-count="3"] {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-}
-
-.host-monitor-tile {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  min-width: 0;
-  min-height: 144px;
-  margin: 0;
-  padding: 8px var(--space-3);
-  background: var(--surface-1);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  color: var(--text);
-  font: inherit;
-  text-align: left;
-  cursor: pointer;
-}
-
-.host-monitor-tile:hover {
-  border-color: var(--border-strong);
-  background: var(--surface-2);
-}
-
-.host-monitor-tile[aria-pressed="true"] {
-  background: var(--surface-3);
-  border-color: var(--text);
-}
-
-.host-monitor-tile-head,
-.host-monitor-tile-row {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
-}
-
-.host-monitor-tile-label {
-  font-size: var(--type-small-size);
-  font-weight: var(--weight-strong);
-}
-
-.host-monitor-tile-busy {
-  margin-left: auto;
-  font-size: var(--type-heading-size);
-  font-weight: var(--weight-strong);
-  line-height: 1.2;
 }
 
 .host-monitor-mark {
@@ -4926,17 +4932,12 @@ body.touch-input-mode .xterm .composition-view.active {
   line-height: 1;
 }
 
-.host-monitor-busy-bar,
-.host-monitor-memory-bar {
+.host-monitor-busy-bar {
   display: block;
   height: 6px;
   overflow: hidden;
   background: var(--border);
   border-radius: var(--radius-pill);
-}
-
-.host-monitor-memory-bar {
-  height: 4px;
 }
 
 .host-monitor-fill {
@@ -4946,59 +4947,8 @@ body.touch-input-mode .xterm .composition-view.active {
   transition: width var(--dur-step) var(--ease-out);
 }
 
-.host-monitor-tile-name {
-  color: var(--muted);
-}
-
-.host-monitor-tile-value {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 0 6px;
-  margin-left: auto;
-  white-space: nowrap;
-}
-
-.host-monitor-tile-limit {
-  color: var(--muted);
-}
-
-.host-monitor-tile-limit:empty {
-  display: none;
-}
-
-/* Who holds the card: one line, cut before it could widen the tile. */
-.host-monitor-tile-holder {
-  min-width: 0;
-  margin-left: auto;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.host-monitor-tile-held .host-monitor-tile-name {
-  flex: 0 0 auto;
-}
-
-.host-monitor-tile-note {
-  min-height: 14px;
-  margin-top: auto;
-  overflow: hidden;
-  color: var(--muted);
-  font-size: var(--type-micro-size);
-  line-height: 14px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 /* Old figures step back, the time beside them does not. */
-.host-monitor-tile[data-live="false"] .host-monitor-tile-busy,
-.host-monitor-tile[data-live="false"] .host-monitor-tile-value,
-.host-monitor-tile[data-live="false"] .host-monitor-tile-holder {
-  color: var(--muted);
-}
-
-.host-monitor-view[data-state="stale"] :is(.host-monitor-tile-head, .host-monitor-tile-row, .host-monitor-busy-bar, .host-monitor-memory-bar, .host-monitor-panel-value, .host-monitor-server-value, .host-monitor-holders-table, .host-monitor-groups-table, .host-monitor-health-facts, .host-monitor-sensors-table) {
+.host-monitor-view[data-state="stale"] :is(.host-monitor-panel-value, .host-monitor-server-value, .host-monitor-holders-table, .host-monitor-groups-table, .host-monitor-health-facts, .host-monitor-sensors-table) {
   opacity: 0.6;
 }
 
@@ -5021,6 +4971,31 @@ body.touch-input-mode .xterm .composition-view.active {
 .host-monitor-server-panels,
 .host-monitor-extra-panels {
   grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+/* The chart of one figure of the cards. */
+.host-monitor-gpu-panels[data-count="1"] {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+/* What the charts of the cards show, chosen in the head of the part. */
+.host-monitor-overtime {
+  min-width: 0;
+}
+
+.host-monitor-overtime-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-2);
+  align-items: center;
+  padding: 0 0 var(--space-1);
+}
+
+.host-monitor-overtime-title {
+  margin: 0;
+  padding: 0 var(--space-1) 0 var(--space-3);
+  font-size: var(--type-small-size);
+  font-weight: var(--weight-strong);
 }
 
 .host-monitor-server-row {
@@ -5059,15 +5034,10 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .host-monitor-panel.is-called,
-.host-monitor-tiles.is-called,
+.host-monitor-overview-now.is-called,
 .host-monitor-holders.is-called {
   outline: 2px solid var(--focus);
   outline-offset: -1px;
-}
-
-/* The row of tiles has no box of its own. */
-.host-monitor-tiles.is-called {
-  border-radius: var(--radius-md);
 }
 
 .host-monitor-panel-header {
@@ -5231,7 +5201,7 @@ body.touch-input-mode .xterm .composition-view.active {
   line-height: 1.35;
 }
 
-/* One panel over the whole area. */
+/* One panel over the whole area of its tab. The charts of a detail beside it stay as they are. */
 .host-monitor-view[data-enlarged="true"] :is(.host-monitor-gpu-panels, .host-monitor-server-panels, .host-monitor-extra-panels) {
   grid-template-columns: minmax(0, 1fr);
 }
@@ -5240,20 +5210,20 @@ body.touch-input-mode .xterm .composition-view.active {
   display: none;
 }
 
-.host-monitor-view[data-enlarged="true"] .host-monitor-chart-frame {
+.host-monitor-view[data-enlarged="true"] .host-monitor-panel .host-monitor-chart-frame {
   height: 280px;
 }
 
-.host-monitor-view[data-enlarged="true"] .host-monitor-legend {
+.host-monitor-view[data-enlarged="true"] .host-monitor-panel .host-monitor-legend {
   grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
   font-size: var(--type-small-size);
 }
 
-.host-monitor-view[data-enlarged="true"] .host-monitor-legend-span {
+.host-monitor-view[data-enlarged="true"] .host-monitor-panel .host-monitor-legend-span {
   display: inline;
 }
 
-/* The engines' panel stands alone below the holders, and its lines have long names. */
+/* The engines' panel has the whole width, and its lines have long names. */
 .host-monitor-panel[data-series="engines.out"] .host-monitor-legend {
   grid-template-columns: repeat(auto-fill, minmax(min(280px, 100%), 1fr));
 }
@@ -5351,10 +5321,9 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 /* The bar that is pointed at, in words; below the cards that they need not add up to
-   the total; and in place of the cards where they are. */
+   the total. */
 .host-monitor-energy-note,
-.host-monitor-energy-apart,
-.host-monitor-energy-hint {
+.host-monitor-energy-apart {
   min-height: 1.35em;
   margin: var(--space-1) 0 0;
   color: var(--muted);
@@ -5414,7 +5383,6 @@ body.touch-input-mode .xterm .composition-view.active {
   }
 
   .host-monitor-tabpanel,
-  .host-monitor-tiles,
   .host-monitor-gpu-panels,
   .host-monitor-server,
   .host-monitor-server-panels,
@@ -5422,18 +5390,12 @@ body.touch-input-mode .xterm .composition-view.active {
     gap: var(--space-3);
   }
 
-  /* The tiles and the four charts of the cards in one window. */
   .host-monitor-chart-frame {
     height: 136px;
   }
 }
 
 @container host-monitor (max-width: 899px) {
-  .host-monitor-tiles,
-  .host-monitor-tiles[data-count="3"] {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
   .host-monitor-chart-frame {
     height: 128px;
   }
@@ -5446,19 +5408,12 @@ body.touch-input-mode .xterm .composition-view.active {
 
 @container host-monitor (max-width: 719px) {
   .host-monitor-ranges,
-  .host-monitor-quiet-button {
+  .host-monitor-other-ranges {
     display: none;
   }
 
-  .host-monitor-range-menu {
+  .host-monitor-all-ranges {
     display: block;
-  }
-
-  .host-monitor-more {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    padding: 0;
   }
 
   /* The moment under the cursor needs the room. */
@@ -5474,7 +5429,8 @@ body.touch-input-mode .xterm .composition-view.active {
     column-gap: 14px;
   }
 
-  /* The line in two rows: the state with its switch and what is read, then the two ways in. */
+  /* The line in two rows: the state with "Resume" and the menu, then the ways in. The services
+     have a row of their own where there are some. */
   .host-monitor-line {
     flex-wrap: wrap;
   }
@@ -5502,8 +5458,13 @@ body.touch-input-mode .xterm .composition-view.active {
     height: 44px;
   }
 
-  .host-monitor-tab,
-  .host-monitor-line-reads {
+  .host-monitor-line-services {
+    order: 3;
+    flex: 1 0 100%;
+    height: 44px;
+  }
+
+  .host-monitor-tab {
     height: 44px;
   }
 
@@ -5512,23 +5473,17 @@ body.touch-input-mode .xterm .composition-view.active {
     min-height: 44px;
   }
 
-  /* The switch opens under the button that names it. */
-  .host-monitor-quiet[data-menu="open"] .host-monitor-quiet-button {
-    position: absolute;
-    top: calc(100% + 4px);
-    right: 0;
-    display: block;
-    box-shadow: var(--shadow-float);
-  }
-
-  .host-monitor-more,
-  .host-monitor-quiet-button,
+  .host-monitor-resume,
   .host-monitor-confirm-cancel,
   .host-monitor-confirm-pause,
-  .host-monitor-mode,
-  .host-monitor-range-menu {
+  .host-monitor-menu-button {
     height: 44px;
     min-width: 44px;
+    font-size: var(--type-body-size);
+  }
+
+  .host-monitor-menu-item {
+    min-height: 44px;
     font-size: var(--type-body-size);
   }
 
@@ -5536,10 +5491,6 @@ body.touch-input-mode .xterm .composition-view.active {
     width: 44px;
     height: 44px;
     margin: -4px -12px -4px 0;
-  }
-
-  .host-monitor-tile {
-    padding: 8px 10px;
   }
 
   .host-monitor-gpu-panels,
@@ -5553,13 +5504,6 @@ body.touch-input-mode .xterm .composition-view.active {
   }
 }
 
-@container host-monitor (max-width: 359px) {
-  .host-monitor-tiles,
-  .host-monitor-tiles[data-count="2"],
-  .host-monitor-tiles[data-count="3"] {
-    grid-template-columns: minmax(0, 1fr);
-  }
-}
 /* ===== end HOST MONITOR ===== */
 
 /* ===== HOST MONITOR: who holds the cards (web/host-monitor-view.js) =====
@@ -5608,7 +5552,7 @@ body.touch-input-mode .xterm .composition-view.active {
 
 .host-monitor-holders-names,
 .host-monitor-holder {
-  grid-template-columns: minmax(72px, 2fr) minmax(0, 5fr) 116px 56px 80px 88px 76px;
+  grid-template-columns: minmax(72px, 2fr) minmax(0, 5fr) 60px 56px 80px 88px 76px;
 }
 
 .host-monitor-holders-names,
@@ -5662,10 +5606,20 @@ body.touch-input-mode .xterm .composition-view.active {
   display: none;
 }
 
+/* The cards that a holder has, below each other, and of how many. */
 .host-monitor-holders-table .host-monitor-holder-cards {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
+  white-space: normal;
+}
+
+.host-monitor-holder-count {
+  color: var(--muted);
+}
+
+/* Why there is no row. */
+.host-monitor-holders-none {
+  margin: 0;
+  padding: var(--space-1) var(--space-3) var(--space-2);
+  color: var(--secondary);
 }
 
 .host-monitor-holder-card,
@@ -5674,10 +5628,6 @@ body.touch-input-mode .xterm .composition-view.active {
   display: flex;
   align-items: baseline;
   gap: 5px;
-}
-
-.host-monitor-holder-card-memory {
-  margin-left: auto;
 }
 
 .host-monitor-holders-table .host-monitor-holder-account {
@@ -5733,16 +5683,10 @@ body.touch-input-mode .xterm .composition-view.active {
   color: var(--muted);
 }
 
-/* The card's tile and the holder's row point at each other, and so do a run's
-   segments and its row. */
+/* A run's segments and its row point at each other. */
 :is(.host-monitor-holder, .host-monitor-earlier-run):hover,
-:is(.host-monitor-holder, .host-monitor-earlier-run)[data-lit="true"] {
+.host-monitor-earlier-run[data-lit="true"] {
   background: var(--surface-3);
-}
-
-.host-monitor-tile[data-lit="true"]:not([aria-pressed="true"]) {
-  background: var(--surface-3);
-  border-color: var(--secondary);
 }
 
 :is(.host-monitor-holder, .host-monitor-earlier-run):focus-visible {
@@ -5754,14 +5698,14 @@ body.touch-input-mode .xterm .composition-view.active {
    room for the model, the model gets a line of its own. */
 @container host-monitor (min-width: 900px) {
   .host-monitor-holders[data-usage="true"] :is(.host-monitor-holders-names, .host-monitor-holder) {
-    grid-template-columns: minmax(58px, 2fr) minmax(0, 5fr) 112px 50px 72px 82px 66px 34px 104px;
+    grid-template-columns: minmax(58px, 2fr) minmax(0, 5fr) 60px 50px 72px 82px 66px 34px 104px;
     column-gap: 10px;
   }
 }
 
 @container host-monitor (min-width: 720px) and (max-width: 899px) {
   .host-monitor-holders[data-usage="true"] :is(.host-monitor-holders-names, .host-monitor-holder) {
-    grid-template-columns: minmax(0, 1fr) 112px 50px 72px 82px 66px 34px 104px;
+    grid-template-columns: minmax(0, 1fr) 60px 50px 72px 82px 66px 34px 104px;
     column-gap: var(--space-2);
   }
 
@@ -5774,12 +5718,12 @@ body.touch-input-mode .xterm .composition-view.active {
 @container host-monitor (min-width: 1280px) {
   .host-monitor-holders-names,
   .host-monitor-holder {
-    grid-template-columns: minmax(96px, 2fr) minmax(0, 4fr) 116px 56px 96px 88px 76px minmax(0, 7fr);
+    grid-template-columns: minmax(96px, 2fr) minmax(0, 4fr) 60px 56px 96px 88px 76px minmax(0, 7fr);
     column-gap: var(--space-4);
   }
 
   .host-monitor-holders[data-usage="true"] :is(.host-monitor-holders-names, .host-monitor-holder) {
-    grid-template-columns: minmax(80px, 2fr) minmax(0, 4fr) 116px 56px 80px 88px 68px 36px 104px minmax(0, 6fr);
+    grid-template-columns: minmax(80px, 2fr) minmax(0, 4fr) 60px 56px 80px 88px 68px 36px 104px minmax(0, 6fr);
     column-gap: 14px;
   }
 
@@ -5832,7 +5776,7 @@ body.touch-input-mode .xterm .composition-view.active {
   }
 
   :is(.host-monitor-holder, .host-monitor-earlier-run):hover,
-  :is(.host-monitor-holder, .host-monitor-earlier-run)[data-lit="true"] {
+  .host-monitor-earlier-run[data-lit="true"] {
     background: var(--surface-3);
   }
 
@@ -5862,13 +5806,146 @@ body.touch-input-mode .xterm .composition-view.active {
   .host-monitor-holders-table .host-monitor-holder-account::before {
     flex: 1 0 100%;
   }
+}
 
-  .host-monitor-holders-table .host-monitor-holder-cards {
-    gap: 0;
+/* Which model ran when, under the engines' chart: a row per run, with the sample of its
+   line above and a bar for its time in the range. */
+.host-monitor-engine-runs {
+  flex: 0 0 auto;
+  min-width: 0;
+  padding: 6px 0 0;
+  background: var(--surface-1);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+}
+
+.host-monitor-engine-runs-header {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-3);
+  padding: 0 var(--space-3);
+}
+
+.host-monitor-engine-runs-title {
+  margin: 0;
+  font-size: var(--type-small-size);
+  font-weight: var(--weight-strong);
+}
+
+.host-monitor-engine-runs-note {
+  color: var(--muted);
+}
+
+:is(.host-monitor-engine-runs-table, .host-monitor-engine-runs-head, .host-monitor-engine-runs-list) {
+  display: block;
+}
+
+:is(.host-monitor-engine-runs-names, .host-monitor-engine-run) {
+  display: grid;
+  grid-template-columns: 23px minmax(0, 4fr) 84px minmax(60px, 3fr) 92px 92px 84px 92px 92px;
+  gap: 4px var(--space-3);
+  align-items: center;
+  padding: 5px var(--space-3);
+}
+
+.host-monitor-engine-run {
+  border-top: 1px solid var(--border);
+}
+
+.host-monitor-engine-run:hover {
+  background: var(--surface-3);
+}
+
+.host-monitor-engine-runs-table :is(th, td) {
+  display: block;
+  min-width: 0;
+  padding: 0;
+  overflow: hidden;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.host-monitor-engine-runs-table th {
+  color: var(--muted);
+  font-weight: inherit;
+}
+
+.host-monitor-engine-runs-table th[data-part="look"] {
+  visibility: hidden;
+}
+
+.host-monitor-engine-runs-table :is([data-part="mean"], [data-part="highest"]) {
+  text-align: right;
+}
+
+.host-monitor-engine-run-who {
+  font-weight: var(--weight-strong);
+}
+
+.host-monitor-engine-run-look .host-monitor-legend-sample {
+  display: block;
+}
+
+.host-monitor-engine-runs-table .host-monitor-engine-run-when {
+  position: relative;
+  height: 10px;
+  background: var(--surface-2);
+  border-radius: var(--radius-sm);
+}
+
+.host-monitor-engine-run-bar {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  min-width: 3px;
+  background: currentColor;
+  border-radius: var(--radius-sm);
+}
+
+/* Beside an open detail: still a table, without the bar, which the lanes above show too, and
+   without the highest figure. */
+@container host-monitor (min-width: 720px) and (max-width: 899px) {
+  :is(.host-monitor-engine-runs-names, .host-monitor-engine-run) {
+    grid-template-columns: 23px minmax(0, 1fr) 84px 92px 92px 84px 92px;
   }
 
-  .host-monitor-holder-card-memory {
-    margin-left: 0;
+  .host-monitor-engine-runs-table :is([data-part="when"], [data-part="highest"]) {
+    display: none;
+  }
+}
+
+@container host-monitor (max-width: 719px) {
+  /* Read out, never seen: every figure carries its own label. */
+  .host-monitor-engine-runs-head {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .host-monitor-engine-run {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px var(--space-3);
+  }
+
+  .host-monitor-engine-runs-table td:is([data-part="who"], [data-part="when"]) {
+    grid-column: 1 / -1;
+  }
+
+  .host-monitor-engine-runs-table td[data-part="look"] {
+    display: none;
+  }
+
+  .host-monitor-engine-runs-table td:is([data-part="mean"], [data-part="highest"]) {
+    text-align: left;
+  }
+
+  .host-monitor-engine-runs-table td:not([data-part="who"], [data-part="when"])::before {
+    display: block;
+    color: var(--muted);
+    content: attr(data-label);
   }
 }
 /* ===== end HOST MONITOR holders ===== */
@@ -6035,7 +6112,7 @@ body.touch-input-mode .xterm .composition-view.active {
 
 /* These take the focus, and are still parts that a jump leads to: each selector is as
    heavy as the one for what has a tabindex, and stands behind it. */
-.host-monitor-content .host-monitor-tiles[tabindex],
+.host-monitor-content .host-monitor-overview-now[tabindex],
 .host-monitor-content .host-monitor-holders[tabindex],
 .host-monitor-content .host-monitor-panel[data-series="host.health"] {
   scroll-margin-top: calc(var(--host-monitor-top, 96px) + var(--space-3));
@@ -6255,7 +6332,8 @@ body.touch-input-mode .xterm .composition-view.active {
   color: var(--text);
 }
 
-.host-monitor-runs {
+.host-monitor-runs,
+.host-monitor-overview-lanes {
   --run-row: 22px;
   /* The narrowest segment, with its gap, and the narrowest unread stretch. */
   --run-least: 5px;
@@ -6457,7 +6535,7 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 /* Runs of the range before, until the new ones are here. */
-.host-monitor-view[data-waiting-runs="true"] :is(.host-monitor-run-track, .host-monitor-earlier-table, .host-monitor-compare-models, .host-monitor-overview-run) {
+.host-monitor-view[data-waiting-runs="true"] :is(.host-monitor-run-track, .host-monitor-earlier-table, .host-monitor-engine-runs-table, .host-monitor-compare-models) {
   opacity: 0.4;
 }
 
@@ -6565,7 +6643,8 @@ body.touch-input-mode .xterm .composition-view.active {
   }
 
   /* A finger needs more room, and a line has less. */
-  .host-monitor-runs {
+  .host-monitor-runs,
+  .host-monitor-overview-lanes {
     --run-row: 44px;
   }
 
@@ -7077,12 +7156,13 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 /* ===== end HOST MONITOR events ===== */
 
-/* ===== HOST MONITOR: the first tab (web/host-monitor-view.js) =====
+/* ===== HOST MONITOR: the first tab (web/host-monitor-view-overview.js) =====
    Who has reserved the cards, where the server tells it (the same part stands on
-   Measuring), and four sections of compact rows on one screen, each row a button to the
-   tab that has more: the cards over the whole width, the runs and what needs a look
-   beside each other, the server in one line. Below 900 px all of them below each other,
-   and below 720 px a card's figures in two columns under its name. */
+   Runs); then what runs now, a column per card with the head of a model over the cards
+   it has; the lanes of the cards, the engines' chart with its table and the cards over time,
+   one below the other on one time axis; the services that the host defines, where the server
+   tells of them; and what needs a look beside one line of the server. Below 900 px these two stand below each other too, and below 720 px a head stands
+   before its cards, two of them side by side. */
 .host-monitor-tabpanel[data-tab="overview"]:not([hidden]) {
   display: grid;
   flex: 0 0 auto;
@@ -7091,8 +7171,8 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .host-monitor-reserved,
-.host-monitor-overview-cards,
-.host-monitor-overview-running,
+.host-monitor-overview-now,
+.host-monitor-overview-lanes,
 .host-monitor-overview-look,
 .host-monitor-overview-server {
   min-width: 0;
@@ -7102,15 +7182,7 @@ body.touch-input-mode .xterm .composition-view.active {
   border-radius: var(--radius-md);
 }
 
-.host-monitor-reserved,
-.host-monitor-overview-cards,
-.host-monitor-overview-server,
-.host-monitor-tabpanel[data-tab="overview"] > .host-monitor-empty {
-  grid-column: 1 / -1;
-}
-
-/* Alone in its row on a server without cards. */
-.host-monitor-overview-running[hidden] + .host-monitor-overview-look {
+.host-monitor-tabpanel[data-tab="overview"] > :not(.host-monitor-overview-look, .host-monitor-overview-server) {
   grid-column: 1 / -1;
 }
 
@@ -7160,9 +7232,9 @@ body.touch-input-mode .xterm .composition-view.active {
   color: var(--secondary);
 }
 
-:is(.host-monitor-overview-card, .host-monitor-overview-run, .host-monitor-overview-concern, .host-monitor-overview-server-line, .host-monitor-overview-more-runs, .host-monitor-overview-all) {
+:is(.host-monitor-overview-last, .host-monitor-overview-concern, .host-monitor-overview-server-line, .host-monitor-overview-all) {
   display: flex;
-  gap: 2px var(--space-3);
+  gap: 6px;
   align-items: baseline;
   width: 100%;
   min-height: 28px;
@@ -7176,91 +7248,131 @@ body.touch-input-mode .xterm .composition-view.active {
   cursor: pointer;
 }
 
-:is(.host-monitor-overview-card, .host-monitor-overview-run, .host-monitor-overview-concern, .host-monitor-overview-server-line, .host-monitor-overview-more-runs, .host-monitor-overview-all):hover {
+:is(.host-monitor-overview-head, .host-monitor-overview-card, .host-monitor-overview-last, .host-monitor-overview-concern, .host-monitor-overview-server-line, .host-monitor-overview-all):hover {
   background: var(--surface-3);
 }
 
-.host-monitor-view :is(.host-monitor-overview-card, .host-monitor-overview-run, .host-monitor-overview-concern, .host-monitor-overview-server-line, .host-monitor-overview-more-runs, .host-monitor-overview-all):focus-visible {
+.host-monitor-view :is(.host-monitor-overview-last, .host-monitor-overview-concern, .host-monitor-overview-server-line, .host-monitor-overview-all):focus-visible {
   outline-offset: -2px;
 }
 
-/* The same tracks in every row, so that the figures line up. */
-.host-monitor-overview-card {
+/* A column per card. The view says how many there are, and of each element its column, its
+   row and, for a head, how many cards it stands over. */
+.host-monitor-overview-map {
   display: grid;
-  grid-template-columns: 72px minmax(0, 3fr) 80px 160px 144px 80px minmax(0, 4fr);
+  grid-template-columns: repeat(var(--columns, 1), minmax(0, 1fr));
+  gap: var(--space-1) var(--space-2);
+  padding: 0 var(--space-3) var(--space-1);
 }
 
-.host-monitor-overview-name {
+:is(.host-monitor-overview-head, .host-monitor-overview-card) {
   display: flex;
-  gap: 5px;
-  align-items: baseline;
-  font-weight: var(--weight-strong);
-}
-
-:is(.host-monitor-overview-model, .host-monitor-overview-holder, .host-monitor-overview-run-model) {
+  flex-direction: column;
+  grid-row: var(--row);
+  gap: 3px;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  margin: 0;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
 }
 
-:is(.host-monitor-overview-model, .host-monitor-overview-run-model, .host-monitor-overview-label) {
-  color: var(--muted);
+.host-monitor-overview-head {
+  grid-column: var(--column) / span var(--count, 1);
+  background: var(--surface-2);
+  border-color: var(--border-strong);
 }
 
-.host-monitor-overview-label {
-  margin-right: 5px;
+.host-monitor-overview-card {
+  grid-column: var(--column);
+  background: transparent;
 }
 
-:is(.host-monitor-overview-busy, .host-monitor-overview-memory, .host-monitor-overview-power, .host-monitor-overview-temp) {
-  white-space: nowrap;
-}
-
-.host-monitor-overview-note {
-  grid-column: 2 / -1;
-  color: var(--muted);
-}
-
-/* Old figures step back here as in the tiles. */
-.host-monitor-view[data-state="stale"] :is(.host-monitor-overview-value, .host-monitor-overview-holder) {
-  opacity: 0.6;
-}
-
-.host-monitor-overview-run {
+:is(.host-monitor-overview-head-line, .host-monitor-overview-card-line) {
+  display: flex;
   flex-wrap: wrap;
+  gap: 1px var(--space-3);
+  align-items: baseline;
+  min-width: 0;
 }
 
 /* A label may be one long word. */
-.host-monitor-overview-run-who {
+:is(.host-monitor-overview-head-name, .host-monitor-overview-head-beside) {
   min-width: 0;
-  font-weight: var(--weight-strong);
   overflow-wrap: anywhere;
 }
 
-.host-monitor-overview-run[data-state="ended"] .host-monitor-overview-run-who {
-  font-weight: inherit;
+:is(.host-monitor-overview-head-name, .host-monitor-overview-head-tokens, .host-monitor-overview-name, .host-monitor-overview-busy) {
+  font-weight: var(--weight-strong);
 }
 
-.host-monitor-overview-run-cards {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 2px var(--space-2);
+.host-monitor-overview-head-name {
+  font-size: var(--type-small-size);
 }
 
-.host-monitor-overview-run-card {
-  display: inline-flex;
-  gap: 4px;
-  align-items: baseline;
-  white-space: nowrap;
+/* The colour of the model, as thick as a bar: here it is the sign that ties the head to its
+   line and its segments. */
+.host-monitor-overview-head .host-monitor-legend-sample {
+  height: 4px;
 }
 
-:is(.host-monitor-overview-run-since, .host-monitor-overview-run-lasted) {
+:is(.host-monitor-overview-head-beside, .host-monitor-overview-head-queue, .host-monitor-overview-head-first, .host-monitor-overview-head-note, .host-monitor-overview-head-since, .host-monitor-overview-head-lasted) {
   color: var(--secondary);
+}
+
+/* The head stands over its cards: which they are is said only where it does not. */
+.host-monitor-overview-head-cards {
+  display: none;
+  color: var(--muted);
+}
+
+.host-monitor-overview-busy {
+  margin-left: auto;
+}
+
+:is(.host-monitor-overview-memory, .host-monitor-overview-power, .host-monitor-overview-temp) {
   white-space: nowrap;
 }
 
-:is(.host-monitor-overview-concern, .host-monitor-overview-server-line) {
-  gap: 6px;
+.host-monitor-overview-words {
+  overflow-wrap: anywhere;
+}
+
+.host-monitor-overview-note {
+  color: var(--muted);
+}
+
+/* Old figures step back, the time beside them does not. */
+.host-monitor-view[data-state="stale"] :is(.host-monitor-overview-head-line, .host-monitor-overview-card-line, .host-monitor-overview-map .host-monitor-busy-bar) {
+  opacity: 0.6;
+}
+
+/* The lanes begin and end where the charts below them do: behind the axis (axisWidth in
+   web/host-monitor-data.js) and before the room that the chart library leaves on the
+   right, half of an axis as wide as its usual one. */
+.host-monitor-overview-lanes {
+  position: relative;
+}
+
+.host-monitor-overview-lanes .host-monitor-run-lanes {
+  --run-names: 72px;
+  margin-top: 0;
+  padding-right: calc(var(--space-3) + 25px);
+}
+
+.host-monitor-overview-lanes .host-monitor-runs-key {
+  position: absolute;
+  top: 6px;
+  right: var(--space-3);
+}
+
+/* Every segment here leads to its run. */
+.host-monitor-overview-lanes .host-monitor-run-segment {
+  cursor: pointer;
 }
 
 .host-monitor-overview-text {
@@ -7276,7 +7388,7 @@ body.touch-input-mode .xterm .composition-view.active {
   display: none;
 }
 
-:is(.host-monitor-overview-more-runs, .host-monitor-overview-all) {
+:is(.host-monitor-overview-last, .host-monitor-overview-all) {
   color: var(--secondary);
 }
 
@@ -7284,19 +7396,10 @@ body.touch-input-mode .xterm .composition-view.active {
   .host-monitor-tabpanel[data-tab="overview"]:not([hidden]) {
     grid-template-columns: minmax(0, 1fr);
   }
-
-  /* The holder below the figures. */
-  .host-monitor-overview-card {
-    grid-template-columns: 72px minmax(0, 1fr) 80px 150px 136px 80px;
-  }
-
-  .host-monitor-overview-holder {
-    grid-column: 2 / -1;
-  }
 }
 
 @container host-monitor (max-width: 719px) {
-  :is(.host-monitor-overview-card, .host-monitor-overview-run, .host-monitor-overview-concern, .host-monitor-overview-server-line, .host-monitor-overview-more-runs, .host-monitor-overview-all) {
+  :is(.host-monitor-overview-head, .host-monitor-overview-card, .host-monitor-overview-last, .host-monitor-overview-concern, .host-monitor-overview-server-line, .host-monitor-overview-all) {
     min-height: 44px;
     font-size: var(--type-small-size);
   }
@@ -7305,30 +7408,54 @@ body.touch-input-mode .xterm .composition-view.active {
     font-size: var(--type-small-size);
   }
 
-  :is(.host-monitor-overview-concern, .host-monitor-overview-server-line, .host-monitor-overview-more-runs, .host-monitor-overview-all) {
+  :is(.host-monitor-overview-last, .host-monitor-overview-concern, .host-monitor-overview-server-line, .host-monitor-overview-all) {
     align-items: center;
   }
 
-  .host-monitor-overview-card {
+  .host-monitor-overview-map {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
-  :is(.host-monitor-overview-holder, .host-monitor-overview-note) {
+  .host-monitor-overview-head {
+    grid-row: auto;
     grid-column: 1 / -1;
+  }
+
+  .host-monitor-overview-card {
+    grid-row: auto;
+    grid-column: auto;
+  }
+
+  /* Free, and behind the cards of a head: it must not look like one of them. */
+  .host-monitor-overview-card[data-apart="true"] {
+    grid-column: 1;
+  }
+
+  .host-monitor-overview-head-cards {
+    display: inline;
   }
 }
 /* ===== end HOST MONITOR overview ===== */
 
 /* ===== HOST MONITOR: the detail of a run and of a card (web/host-monitor-view-detail.js) =====
-   A panel in place of the shown tab's content: "Back" with the heading, what the run or
-   the card is, then its sections below each other, those of a run in two columns from
-   1280 px. A section is a box as those of the tabs; its figures are a grid of names with
-   their values, its runs and holders a table with the same tracks in every row, and below
-   720 px a card for each. What the Monitor reads is such a panel too, with three tables.
-   Also the ways in: a name that is a button reads as text. */
+   A panel in place of the shown tab's content, or beside it where the view is wide enough:
+   the way out with the heading, what the run or the card is, then its sections below each
+   other, those of a run in two columns from 1280 px. A section is a box as those of the
+   tabs; its figures are a grid of names with their values, its runs and holders a table with
+   the same tracks in every row, and below 720 px a card for each. What the Monitor reads is
+   such a panel too, with three tables. Also the ways in: a name that is a button reads as
+   text. */
 .host-monitor-detail {
   display: flex;
   flex: 1 0 auto;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+/* What needs a look and what happened, in the detail of the events. */
+.host-monitor-detail-events {
+  display: flex;
   flex-direction: column;
   gap: var(--space-2);
   min-width: 0;
@@ -7343,9 +7470,9 @@ body.touch-input-mode .xterm .composition-view.active {
 }
 
 .host-monitor-detail-back,
+.host-monitor-detail-close,
 .host-monitor-detail-link,
 .host-monitor-detail-card,
-.host-monitor-tile-details,
 .host-monitor-run-details {
   height: 26px;
   margin: 0;
@@ -7359,7 +7486,7 @@ body.touch-input-mode .xterm .composition-view.active {
   cursor: pointer;
 }
 
-:is(.host-monitor-detail-back, .host-monitor-detail-link, .host-monitor-detail-card, .host-monitor-tile-details, .host-monitor-run-details):hover {
+:is(.host-monitor-detail-back, .host-monitor-detail-close, .host-monitor-detail-link, .host-monitor-detail-card, .host-monitor-run-details):hover {
   background: var(--surface-3);
   color: var(--text);
 }
@@ -7370,6 +7497,14 @@ body.touch-input-mode .xterm .composition-view.active {
   gap: var(--space-1);
   align-items: center;
   padding-left: 6px;
+}
+
+.host-monitor-detail-close {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  margin-left: auto;
 }
 
 /* A label may be one long word. */
@@ -7439,9 +7574,11 @@ body.touch-input-mode .xterm .composition-view.active {
   white-space: nowrap;
 }
 
-/* The tab under the detail can still wait for its lines: these do not. */
+/* The tab under the detail or beside it can wait for its lines, and shows new ones: these do
+   not. */
 .host-monitor-view .host-monitor-detail .host-monitor-detail-chart .host-monitor-chart {
   opacity: 1;
+  animation: none;
 }
 
 /* An engine's line has a long name. */
@@ -7629,22 +7766,6 @@ body.touch-input-mode .xterm .composition-view.active {
   outline-offset: -2px;
 }
 
-/* A tile and the button to the card's detail below it. */
-.host-monitor-tile-place {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
-  min-width: 0;
-}
-
-.host-monitor-tile-place .host-monitor-tile {
-  flex: 1 0 auto;
-}
-
-.host-monitor-tile-details {
-  align-self: flex-end;
-}
-
 .host-monitor-run-details {
   max-width: 100%;
   margin-top: var(--space-1);
@@ -7665,6 +7786,11 @@ body.touch-input-mode .xterm .composition-view.active {
 @container host-monitor (max-width: 719px) {
   .host-monitor-detail-facts {
     grid-template-columns: repeat(auto-fill, minmax(116px, 1fr));
+  }
+
+  /* The cards of a run are buttons in one line, not one below the other. */
+  .host-monitor-detail-fact[data-fact="cards"] {
+    grid-column: 1 / -1;
   }
 
   /* Read out, never seen: every figure of a card carries its own label. */
@@ -7703,9 +7829,9 @@ body.touch-input-mode .xterm .composition-view.active {
 
   /* As high as a finger needs. */
   .host-monitor-detail-back,
+  .host-monitor-detail-close,
   .host-monitor-detail-link,
   .host-monitor-detail-card,
-  .host-monitor-tile-details,
   .host-monitor-run-details {
     height: 44px;
     min-width: 44px;
@@ -7719,10 +7845,70 @@ body.touch-input-mode .xterm .composition-view.active {
     font-size: var(--type-small-size);
   }
 }
+
+/* Beside the tab's content (data-beside, from the width BESIDE_FROM_PX in
+   web/host-monitor-view.js on). Each of the two is a container under the view's own name, so
+   that all the rules for a narrow view go by the width that it has itself. The tab still
+   scrolls with the view; the detail keeps its place below what stays on top, fills the rest of
+   the height and scrolls by itself. One pixel less, as both heights are rounded. */
+.host-monitor-view[data-beside="true"] .host-monitor-content {
+  flex-direction: row;
+  padding: 0;
+}
+
+.host-monitor-view[data-beside="true"] .host-monitor-tab-content {
+  container: host-monitor / inline-size;
+  flex: 1 1 0;
+  padding: var(--space-3);
+}
+
+.host-monitor-view[data-beside="true"] .host-monitor-detail {
+  container: host-monitor / inline-size;
+  position: sticky;
+  top: var(--host-monitor-top, 96px);
+  box-sizing: border-box;
+  flex: 0 0 440px;
+  align-self: flex-start;
+  height: calc(var(--host-monitor-height, 100vh) - var(--host-monitor-top, 96px) - 1px);
+  padding: var(--space-3);
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  border-left: 1px solid var(--border);
+}
+
+/* Nothing stays on top inside it. */
+.host-monitor-view[data-beside="true"] .host-monitor-detail > * {
+  --host-monitor-top: var(--space-3);
+}
+
+/* The way out keeps its corner beside a long title. */
+.host-monitor-view[data-beside="true"] .host-monitor-detail-head {
+  flex-wrap: nowrap;
+}
+
+/* A mouse needs no buttons as high as a finger does, however narrow the detail is. */
+@media (hover: hover) and (pointer: fine) {
+  .host-monitor-view[data-beside="true"] .host-monitor-detail :is(.host-monitor-detail-back, .host-monitor-detail-close, .host-monitor-detail-link, .host-monitor-detail-card) {
+    height: 26px;
+    min-width: 26px;
+  }
+}
+
+/* What leads to the detail that is open beside it: a frame, and a name in strong text with a
+   thicker line, so that no colour is needed to find it. */
+:is(.host-monitor-overview-head, .host-monitor-overview-card, .host-monitor-overview-last, .host-monitor-overview-all, .host-monitor-run-segment, .host-monitor-run-details, .host-monitor-holder-open)[aria-current="true"] {
+  box-shadow: inset 0 0 0 2px var(--text);
+}
+
+:is(.host-monitor-lead, .host-monitor-compared-open)[aria-current="true"] {
+  font-weight: var(--weight-strong);
+  text-decoration-color: currentColor;
+  text-decoration-thickness: 2px;
+}
 /* ===== end HOST MONITOR details ===== */
 
 /* ===== HOST MONITOR: the services that the host defines (web/host-monitor-view-production.js) =====
-   The list in front of the holders: a table as theirs, the same tracks in every row, and a
+   The list on Overview: a table as that of the holders, the same tracks in every row, and a
    card for each service below 720 px, with what needs a look beside the name and the four
    states below each other. In the detail of a service what was pressed stands in the section
    "What can be done": the preview from its effect over every ground to the button that acts,

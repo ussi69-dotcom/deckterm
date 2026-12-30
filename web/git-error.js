@@ -82,16 +82,32 @@ function gitDiskSide(answer) {
   return notThere ? { text: "" } : gitShowSide(answer);
 }
 
+// The sentence of a Discard that worked but left untracked files or folders on
+// the disk: `kept` of the answer of POST /api/git/discard. "" when nothing was.
+function discardKeptNote(kept) {
+  if (!Array.isArray(kept) || kept.length === 0) return "";
+  return kept.length === 1
+    ? `"${String(kept[0]).replace(/\/$/, "")}" is still on the disk because Git ignores it or could not remove it.`
+    : `${kept.length} files or folders are still on the disk because Git ignores them or could not remove them.`;
+}
+
 // Thin wrapper kept for the checkout call-sites and their existing tests.
 function formatGitCheckoutError(payload) {
   return formatGitError(payload, "Checkout failed");
 }
 
 if (typeof module !== "undefined" && module.exports) {
-  module.exports = { formatGitError, formatGitCheckoutError, gitDiskSide, gitShowSide };
+  module.exports = {
+    discardKeptNote,
+    formatGitError,
+    formatGitCheckoutError,
+    gitDiskSide,
+    gitShowSide,
+  };
 }
 
 if (typeof exports !== "undefined") {
+  exports.discardKeptNote = discardKeptNote;
   exports.formatGitError = formatGitError;
   exports.formatGitCheckoutError = formatGitCheckoutError;
   exports.gitDiskSide = gitDiskSide;

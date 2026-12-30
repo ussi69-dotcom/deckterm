@@ -1,6 +1,6 @@
-// The services that the host defines, and their control: the list in front of the holders on the
-// tab Services, and in the detail of a service what can be done with it, from the press on
-// "Start…", "Stop…" or "Restart…" over the preview to the result (design:
+// The services that the host defines, and their control: the list on Overview, below the charts
+// and only where the server tells of them, and in the detail of a service what can be done with
+// it, from the press on "Start…", "Stop…" or "Restart…" over the preview to the result (design:
 // docs/plans/2026-12-25-host-monitor-services-design.md, part 5). What it says, which buttons
 // there are and whether a result is final comes from web/host-services.js; the detail around it
 // is drawn by host-monitor-view-detail.js, and the core asks for the list and the service.
@@ -51,6 +51,7 @@
       const row = buildRow("defined", "defined", LIST_COLUMNS, { focusable: false });
       row.open = button("lead", name, () => view.openDetail({ kind: "service", name }, row.open));
       row.open.dataset.opens = `service ${name}`;
+      view.leadTo(row.open, { kind: "service", name });
       row.name.append(row.open);
       row.sign = element("span", "defined-sign", WARNING_SIGN);
       row.sign.setAttribute("aria-hidden", "true");
@@ -81,6 +82,7 @@
         ...cards.map((card) => {
           const el = button("holder-open", "", () => view.openDetail({ kind: "card", index: card.index }, el));
           el.dataset.opens = `service ${name} card ${card.index}`;
+          view.leadTo(el, { kind: "card", index: card.index });
           el.title = `Details of ${card.label}`;
           el.append(cardName("holder-card", card));
           return el;

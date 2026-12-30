@@ -1,17 +1,34 @@
-// The Monitor's Overview: its four sections of rows, each a way to a detail or to the tab
-// that has more. What it says comes from web/host-monitor-overview.js.
+// The Monitor's Overview (docs/plans/2026-12-29-host-monitor-one-screen-design.md): the cards
+// with a head over those of each holder, a lane per card, the engines' chart with the table of
+// the models, the cards over time (host-monitor-view-cards.js), the services that the host
+// defines (host-monitor-view-production.js), what needs a look and one line of the server. A press
+// leads to a detail or to the tab that has more. What it says comes from
+// web/host-monitor-overview.js, the lanes are drawn by host-monitor-view-measuring.js.
 // A part of web/host-monitor-view.js, which joins it with the others.
 
 // Wrapped so its helpers never leak into (or clash with) the other classic
 // <script> globals; the public surface is the exported function below.
 (function () {
+  // The table of the models under the engines' chart. When: a bar over the range.
+  const ENGINE_RUN_COLUMNS = [
+    ["look", "Line"],
+    ["who", "Model"],
+    ["cards", "Cards"],
+    ["when", "When"],
+    ["from", "Started"],
+    ["to", "Ended"],
+    ["length", "Duration"],
+    ["mean", "Average"],
+    ["highest", "Peak"],
+  ];
+
   function overviewPart(view, kit) {
     const {
-      now, doc, data, tabs, HEADINGS, overview, WARNING_SIGN, NO_FIGURES, element, button, cardName,
-      arrange, write,
+      now, doc, data, tabs, HEADINGS, overview, WARNING_SIGN, NO_FIGURES, element, button, onPoint, arrange, write,
+      buildSection, buildTable, buildRow,
     } = kit;
 
-    // The first tab: four sections of rows, each a way to a detail or to the tab that has more.
+    // The parts from top to bottom. Lanes and charts have one time axis and one cursor.
     function buildOverview() {
       const part = (name) => {
         const el = element("section", `overview-${name}`);
@@ -19,15 +36,24 @@
         heading.id = `host-monitor-overview-title-${name}`;
         el.setAttribute("aria-labelledby", heading.id);
         const none = element("p", "overview-none");
-        const list = element("div", "overview-rows");
+        const list = element("div", name === "now" ? "overview-map" : "overview-rows");
         el.append(heading, none, list);
         return { el, none, list, rows: new Map() };
       };
       view.ui.overview = Object.fromEntries(Object.keys(HEADINGS).map((name) => [name, part(name)]));
-      const { running, look, server } = view.ui.overview;
-      view.ui.moreGoing = button("overview-more-runs", "", () => view.showTab("measuring"));
-      running.el.append(view.ui.moreGoing);
-      view.ui.allConcerns = button("overview-all", "", view.openEvents);
+      const { now: running, lanes, look, server } = view.ui.overview;
+      view.ui.lastRun = button("overview-last", "", () => openRunOf(view.ui.lastRun, view.ui.lastRunKey));
+      view.ui.lastRun.dataset.opens = "overview last run";
+      // It takes the focus from a sentence that leads here.
+      running.el.tabIndex = -1;
+      running.el.insertBefore(view.ui.lastRun, running.list);
+      view.ui.overviewBand = view.buildBand({ label: "What ran on each card", press: openRunOf, opens: "lane", byModel: true });
+      lanes.el.insertBefore(view.ui.overviewBand.hatch, lanes.none);
+      lanes.none.hidden = true;
+      lanes.el.append(view.ui.overviewBand.el);
+      view.ui.allConcerns = button("overview-all", "", () => view.openEvents(view.ui.allConcerns));
+      view.ui.allConcerns.dataset.opens = "overview all concerns";
+      view.leadTo(view.ui.allConcerns, { kind: "events" });
       look.el.append(view.ui.allConcerns);
       view.ui.serverLine = button("overview-server-line", "", () => view.showTab("server"));
       view.ui.serverMark = element("span", "look-mark");
@@ -36,40 +62,56 @@
       view.ui.serverLine.append(view.ui.serverMark, view.ui.serverText);
       server.none.hidden = true;
       server.list.append(view.ui.serverLine);
-      return Object.values(view.ui.overview).map(({ el }) => el);
+      view.ui.enginePanels = element("div", "engine-panels");
+      return [running.el, lanes.el, view.ui.enginePanels, buildEngineRuns(), view.buildOvertime(), view.buildProduction(), look.el, server.el];
     }
+
+    // To the run's detail, or from a server that sends no reference to its row on Runs.
+    function openRunOf(el, key) {
+      const ref = view.refOf(key);
+      if (ref === null) view.openRun(key);
+      else view.openDetail({ kind: "run", ref }, el);
+    }
+
+    const opensRun = (key) => (view.refOf(key) === null ? "Opens this run under Runs." : "Opens this run.");
 
     // The runs as they are of the present: none once they are too old for that.
     const runsNow = () => (view.runs !== null && !view.noRuns && view.runsHoldForMs() >= 0 ? view.runs : null);
 
     function drawOverview() {
       const held = doc.activeElement;
-      const { cards: ofCards, running, look, server } = view.ui.overview;
+      const { now: running, lanes, look, server } = view.ui.overview;
       const inside = Object.values(view.ui.overview).some(({ el }) => el.contains(held));
       const line = data.stateLine(view.summary, { missedPolls: view.missed, nowMs: now() });
-      const reported = new Set((view.summary?.gpus ?? []).map(({ index }) => index));
-      const lost = view.offered().includes("cards") ? view.cards().filter((index) => !reported.has(index)) : [];
+      const read = data.tiles(view.summary);
+      const reported = new Set(read.map(({ index }) => index));
+      const lost = view.cards().filter((index) => !reported.has(index));
       const told = overview(view.summary, runsNow(), {
         missedPolls: view.missed,
-        rangeS: view.runsRangeS,
+        rangeS: view.runsRangeS ?? view.rangeS,
+        told: view.runsKnow,
+        looks: view.looksNow(),
         lost: lost.map((index) => ({
           gpu: { ...view.seen.get(index).gpu, ...NO_FIGURES },
-          note: view.tileNote({ index, live: false }, false, line),
+          note: view.cardNote({ index, live: false }, false, line),
         })),
+        notes: new Map(read.filter(({ index }) => view.seen.has(index)).map((card) => [card.index, view.cardNote(card, true, line)])),
       });
-      // Before the first summary nothing is told of, not even that it is not known.
-      ofCards.el.hidden = view.summary === null || told.cards === null;
-      running.el.hidden = ofCards.el.hidden || view.noRuns;
-      look.el.hidden = view.summary === null;
-      server.el.hidden = view.summary === null;
-      drawOverviewCards(ofCards, told.cards ?? []);
-      drawOverviewRuns(running, told.running);
+      // Before the first summary nothing is told of, not even that it is not known; and an
+      // enlarged chart has the room for itself.
+      const nothing = view.summary === null || view.enlarged !== null;
+      running.el.hidden = nothing || told.running === null;
+      lanes.el.hidden = nothing || view.cards().length === 0 || view.noRuns || (view.runs === null && view.runsFailedRangeS === null);
+      look.el.hidden = nothing;
+      server.el.hidden = nothing;
+      if (told.running) drawRunning(running, told.running);
       drawOverviewLook(look, told.look);
       server.el.dataset.state = told.server.state;
       write(view.ui.serverMark, { fine: "✓", look: WARNING_SIGN }[told.server.state] ?? "");
       write(view.ui.serverText, told.server.text);
       view.ui.serverLine.setAttribute("aria-label", `${told.server.text}. Opens Server.`);
-      view.drawEmpty("overview", view.summary === null ? line.text : "");
+      const noCard = view.summary !== null && view.summary.provider !== "none" && view.cards().length === 0;
+      view.drawEmpty("overview", view.summary === null ? line.text : noCard && view.enlarged === null ? "No card has reported yet" : "");
       if (!inside) return;
       // A row that only changed its place gets the keyboard back.
       const stays = Object.values(view.ui.overview).some(({ el }) => el.contains(held));
@@ -83,105 +125,195 @@
       none.hidden = text === "";
     }
 
-    function drawOverviewCards({ none, list, rows: shown }, told) {
-      none.hidden = true;
-      const rows = arrange(list, shown, told.map(({ index }) => index), buildOverviewCard);
-      told.forEach(({ index, name, busy, memory, power, temp, holder, note = "" }, place) => {
-        const row = rows[place];
-        for (const [part, text] of Object.entries({ busy, memory, power, temp })) write(row[part], text);
-        write(row.model, name);
-        row.model.title = name;
-        write(row.holder, holder?.text ?? "");
-        row.holder.title = holder?.title ?? "";
-        write(row.note, note);
-        row.note.hidden = note === "";
-        row.el.setAttribute(
-          "aria-label",
-          `GPU ${index}${name && `, ${name}`}: busy ${busy}, memory ${memory}, power ${power}, temperature ${temp}` +
-            `${holder ? `, ${holder.spoken}` : ""}.${note && ` ${note}.`} Opens this card.`,
-        );
+    // ----------------------------------------------- the cards and their heads
+
+    // The places in the grid are for a wide window; in a narrow one the elements stand in
+    // their order.
+    function drawRunning(part, { columns, rows, parts, text, last }) {
+      writeNone(part, text);
+      view.ui.lastRunKey = last?.id ?? null;
+      view.ui.lastRun.hidden = last === null;
+      view.leadToRun(view.ui.lastRun, last && view.refOf(last.id));
+      write(view.ui.lastRun, last?.text ?? "");
+      if (last) view.ui.lastRun.setAttribute("aria-label", `${last.text}. ${opensRun(last.id)}`);
+      part.list.style.setProperty("--columns", String(columns));
+      const items = new Map(
+        parts.flatMap(({ heads, cards }) => [
+          ...heads.map((head) => [`head ${head.key}`, { head }]),
+          ...cards.map((card) => [`card ${card.index}`, { card }]),
+        ]),
+      );
+      const shown = arrange(part.list, part.rows, [...items.keys()], (key) => {
+        const { head, card } = items.get(key);
+        return head ? buildHead(head.key) : buildCard(card.index);
+      });
+      [...items.values()].forEach(({ head, card }, place) => {
+        const { el } = shown[place];
+        el.style.setProperty("--column", String((head?.from ?? card.column) + 1));
+        el.style.setProperty("--row", String((head?.row ?? rows) + 1));
+        if (head) drawHeadOver(shown[place], head);
+        else drawCard(shown[place], card);
       });
     }
 
-    function buildOverviewCard(index) {
+    function buildHead(key) {
+      const row = { run: null, holder: null };
+      row.el = button("overview-head", "", () => {
+        if (row.run === null) view.openHolder(row.holder);
+        else openRunOf(row.el, row.run);
+      });
+      row.el.dataset.opens = `overview head ${key}`;
+      row.sample = element("span", "legend-sample");
+      const first = element("span", "overview-head-line");
+      const second = element("span", "overview-head-line");
+      for (const part of ["name", "beside", "cards", "tokens", "queue", "first", "note", "since", "lasted"]) {
+        row[part] = element("span", `overview-head-${part}`);
+      }
+      first.append(row.sample, row.name, row.beside, row.cards);
+      second.append(row.tokens, row.queue, row.first, row.note, row.since, row.lasted);
+      row.el.append(first, second);
+      return row;
+    }
+
+    function drawHeadOver(row, { holder, run, count, name, beside, cards, title, token, sample, figures, since, lasted, spoken }) {
+      Object.assign(row, { holder, run });
+      view.leadToRun(row.el, run === null ? null : view.refOf(run));
+      row.el.style.setProperty("--count", String(count));
+      row.sample.style.color = `var(${token})`;
+      row.sample.style.background = sample;
+      const { tokens = "", queue = "", firstToken = "", note = "" } = figures ?? {};
+      const words = { name, beside, cards, tokens, queue, first: firstToken, note, since, lasted };
+      for (const [part, text] of Object.entries(words)) {
+        write(row[part], text);
+        row[part].hidden = text === "";
+      }
+      row.name.title = title;
+      for (const part of [row.tokens, row.queue, row.first]) part.title = figures?.title ?? "";
+      row.el.setAttribute("aria-label", `${spoken}. ${run === null ? "Opens Server." : opensRun(run)}`);
+    }
+
+    function buildCard(index) {
       const el = button("overview-card", "", () => view.openDetail({ kind: "card", index }, el));
       el.dataset.opens = `overview card ${index}`;
-      const row = { el, model: element("span", "overview-model") };
-      el.append(cardName("overview-name", data.namedCard(index)), row.model);
-      for (const [part, label] of [["busy", "Busy"], ["memory", "Memory"], ["power", "Power"], ["temp", "Temp"]]) {
-        const cell = element("span", `overview-${part}`);
-        row[part] = element("span", "overview-value");
-        cell.append(element("span", "overview-label", label), row[part]);
-        el.append(cell);
-      }
-      row.holder = element("span", "overview-holder");
-      row.note = element("span", "overview-note");
-      el.append(row.holder, row.note);
+      view.leadTo(el, { kind: "card", index });
+      // Its line in the charts below stands out meanwhile.
+      onPoint(el, (on) => view.setHighlight(on ? index : null));
+      const row = { el, fill: element("span", "fill") };
+      const track = element("span", "busy-bar");
+      track.append(row.fill);
+      const [head, figures] = [element("span", "overview-card-line"), element("span", "overview-card-line")];
+      for (const part of ["name", "busy", "memory", "power", "temp", "words", "note"]) row[part] = element("span", `overview-${part}`);
+      head.append(row.name, row.busy);
+      figures.append(row.memory, row.power, row.temp);
+      el.append(head, track, figures, row.words, row.note);
       return row;
     }
 
-    // The runs that go on, or with none of them the last one that ended.
-    function drawOverviewRuns(part, { known, rows: going = [], more = 0, last = null }) {
-      writeNone(part, known ? (going.length === 0 ? "No run is going on" : "") : "Runs are not known now");
-      const told = last ? [last] : going;
-      const rows = arrange(part.list, part.rows, told.map(({ id }) => id), buildOverviewRun);
-      told.forEach((run, place) => {
-        const row = rows[place];
-        row.el.dataset.state = last ? "ended" : "running";
-        const on = (run.cards ?? []).map(({ label }) => label).join(" and ");
-        write(row.who, last ? run.text : run.who);
-        write(row.model, run.model ?? "");
-        row.model.title = run.model ?? "";
-        view.drawRunCards(row, run.cards ?? [], "overview-run-card");
-        write(row.since, last ? "" : `since ${run.since}`);
-        write(row.lasted, last ? "" : `for ${run.lasted}`);
-        for (const name of ["model", "cards", "since", "lasted"]) row[name].hidden = last !== null;
-        const words = last ? run.text : [run.who, run.model, on && `on ${on}`, `since ${run.since}`, `for ${run.lasted}`].filter(Boolean).join(", ");
-        const where = view.refOf(run.id) === null ? "this run under Measuring" : "this run";
-        row.el.setAttribute("aria-label", `${words}. Opens ${where}.`);
-      });
-      view.ui.moreGoing.hidden = more === 0;
-      write(view.ui.moreGoing, more === 0 ? "" : `and ${more} more`);
-      view.ui.moreGoing.setAttribute("aria-label", `and ${more} more. Opens Measuring.`);
+    function drawCard(row, { label, name, busy, memory, power, temp, slows, token, words, title, note, spoken, apart }) {
+      const texts = { name: label, busy: busy.text, memory: memory.text, power, temp, words, note };
+      for (const [part, text] of Object.entries(texts)) write(row[part], text);
+      row.words.hidden = words === "";
+      row.words.title = title;
+      row.note.hidden = note === "";
+      // Without a model it has no colour that would mean one.
+      row.fill.style.background = `var(${token ?? "--secondary"})`;
+      row.fill.style.width = `${busy.share ?? 0}%`;
+      row.el.dataset.apart = String(apart);
+      row.el.title = [name, slows].filter(Boolean).join(" · ");
+      row.el.setAttribute("aria-label", `${spoken} Opens this card.`);
     }
 
-    // To the run's detail, or from a server that sends no reference to its row on Measuring.
-    function buildOverviewRun(key) {
-      const el = button("overview-run", "", () => {
-        const ref = view.refOf(key);
-        if (ref === null) view.openRun(key);
-        else view.openDetail({ kind: "run", ref }, el);
-      });
-      el.dataset.opens = `overview run ${key}`;
-      const row = { el, shownCards: null };
-      for (const part of ["who", "model", "cards", "since", "lasted"]) row[part] = element("span", `overview-run-${part}`);
-      row.el.append(row.who, row.model, row.cards, row.since, row.lasted);
+    // --------------------------------------------------------------- the lanes
+
+    // answer, range: as drawRuns() has them. All cards have a lane, whatever is chosen for the
+    // charts.
+    function drawOverviewLanes(answer, range) {
+      const band = view.ui.overviewBand;
+      const held = doc.activeElement;
+      const inside = band.el.contains(held);
+      const told = range && data.runBand(answer, { ...range, cards: view.cards(), looks: view.looksNow() });
+      view.drawBand(band, told, { failed: view.runsFailure() });
+      // The segment with the keyboard went, and none is left to take it.
+      if (inside && (band.lanes.hidden || !band.el.contains(doc.activeElement))) view.focusTab();
+    }
+
+    // ------------------------------------------------- which model ran when
+
+    function buildEngineRuns() {
+      const { el, header } = buildSection("engine-runs", "Which model ran when", "Which model ran when, and how fast it wrote");
+      const note = element("span", "engine-runs-note");
+      header.append(note);
+      const { table, list } = buildTable("engine-runs", "engine-run-name", "Which model ran when", ENGINE_RUN_COLUMNS);
+      el.append(table);
+      view.ui.engineRuns = { el, list, note, rows: new Map() };
+      return el;
+    }
+
+    function buildEngineRun(key) {
+      const row = buildRow("engine-run", "engine-run", ENGINE_RUN_COLUMNS, { focusable: false });
+      const sample = element("span", "legend-sample");
+      const bar = element("span", "engine-run-bar");
+      row.look.append(sample);
+      row.when.append(bar);
+      Object.assign(row, { key, open: null, line: null, sample, bar });
+      // The line of the row that is pointed at stands out in the chart above.
+      onPoint(row.el, (on) => view.ui.panels.get(data.ENGINE_PANEL.series)?.chart?.highlight(on ? row.line : null));
       return row;
     }
 
-    function drawOverviewLook(part, { known, items, more, why = "What needs a look is not known now" }) {
-      writeNone(part, known ? (items.length === 0 ? "Nothing needs a look" : "") : why);
+    // range: the charts' own, as the runs of the tab Runs have it; null without an answer.
+    function drawEngineRuns(range) {
+      const { list, note, rows } = view.ui.engineRuns;
+      const answer = range && view.readsEngines ? view.shownRuns() : null;
+      const keys = view.keysNow()[data.ENGINE_PANEL.series] ?? [];
+      const told = data.engineRuns(answer, { ...range, keys, history: view.history, summary: view.summary, looks: view.looksNow() });
+      if (told.rows.length === 0) view.leavePlace(view.ui.engineRuns.el);
+      const drawn = arrange(list, rows, told.rows.map(({ key }) => key), buildEngineRun);
+      told.rows.forEach((run, at) => {
+        const row = drawn[at];
+        row.line = run.line;
+        view.writeWho(row, run.who, view.refOf(run.key), { place: "engine-run" });
+        for (const part of ["cards", "from", "to", "length", "mean", "highest"]) write(row[part], run[part]);
+        const colour = `var(${run.look.token})`;
+        row.sample.style.color = colour;
+        row.sample.style.background = run.look.sample;
+        row.bar.style.color = colour;
+        row.bar.style.left = `min(${run.place.left}%, 100% - 3px)`;
+        row.bar.style.width = `${run.place.width}%`;
+        row.bar.dataset.state = run.state;
+        row.el.title = run.text;
+      });
+      const more = `${told.more}${told.cut ? "+" : ""} more under Runs`;
+      write(note, told.more > 0 ? more : told.cut ? "Not every run of this range is shown: choose a shorter range." : "");
+    }
+
+    // --------------------------------------------------------- what needs a look
+
+    function drawOverviewLook(part, { known, items, more, why = "Whether there are alerts is not known now" }) {
+      writeNone(part, known ? (items.length === 0 ? "No alerts" : "") : why);
       const rows = arrange(part.list, part.rows, items.map(({ id }) => id), () => {
         const row = { panel: null, text: element("span", "overview-text") };
-        row.el = button("overview-concern", "", () => view.openConcern(row.panel));
+        row.el = button("overview-concern", "", () => view.openConcern(row.panel, row.el));
         const mark = element("span", "look-mark", WARNING_SIGN);
         mark.setAttribute("aria-hidden", "true");
         row.el.append(mark, row.text);
         return row;
       });
-      items.forEach(({ text, panel }, place) => {
+      items.forEach(({ id, text, panel }, place) => {
         const row = rows[place];
         row.panel = panel;
+        row.el.dataset.opens = `overview concern ${id}`;
         write(row.text, text);
-        row.el.setAttribute("aria-label", `${text}. Opens ${tabs.TABS.find(({ id }) => id === view.tabOfConcern(panel)).label}.`);
+        const home = tabs.TABS.find((tab) => tab.id === view.tabOfConcern(panel));
+        row.el.setAttribute("aria-label", `${text}. Opens ${home?.label ?? "the events"}.`);
       });
       const all = items.length + more;
       view.ui.allConcerns.hidden = all === 0;
       write(view.ui.allConcerns, `All ${all}`);
-      view.ui.allConcerns.setAttribute("aria-label", `All ${all}. Opens Events.`);
+      view.ui.allConcerns.setAttribute("aria-label", `All ${all}. Opens the events.`);
     }
 
-    return { buildOverview, drawOverview };
+    return { buildOverview, drawOverview, drawOverviewLanes, drawEngineRuns };
   }
 
   if (typeof window !== "undefined") {

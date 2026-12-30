@@ -1,5 +1,8 @@
 # Host monitor, slice 19: who has reserved the cards: design
 
+Since 29 December 2026 the tab Measuring is called Runs: see [one
+screen](2026-12-29-host-monitor-one-screen-design.md).
+
 Date: 26 December 2026. Builds on [the tabs and the overview](2026-12-24-host-monitor-tabs-design.md),
 [what the Monitor reads](2026-12-24-host-monitor-reads-design.md) and
 [the pause from the host](2026-12-25-host-monitor-host-pause-design.md).

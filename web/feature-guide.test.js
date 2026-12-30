@@ -207,9 +207,9 @@ test("the Monitor has its lines, and What's what leaves out what is not offered"
   expect(text.length).toBeLessThanOrEqual(MAX_DESCRIPTION_LENGTH);
   expect(describePaletteAction("open-monitor")).toBe(text);
   expect(text).toMatch(/health/);
-  // It names the tabs, in their order; the panel shows them, and on a phone its line has
-  // to leave the room to them.
-  expect(text).toMatch(/Overview.*Measuring.*Services.*Cards.*Server.*Events/);
+  // It names the tabs, in their order, and what has none of its own; the panel shows them, and
+  // on a phone its line has to leave the room to them.
+  expect(text).toMatch(/Overview.*services.*Runs.*Server.*events/);
   expect(PANEL_INTROS.monitor).toMatch(/one tab per question/);
   expect(PANEL_INTROS.monitor.length).toBeLessThanOrEqual(70);
   const titles = (options) => buildWhatsWhat(KEYBOARD_SHORTCUTS, options).map((row) => row.title);
@@ -217,7 +217,7 @@ test("the Monitor has its lines, and What's what leaves out what is not offered"
   expect(titles({ hidden: ["monitor"] })).toEqual(titles().filter((title) => title !== "Monitor"));
 });
 
-test("what the Monitor reads has its own line, which its button shows", () => {
+test("what the Monitor reads has its own line, which its entry in the menu shows", () => {
   const text = describeAction("monitor-reads");
   expect(text).toMatch(/reads/);
   expect(text).toMatch(/how often/);
@@ -225,7 +225,7 @@ test("what the Monitor reads has its own line, which its button shows", () => {
   expect(text.length).toBeLessThanOrEqual(MAX_DESCRIPTION_LENGTH);
   expect(text).not.toMatch(/\n/);
   const view = readFileSync(new URL("./host-monitor-view.js", import.meta.url), "utf8");
-  expect(view).toContain('describeAction?.("monitor-reads")');
+  expect(view).toContain('title: kit.tooltipOf("monitor-reads")');
 });
 
 test("the services of the host have their four lines: the part and its three buttons", () => {

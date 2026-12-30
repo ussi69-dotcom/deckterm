@@ -58,6 +58,8 @@ os.execve(argv[0], argv, env)
 
 type GitCall = { args: string[]; refused: boolean };
 const gitCalls: GitCall[] = [];
+// What a test does right before the helper gets a git call.
+let beforeGit: ((args: string[]) => void) | undefined;
 
 async function run(argv: string[], cwd: string, stdin = "") {
   const proc = Bun.spawn(argv, {
@@ -94,6 +96,7 @@ mock.module("./services/broker-client", () => ({
     }
     if (opts.profile !== "git") throw new Error(`unexpected profile: ${opts.profile}`);
     const args = opts.profileArgs ?? [];
+    beforeGit?.(args);
     const answer = await run(
       ["python3", "-c", GIT_DRIVER, join(BROKER_DIR, "deckterm-broker"), GIT, opts.cwd, opts.reldir ?? "", home, ...args],
       opts.cwd,
@@ -768,6 +771,20 @@ test.skipIf(!canMakeSha256)(
   },
 );
 
+// The root helper takes no question that tells the edge of a shallow copy from
+// a first commit, so none is sent that it would refuse.
+test("the side before the oldest commit of a shallow copy is still answered as a commit that is not there", async () => {
+  const { top } = mergedRepo("shallow-source");
+  git(home, "clone", "-q", "--depth", "1", "file://" + top, "shallow-copy");
+  const { status, answer, calls } = await ask("GET /api/git/show", {
+    cwd: join(home, "shallow-copy"),
+    commit: "HEAD~1",
+    path: "a.txt",
+  });
+  expect({ status, answer }).toEqual({ status: 404, answer: { error: "Commit not found" } });
+  expect(calls.filter((call) => call.refused)).toEqual([]);
+});
+
 // ── Discard under isolation, whatever status.showUntrackedFiles says ──
 
 describe("discard under isolation finds untracked files whatever the repository's setting says", () => {
@@ -785,6 +802,33 @@ describe("discard under isolation finds untracked files whatever the repository'
     put(top, "a.txt", "changed\n");
     return top;
   };
+
+  // Ignored only after the route's status: git clean leaves the file, exits 0.
+  // A name that is not valid UTF-8 cannot be told, so it is in no list.
+  test("a file that is still there is named in kept, not among the discarded ones", async () => {
+    const top = repoWith("kept", "normal");
+    for (const path of ["one.txt", "new/deep.txt", "new/late.tmp"]) put(top, path, "mine\n");
+    const odd = Buffer.concat([Buffer.from(join(top, "new/odd-")), Buffer.of(0xe9), Buffer.from(".txt")]);
+    writeFileSync(odd, "mine\n");
+    beforeGit = (args) => {
+      if (args[0] === "clean") put(top, ".git/info/exclude", "*.tmp\n");
+    };
+    try {
+      expect(await discard(top, ["one.txt", "new"])).toEqual({
+        status: 200,
+        answer: {
+          ok: true,
+          discarded: { tracked: [], untracked: ["new/deep.txt", "one.txt"] },
+          kept: ["new/late.tmp"],
+        },
+      });
+    } finally {
+      beforeGit = undefined;
+    }
+    expect(existsSync(join(top, "new/deep.txt"))).toBe(false);
+    expect(read(top, "new/late.tmp")).toBe("mine\n");
+    expect(existsSync(odd)).toBe(true);
+  });
 
   for (const setting of ["no", "normal", "all"]) {
     test(setting + ": a file, and several paths together", async () => {

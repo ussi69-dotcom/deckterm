@@ -1,5 +1,8 @@
 # Host monitor, slice 3: who holds the cards: design
 
+Since 29 December 2026 the table "Holders" is "Processes on the cards" on the tab Server, and a card's holder is
+the head over it on Overview: see [one screen](2026-12-29-host-monitor-one-screen-design.md).
+
 Date: 22 December 2026. Builds on [2026-12-22-host-monitor-design.md](2026-12-22-host-monitor-design.md)
 (the sampler and the toolbar's GPU group) and on
 [2026-12-22-host-monitor-view-design.md](2026-12-22-host-monitor-view-design.md) (the Monitor with its
@@ -192,3 +195,16 @@ Known limits, left as they are:
 - The control groups a holder ever had are all opened again when a new process of it appears.
 - With a read of `/proc` that never returns, each pause and resume leaves one small waiting step, which ends with the
   server.
+
+## The server's cards under each holder's row
+
+A model that is spread over several cards was told by a column of small card names, and how much of the server it has had
+to be counted. The row now says "4 of 4", and under it stand all cards of the server side by side over the whole width.
+A card that this holder has shows how busy it is, the holder's memory on it and its power draw; the others keep their
+place, dim, with who has them or "Free". So the cards stand in the same order in every row, and two models on two cards
+each show at a glance which has which.
+
+- Busy and power are the whole card's; the memory is this holder's. A card with two holders says "Shared with ...".
+- A figure that is not reported is "n/a", never 0, and a card that is in no reading is never called free.
+- Every place opens the card's detail, as the small names did. Nothing new is read for it: the figures are the summary's.
+- On a narrow page the places stand two beside each other.

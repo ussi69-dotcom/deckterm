@@ -1,3 +1,4 @@
+import { homedir } from "node:os";
 import type { Subprocess } from "bun";
 import { brokerKill, brokerSpawn } from "./broker-client";
 import { sanitizeTerminalEnv } from "./terminal-env";
@@ -68,7 +69,7 @@ export class RawTerminalBackend implements TerminalBackend {
       return this.attachBrokered(sessionName, options, options.exec);
     }
 
-    const home = this.baseEnv.HOME || "/home/deploy";
+    const home = this.baseEnv.HOME || homedir();
     const shellCommand =
       options.shellCommand || (await this.shellCommandResolver());
     const proc = Bun.spawn(shellCommand, {

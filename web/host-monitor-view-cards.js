@@ -1,131 +1,63 @@
-// The tiles of the Monitor's tab Cards, one per card, each with a button to the card's
-// detail beside it, and the marks that tie a card to the rows of its holders.
+// The Monitor's part "The cards over time" on Overview: the charts of the cards, with a menu for
+// the figure and one for the cards. The choice of cards holds for the whole Monitor, so the
+// lanes on Runs and the energy on Server have a menu of it too. Here is also what is said of a
+// card whose figures are not of now.
 // A part of web/host-monitor-view.js, which joins it with the others.
 
 // Wrapped so its helpers never leak into (or clash with) the other classic
 // <script> globals; the public surface is the exported function below.
 (function () {
+  const TITLE = "The cards over time";
+
   function cardsPart(view, kit) {
-    const { now, data, NO_FIGURES, element, button, onPoint, write } = kit;
+    const { data, element, buildMenu, drawMenu } = kit;
 
-    function buildTile(index) {
-      const el = button("tile", "", () => view.setMode(view.mode === index ? "cards" : index));
-      onPoint(el, (on) => view.setHighlight(on ? index : null));
-      // A tile is a button itself, so this one stands beside it.
-      const more = button("tile-details", "Details", () => view.openDetail({ kind: "card", index }, more));
-      more.dataset.opens = `tile ${index}`;
-      more.setAttribute("aria-label", `Details of GPU ${index}`);
-      const place = element("div", "tile-place");
-      place.append(el, more);
-      // place: the two of them, as they stand in the row of tiles.
-      const tile = { el, place };
-      const { mark, token } = data.cardStyle(index);
-      const head = element("span", "tile-head");
-      const sign = element("span", "mark", mark);
-      sign.style.color = `var(${token})`;
-      tile.busy = element("span", "tile-busy");
-      head.append(sign, element("span", "tile-label", `GPU ${index}`), tile.busy);
-      const bar = (name) => {
-        const track = element("span", name);
-        const fill = element("span", "fill");
-        track.append(fill);
-        return { track, fill };
-      };
-      const busyBar = bar("busy-bar");
-      busyBar.fill.style.background = `var(${token})`;
-      const memoryBar = bar("memory-bar");
-      const row = (label, name = "tile-value") => {
-        const line = element("span", "tile-row");
-        const value = element("span", name);
-        line.append(element("span", "tile-name", label), value);
-        return { line, value };
-      };
-      const memory = row("Memory");
-      const temperature = row("Temp");
-      const power = row("Power");
-      const held = row("Held by", "tile-holder");
-      held.line.classList.toggle("host-monitor-tile-held", true);
-      const degrees = element("span", "tile-figure");
-      tile.slows = element("span", "tile-limit");
-      temperature.value.append(degrees, tile.slows);
-      tile.note = element("span", "tile-note");
-      el.append(head, busyBar.track, memory.line, memoryBar.track, temperature.line, power.line, held.line, tile.note);
-      Object.assign(tile, {
-        busyFill: busyBar.fill,
-        memoryFill: memoryBar.fill,
-        memory: memory.value,
-        temperature: degrees,
-        power: power.value,
-        held: held.line,
-        holder: held.value,
-      });
-      return tile;
+    // All four charts are built, and those of the chosen figure are shown (drawPlaces).
+    function buildOvertime() {
+      const el = element("section", "overtime");
+      const heading = element("h3", "overtime-title", TITLE);
+      heading.id = "host-monitor-overtime-title";
+      el.setAttribute("aria-labelledby", heading.id);
+      const [figure, cards] = [buildMenu("figure-menu", "Figure"), buildMenu("cards-menu", "Cards")];
+      const head = element("div", "overtime-head");
+      head.append(heading, figure.el, cards.el);
+      const panels = element("div", "gpu-panels");
+      panels.append(...data.PANELS.filter((panel) => data.isCardPanel(panel)).map(view.buildPanel));
+      el.append(head, panels);
+      view.ui.overtime = { el, figure, cards, panels };
+      return el;
     }
 
-    // What a tile says besides its figures: why they may not be the present
-    // ones. With nothing to say the line names the card's model.
-    function tileNote(tile, reported, line) {
-      const { atMs } = view.seen.get(tile.index);
+    // The same choice where a line for all cards and one for each are told alike: all of them,
+    // or one.
+    function buildCardsMenu(name) {
+      const menu = buildMenu(name, "Cards");
+      view.ui.cardsMenus.push(menu);
+      return menu;
+    }
+
+    function drawChoices() {
+      const { figure, cards } = view.ui.overtime;
+      const choice = (id, label) => ({ id, label, chosen: view.mode === id, choose: () => view.setMode(id) });
+      const ones = view.cards().map((index) => choice(index, `GPU ${index}`));
+      drawMenu(figure, data.CARD_FIGURES.map(({ id, label }) => ({ id, label, chosen: view.figure === id, choose: () => view.setFigure(id) })));
+      drawMenu(cards, [choice("summary", "All together"), choice("cards", "Each card"), ...ones]);
+      const isOne = typeof view.mode === "number";
+      // Who comes back to all of them gets the usual line, and who has them keeps the one chosen.
+      const all = { id: "all", label: "All cards", chosen: !isOne, choose: () => view.setMode(isOne ? data.USUAL_MODE : view.mode) };
+      for (const menu of view.ui.cardsMenus) drawMenu(menu, [all, ...ones]);
+    }
+
+    // Why the figures of a card may not be the present ones, or "".
+    // reported: whether the reading has the card; line: what data.stateLine() says.
+    function cardNote({ index, live }, reported, line) {
+      const { atMs } = view.seen.get(index);
       const time = atMs === null ? "" : data.clockText(atMs);
-      const parts = line.demo ? ["Example data"] : [];
-      if (!reported) parts.push(time ? `Missing since ${time}` : "Missing");
-      else if ((!tile.live || line.kind === "stale") && time) parts.push(`Last reading ${time}`);
-      return parts.join(" · ");
+      if (reported) return (!live || line.kind === "stale") && time ? `Last reading ${time}` : "";
+      return [...(line.demo ? ["Example data"] : []), time ? `Missing since ${time}` : "Missing"].join(" · ");
     }
 
-    function drawTiles() {
-      const line = data.stateLine(view.summary, { missedPolls: view.missed, nowMs: now() });
-      const reported = new Map((view.summary?.gpus || []).map((gpu) => [gpu.index, gpu]));
-      const gpus = view.cards().map((index) => reported.get(index) ?? { ...view.seen.get(index).gpu, ...NO_FIGURES });
-      if (gpus.length !== view.ui.tiles.size) {
-        for (const { index } of gpus) if (!view.ui.tiles.has(index)) view.ui.tiles.set(index, buildTile(index));
-        view.ui.tileRow.replaceChildren(...gpus.map(({ index }) => view.ui.tiles.get(index).place));
-        view.ui.tileRow.dataset.count = String(gpus.length);
-      } else if (gpus.length === 0) {
-        write(view.ui.tileRow, view.summary ? "No card has reported yet" : line.text);
-      }
-      for (const tile of data.tiles({ gpus })) {
-        const shown = view.ui.tiles.get(tile.index);
-        const note = tileNote(tile, reported.has(tile.index), line);
-        const holder = data.holderLine(view.summary?.holders, tile.index, {
-          missing: !reported.has(tile.index),
-          memoryUsedBytes: reported.get(tile.index)?.memoryUsedBytes,
-          utilPercent: reported.get(tile.index)?.utilPercent,
-          powerW: reported.get(tile.index)?.powerW,
-          unheld: data.unheldState(view.summary, tile.index, { missedPolls: view.missed }),
-        });
-        write(shown.busy, tile.busy.text);
-        write(shown.memory, tile.memory.text);
-        write(shown.temperature, tile.temperature.text);
-        write(shown.slows, tile.temperature.limit);
-        write(shown.power, tile.power.text);
-        shown.held.hidden = holder === null;
-        write(shown.holder, holder?.text ?? "");
-        shown.holder.title = holder?.title ?? "";
-        write(shown.note, note || tile.name);
-        shown.busyFill.style.width = `${tile.busy.share ?? 0}%`;
-        shown.memoryFill.style.width = `${tile.memory.share ?? 0}%`;
-        shown.el.dataset.live = String(tile.live);
-        shown.el.title = tile.name;
-        shown.el.setAttribute("aria-pressed", String(view.mode === tile.index));
-        const slows = tile.temperature.limit ? ` (${tile.temperature.limit})` : "";
-        shown.el.setAttribute(
-          "aria-label",
-          `${tile.label}: busy ${tile.busy.text}, memory ${tile.memory.text}, ` +
-            `temperature ${tile.temperature.text}${slows}, power ${tile.power.text}${holder ? `, ${holder.spoken}` : ""}.${note ? ` ${note}.` : ""}`,
-        );
-      }
-    }
-
-    // A card that is pointed at marks its holders' rows, and a row the tiles
-    // of its cards.
-    function drawMarks() {
-      const pointed = view.ui.rows.get(view.pointedHolder)?.indexes ?? [];
-      for (const [index, { el }] of view.ui.tiles) el.dataset.lit = String(pointed.includes(index));
-      for (const { el, indexes } of view.ui.rows.values()) el.dataset.lit = String(indexes.includes(view.highlighted));
-    }
-
-    return { tileNote, drawTiles, drawMarks };
+    return { buildOvertime, buildCardsMenu, drawChoices, cardNote };
   }
 
   if (typeof window !== "undefined") {

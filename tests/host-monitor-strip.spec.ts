@@ -259,7 +259,7 @@ test.describe("GPU group in the toolbar", () => {
     const calm = await measure();
     answer = { json: { ...LIVE, watch: watching(2) } };
     await askAgain(page);
-    await expect(group(page).getByRole("img", { name: "2 things need a look" })).toBeVisible();
+    await expect(group(page).getByRole("img", { name: "2 alerts" })).toBeVisible();
     await page.waitForTimeout(300);
     expect(await measure()).toEqual(calm);
     answer = { json: { ...LIVE, watch: watching(0) } };
@@ -272,7 +272,7 @@ test.describe("GPU group in the toolbar", () => {
     const concerns = [{ id: "unheld", kind: "card-unheld", subject: { card: 1 }, figure: 231 }];
     answer = { json: { ...LIVE, gpus, watch: { atMs: Date.now(), concerns } } };
     await open(page);
-    await expect(group(page).getByRole("img", { name: "1 thing needs a look" })).toBeVisible();
+    await expect(group(page).getByRole("img", { name: "1 alert" })).toBeVisible();
     answer = { json: { ...LIVE, watch: watching(0) } };
     await askAgain(page);
     await expect(sign(page, "#host-gpu-stats")).toBeHidden();
@@ -284,7 +284,7 @@ test.describe("GPU group in the toolbar", () => {
     await open(page);
     await expect(group(page)).toBeHidden();
     await expect(sign(page, "#stat-cpu")).toBeVisible();
-    await expect(page.locator("#stat-cpu")).toHaveAccessibleDescription("1 thing needs a look");
+    await expect(page.locator("#stat-cpu")).toHaveAccessibleDescription("1 alert");
     const withSign = await chipsWidth(page);
     answer = { json: { ...alone, watch: watching(0) } };
     await askAgain(page);
@@ -420,15 +420,17 @@ test.describe("GPU group in the toolbar", () => {
     });
     await figures(page).first().click();
     expect(await page.evaluate(() => (window as any).__opened)).toEqual(["gpus.util"]);
-    // The Monitor shows the tab that has it.
-    await expect(chosenTab(page)).toHaveText("Cards");
+    // The Monitor shows the tab that has it, and of the cards' charts this one.
+    await expect(chosenTab(page)).toHaveText("Overview");
+    await expect(page.locator('#monitor-panel .host-monitor-panel[data-series="gpus.util"]')).toBeVisible();
+    await expect(page.locator('#monitor-panel .host-monitor-panel[data-series="gpus.power"]')).toBeHidden();
   });
 
   test("the Monitor that a figure opened has the keyboard on a stop of the Tab key, never on a tab that is not chosen", async ({ page }) => {
     // Here the tabs are the first controls: no switch, no holders and nothing that needs a look.
     await open(page);
     await figures(page).first().press("Enter");
-    await expect(chosenTab(page)).toHaveText("Cards");
+    await expect(chosenTab(page)).toHaveText("Overview");
     const focus = () =>
       page.locator("#monitor-panel").evaluate((el) => {
         const held = document.activeElement as HTMLElement;
@@ -436,7 +438,7 @@ test.describe("GPU group in the toolbar", () => {
         return { inside: el.contains(held), stop: held.tabIndex >= 0, otherTab };
       });
     await expect.poll(focus).toEqual({ inside: true, stop: true, otherTab: false });
-    await expect(page.locator("#monitor-panel .host-monitor-tile")).toHaveCount(4);
+    await expect(page.locator("#monitor-panel .host-monitor-overview-card")).toHaveCount(4);
     expect(await focus()).toEqual({ inside: true, stop: true, otherTab: false });
     await chosenTab(page).focus();
     await page.keyboard.press("ArrowRight");
