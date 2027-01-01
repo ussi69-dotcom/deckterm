@@ -7,6 +7,12 @@ release candidate.
 
 ## [Unreleased]
 
+## [1.0.0-rc.26] - 2027-01-02
+
+### Changed
+
+- Operations guide: what happens when the kernel ends a program for want of memory and how to keep DeckTerm running through it, and two lines in the service's journal that look worse than they are.
+
 ### Fixed
 
 - Page start: when the list of the running terminals cannot be read, for example while the server restarts, the page asks again after one and after three seconds, and then says so and offers a reload. Before, it took the failure for an empty list, opened a new terminal and did not show the running ones until the next reload.
