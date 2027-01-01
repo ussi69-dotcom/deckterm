@@ -1159,7 +1159,7 @@ function gitActionPanel() {
     "  async switchBranch(branch, cwd = this.state.cwd || this.currentCwd) {",
     "  async syncAction(op) {",
     "  async stashPush() {",
-    "  async stashAction(action, index) {",
+    "  async stashAction(action, index, listId = null) {",
     "  async stagePaths(paths, unstage) {",
     "  async discardFile(file) {",
     "  async resolveConflict(path, mode) {",

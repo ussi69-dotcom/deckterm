@@ -190,8 +190,19 @@ test("a page start drops the browser's record of sessions the server does not li
       "window",
       "dbg",
       "console",
-      `return ({\n${cut("  async checkExistingTerminals() {", "\n  async reconnectToTerminal(")}\n});`,
-    )(async () => answer(), {}, () => {}, { error() {} });
+      "setTimeout",
+      `return ({\n${[
+        "  async readTerminalList() {",
+        "  showTerminalListUnread() {",
+        "  isOpenOrOpening(id) {",
+        "  async checkExistingTerminals() {",
+      ]
+        .map((from) => cut(from, "\n  }\n") + "\n  }")
+        .join(",\n")}\n});`,
+    )(async () => answer(), {}, () => {}, { error() {} }, (fn) => fn());
+    page.terminals = new Map();
+    page.workspaceIndex = 0;
+    page.tabIndex = 0;
     page.sessionRegistry = new Registry();
     page.loadSetupStatus = async () => {};
     page.planLauncherSetup = () => null;

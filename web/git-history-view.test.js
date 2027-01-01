@@ -531,6 +531,7 @@ function gitManagerHost() {
     "  async loadHistory(cwd, stale) {",
     "  renderStatusFailure(statusData, cwd) {",
     "  async loadStashes(cwd, stale) {",
+    "  async stashAction(action, index, listId = null) {",
     "  renderStashes() {",
     "  renderHistory() {",
     "  clearTimeline() {",
@@ -559,10 +560,11 @@ function gitManagerHost() {
     })
     .filter(Boolean);
   const waiting = [];
-  const fetchStub = (url) =>
+  const fetchStub = (url, init) =>
     new Promise((resolve, reject) => {
       waiting.push({
         url: String(url),
+        sent: init?.body ? JSON.parse(init.body) : null,
         answer: (body, status = 200) =>
           resolve({ ok: status < 300, status, json: async () => body }),
         fail: () => reject(new Error("network failure")),
@@ -744,6 +746,48 @@ test("app.js: a failed stash list says so in the Git panel and takes the old row
   // A repository without a stash shows neither rows nor an error.
   await refreshWith((r) => r.answer({ stashes: [] }));
   expect(stashes()).toBe("");
+});
+
+test("app.js: a stash action names the list its row was in, and a list that changed is read again and said", async () => {
+  const { host, next, waiting, stashes } = gitManagerHost();
+  const said = [];
+  host.showCommitStatus = (text, kind) => said.push([text, kind]);
+  const readList = async (answer) => {
+    await next("/api/git/status", (r) => r.answer(statusOf("/old")));
+    await next("/api/git/log", (r) => r.answer({ commits: [] }));
+    await next("/api/git/stash?", (r) => r.answer(answer));
+  };
+  // The pressed row goes with the list it was drawn from.
+  const pressed = [];
+  const container = host.panel.querySelector("#git-stashes");
+  let press;
+  container.querySelectorAll = () => [{ addEventListener: (_type, handler) => (press = handler) }];
+  const action = host.stashAction;
+  host.stashAction = (...args) => void pressed.push(args);
+  void host.refresh();
+  await readList({ stashes: [{ index: 0, message: "mine" }], listId: "list-1" });
+  const click = { target: { dataset: { action: "pop" }, closest: () => ({ dataset: { index: "0" } }) } };
+  const firstRow = press;
+  host.state.stashListId = "list-2";
+  firstRow(click);
+  expect(pressed).toEqual([["pop", 0, "list-1"]]);
+  host.stashAction = action;
+
+  const refused = host.stashAction("pop", 0, "list-1");
+  expect(waiting[0].sent).toEqual({ cwd: "/old", action: "pop", index: 0, listId: "list-1" });
+  await next("/api/git/stash", (r) =>
+    r.answer({ error: "Git stash failed", reason: "stash_list_changed", message: "changed" }, 409),
+  );
+  await readList({ stashes: [{ index: 0, message: "an agent's" }, { index: 1, message: "mine" }], listId: "list-3" });
+  const result = await refused;
+  expect(result.ok).toBe(false);
+  expect(result.error).toContain("nothing was done");
+  expect(said.at(-1)).toEqual([result.error, "error"]);
+  expect(stashes()).toContain("an agent's");
+
+  // A server that names no list gets the request as before.
+  void host.stashAction("apply", 1);
+  expect(waiting[0].sent).toEqual({ cwd: "/old", action: "apply", index: 1 });
 });
 
 test("app.js: the Git panel never shows the stashes of the folder before", async () => {

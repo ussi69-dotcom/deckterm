@@ -4007,6 +4007,7 @@ class GitManager {
       branchesCwd: null, // the folder the branches were asked in
       commits: [],
       stashes: [],
+      stashListId: null, // which list the rows are from; an action names it
       stashesError: null, // why the stash list could not be read
       selectedIndex: 0,
       selectedPath: null,
@@ -4925,6 +4926,7 @@ class GitManager {
   // #git-stashes) and shows it, or that it could not be read.
   async loadStashes(cwd, stale) {
     let stashes = [];
+    let listId = null;
     let error = null;
     const unread = "The stashes could not be read.";
     try {
@@ -4934,6 +4936,7 @@ class GitManager {
         error = `${unread} ${formatGitError(data, "Git stash failed")}`;
       } else if (Array.isArray(data.stashes)) {
         stashes = data.stashes;
+        listId = typeof data.listId === "string" ? data.listId : null;
       } else {
         // An answer without a list does not say that there are no stashes.
         error = `${unread} The server's answer could not be read.`;
@@ -4944,6 +4947,7 @@ class GitManager {
     }
     if (stale()) return;
     this.state.stashes = stashes;
+    this.state.stashListId = listId;
     this.state.stashesError = error;
     this.renderStashes();
   }
@@ -5392,7 +5396,9 @@ class GitManager {
     }
   }
 
-  async stashAction(action, index) {
+  // `listId`: the list whose row was pressed. When the stashes changed since
+  // (an agent in the same repository), the server does nothing and answers 409.
+  async stashAction(action, index, listId = null) {
     if (window.AccessDenied?.callerAccountOff?.())
       return window.terminalManager?.explainAccountOff?.();
     if (
@@ -5407,11 +5413,20 @@ class GitManager {
       const res = await fetch("/api/git/stash", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cwd, action, index }),
+        body: JSON.stringify({
+          cwd,
+          action,
+          index,
+          ...(listId ? { listId } : {}),
+        }),
       });
       const data = await res.json();
       if (data.error) {
-        const error = formatGitError(data, "Stash failed");
+        let error = formatGitError(data, "Stash failed");
+        if (data.reason === "stash_list_changed") {
+          await this.refresh();
+          error = "The stashes changed in the meantime, so nothing was done. Look at the list again and choose once more.";
+        }
         this.showCommitStatus(error, "error");
         return { ok: false, error };
       }
@@ -5434,6 +5449,7 @@ class GitManager {
       return;
     }
     const stashes = this.state.stashes || [];
+    const listId = this.state.stashListId || null;
     if (stashes.length === 0) {
       container.innerHTML = "";
       return;
@@ -5456,7 +5472,7 @@ class GitManager {
       btn.addEventListener("click", (e) => {
         const item = e.target.closest(".git-stash-item");
         const index = parseInt(item.dataset.index, 10);
-        this.stashAction(e.target.dataset.action, index);
+        this.stashAction(e.target.dataset.action, index, listId);
       });
     });
   }
@@ -19133,14 +19149,75 @@ class TerminalManager {
     });
   }
 
+  // The person's terminals as the server lists them, asked again after one and
+  // after three seconds when the answer is no answer: no connection, a server
+  // error (502 while DeckTerm restarts), too many requests, or no list in it.
+  // { terminals } for a list, { refused: true } for a refusal, {} for neither.
+  async readTerminalList() {
+    for (const waitMs of [0, 1000, 3000]) {
+      if (waitMs) await new Promise((resolve) => setTimeout(resolve, waitMs));
+      if (window.AccessDenied?.callerAccountOff?.()) return { refused: true };
+      try {
+        const res = await fetch("/api/terminals", {
+          headers: { "X-DeckTerm-Client-Id": this.clientInstanceId },
+        });
+        if (res.ok) {
+          const terminals = await res.json();
+          if (Array.isArray(terminals)) return { terminals };
+        } else if (res.status < 500 && res.status !== 429) {
+          return { refused: true };
+        }
+      } catch (err) {
+        console.error("Failed to list the terminals:", err);
+      }
+    }
+    return {};
+  }
+
+  // The list could not be read: terminals may be running, so none is opened by
+  // itself. The launcher is on screen, and its New terminal still works: a tab
+  // that it opens gets a number of its own, past those of the saved tabs, so
+  // the next page load does not put a running terminal into it.
+  showTerminalListUnread() {
+    for (const saved of Object.values(this.sessionRegistry.sessions || {})) {
+      const workspace = parseInt(String(saved?.workspaceId).replace("ws-", ""), 10);
+      if (workspace > this.workspaceIndex) this.workspaceIndex = workspace;
+      if (saved?.tabNum > this.tabIndex) this.tabIndex = saved.tabNum;
+    }
+    window.ToastService?.show?.({
+      key: "terminal-list-unread",
+      kind: "warning",
+      title: "Your terminals could not be loaded",
+      body: "The server's list of them could not be read. What runs in them goes on.",
+      timeoutMs: 0,
+      actions: [
+        {
+          label: "Reload page",
+          primary: true,
+          run: () => window.location.reload(),
+        },
+      ],
+    });
+  }
+
+  // The Sessions list and the Agents panel do not wait for the page start, so a
+  // terminal can be open already, or on its way, when its turn comes here.
+  isOpenOrOpening(id) {
+    return this.terminals.has(id) || Boolean(this.sessionAttachesInFlight?.has(id));
+  }
+
   async checkExistingTerminals() {
     const setupStatusReady = this.loadSetupStatus();
     try {
-      const res = await fetch("/api/terminals", {
-        headers: { "X-DeckTerm-Client-Id": this.clientInstanceId },
-      });
+      const listed = await this.readTerminalList();
+      if (!listed.terminals && !listed.refused) {
+        await setupStatusReady;
+        // Nobody signed in, or setup is pending: the launcher's card says it.
+        if (!this.planLauncherSetup()) this.showTerminalListUnread();
+        return;
+      }
       // A refused list is not a list: what the status says decides below.
-      const serverTerminals = res.ok ? await res.json() : [];
+      const serverTerminals = listed.terminals || [];
       const reconnectableTerminals = serverTerminals.filter(
         (terminal) =>
           terminal?.sessionStatus !== "ended" &&
@@ -19175,7 +19252,7 @@ class TerminalManager {
             const terminalInfo = reconnectableTerminals.find(
               (terminal) => terminal.id === action.terminalId,
             );
-            if (!terminalInfo) continue;
+            if (!terminalInfo || this.isOpenOrOpening(terminalInfo.id)) continue;
 
             if (action.type === "linked-view") {
               await this.bootstrapLinkedView(terminalInfo);
@@ -19201,10 +19278,12 @@ class TerminalManager {
       }
       // Nothing to reconnect: the registry keeps only what the server lists
       // for this person (nothing, for an empty list).
-      if (res.ok) this.sessionRegistry.cleanup(serverTerminals.map((t) => t?.id));
+      if (listed.terminals)
+        this.sessionRegistry.cleanup(serverTerminals.map((t) => t?.id));
     } catch (err) {
       console.error("Failed to check existing terminals:", err);
     }
+    if (this.terminals.size > 0) return;
     // While setup is pending, or nobody could be signed in, a terminal cannot
     // open: leave the launcher's card on screen instead of trying anyway.
     await setupStatusReady;

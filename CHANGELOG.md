@@ -7,6 +7,12 @@ release candidate.
 
 ## [Unreleased]
 
+### Fixed
+
+- Page start: when the list of the running terminals cannot be read, for example while the server restarts, the page asks again after one and after three seconds, and then says so and offers a reload. Before, it took the failure for an empty list, opened a new terminal and did not show the running ones until the next reload.
+- Git panel and IDE Source Control: apply, pop and drop of a stash do nothing when the stashes changed after the panel read them, for example because an agent made one in the same repository; the panel says so and shows the new list. Before, the position alone was sent, and another stash could be applied or dropped. For API users: `GET /api/git/stash` has `listId`, which `POST /api/git/stash` takes; a list that changed is answered with 409 `stash_list_changed`, and a request without `listId` works as before. With per-user isolation, a stash that was replaced by one with the same words is not noticed.
+- Git panel and IDE Source Control: a branch whose remote branch was deleted is shown with its own name, and Publish pushes it again. Before, the name held the remote's too, and Publish was refused.
+
 ## [1.0.0-rc.25] - 2026-12-30
 
 ### Security

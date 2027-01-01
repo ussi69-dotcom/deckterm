@@ -630,7 +630,7 @@ test("the page start reads no refused session list and opens no terminal for a t
   withFreshFlag(async () => {
     const start = ({ list, status, onRestore = () => {} }) => {
       const log = { created: 0, restored: [], errors: [] };
-      const page = buildMethods(["checkExistingTerminals"], {
+      const page = buildMethods(["readTerminalList", "showTerminalListUnread", "isOpenOrOpening", "checkExistingTerminals"], {
         window: {
           AccessDenied,
           BootstrapRouting: {
@@ -642,6 +642,7 @@ test("the page start reads no refused session list and opens no terminal for a t
         dbg() {},
         console: { error: (...args) => log.errors.push(args) },
       });
+      page.terminals = new Map();
       page.sessionRegistry = { cleanup() {}, get: () => null };
       page.persistTabOrder = () => {};
       page.loadSetupStatus = async () => {
@@ -677,6 +678,86 @@ test("the page start reads no refused session list and opens no terminal for a t
     });
     await between.page.checkExistingTerminals();
     expect(between.log).toEqual({ created: 0, restored: ["a"], errors: [] });
+  }));
+
+test("the page start opens no new terminal when the list of terminals cannot be read, and none twice", () =>
+  withFreshFlag(async () => {
+    const start = ({ answers, open = [], opening = [], status = personStatus({ disabled: false }) }) => {
+      const log = { asked: 0, waited: [], created: 0, restored: [], kept: [], toasts: [] };
+      const page = buildMethods(["readTerminalList", "showTerminalListUnread", "isOpenOrOpening", "checkExistingTerminals"], {
+        window: {
+          AccessDenied,
+          ToastService: { show: (toast) => log.toasts.push(toast) },
+          BootstrapRouting: {
+            planBootstrapTerminals: ({ serverTerminals }) =>
+              serverTerminals.map((t) => ({ type: "attach", terminalId: t.id })),
+          },
+          location: { reload: () => (log.reloads = (log.reloads || 0) + 1) },
+        },
+        fetch: async () => {
+          const answer = answers[Math.min(log.asked++, answers.length - 1)];
+          if (answer instanceof Error) throw answer;
+          return answer;
+        },
+        setTimeout: (fn, ms) => {
+          log.waited.push(ms);
+          fn();
+        },
+        dbg() {},
+        console: { error() {} },
+      });
+      page.terminals = new Map(open.map((id) => [id, {}]));
+      page.sessionAttachesInFlight = new Set(opening);
+      page.workspaceIndex = 0;
+      page.tabIndex = 0;
+      page.sessionRegistry = {
+        sessions: { a: { workspaceId: "ws-4", tabNum: 2 }, b: { workspaceId: "ws-2", tabNum: 5 }, c: {} },
+        cleanup: (ids) => log.kept.push([...ids]),
+        get: () => null,
+      };
+      page.persistTabOrder = () => {};
+      page.loadSetupStatus = async () => void (page.setupStatus = status);
+      page.planLauncherSetup = () => WorkspaceLauncher.planLauncherSetup(page.setupStatus);
+      page.reconnectToTerminal = async (id) => void log.restored.push(id);
+      page.createTerminal = async () => void (log.created += 1);
+      return { page, log };
+    };
+    const list = jsonAnswer(200, [{ id: "a", cwd: "/x" }, { id: "b", cwd: "/x" }]);
+    const noJson = { ok: true, status: 200, json: async () => JSON.parse("<html>") };
+    const failures = [new Error("network"), jsonAnswer(502, {}), jsonAnswer(500, {}), jsonAnswer(429, {}), noJson, jsonAnswer(200, {})];
+    for (const failure of failures) {
+      // A short outage: the next question is answered.
+      const short = start({ answers: [failure, list] });
+      await short.page.checkExistingTerminals();
+      expect(short.log).toMatchObject({ asked: 2, waited: [1000], created: 0, restored: ["a", "b"], toasts: [] });
+      // A longer one: nothing is opened and what the page kept stays.
+      const long = start({ answers: [failure] });
+      await long.page.checkExistingTerminals();
+      expect(long.log).toMatchObject({ asked: 3, waited: [1000, 3000], created: 0, restored: [], kept: [] });
+      expect(long.log.toasts.map((t) => [t.kind, t.timeoutMs, t.actions[0].label])).toEqual([["warning", 0, "Reload page"]]);
+      long.log.toasts[0].actions[0].run();
+      expect(long.log.reloads).toBe(1);
+      // A terminal opened now gets a tab of its own, not a saved one's.
+      expect([long.page.workspaceIndex, long.page.tabIndex]).toEqual([4, 5]);
+    }
+    // An empty list still leads to the first terminal.
+    const empty = start({ answers: [jsonAnswer(200, [])] });
+    await empty.page.checkExistingTerminals();
+    expect(empty.log).toMatchObject({ asked: 1, created: 1, toasts: [] });
+    // While the card says that nobody could be signed in, it is enough.
+    const signedOut = start({ answers: [jsonAnswer(502, {})], status: { httpStatus: 401 } });
+    await signedOut.page.checkExistingTerminals();
+    expect(signedOut.log).toMatchObject({ created: 0, toasts: [] });
+    // Opened, or being opened, from the Sessions list while the page waited.
+    const meanwhile = start({ answers: [jsonAnswer(502, {}), list], open: ["b"] });
+    await meanwhile.page.checkExistingTerminals();
+    expect(meanwhile.log).toMatchObject({ created: 0, restored: ["a"], kept: [["a", "b"]] });
+    const onItsWay = start({ answers: [list], opening: ["a"] });
+    await onItsWay.page.checkExistingTerminals();
+    expect(onItsWay.log).toMatchObject({ created: 0, restored: ["b"] });
+    const inUse = start({ answers: [jsonAnswer(200, [])], open: ["new"] });
+    await inUse.page.checkExistingTerminals();
+    expect(inUse.log).toMatchObject({ created: 0, restored: [] });
   }));
 
 test("every poll of the page asks the server nothing while the account is turned off", () =>

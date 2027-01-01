@@ -1940,6 +1940,47 @@ test("commit --amend rewrites the last message", async () => {
   await post("/api/git/push", { cwd: repo }); // keep remote in sync for later tasks
 });
 
+test("a branch whose remote branch was deleted keeps its name and has no upstream, and a push publishes it again", async () => {
+  const status = async () =>
+    (await (
+      await app.fetch(
+        new Request(
+          `http://deckterm.test/api/git/status?cwd=${encodeURIComponent(repo)}`,
+        ),
+      )
+    ).json()) as any;
+  await git(repo, "checkout", "-q", "-b", "feat/gone");
+  try {
+    await git(repo, "push", "-q", "-u", "origin", "feat/gone");
+    expect(await status()).toMatchObject({
+      branch: "feat/gone",
+      upstream: "origin/feat/gone",
+    });
+    await git(remote, "branch", "-D", "feat/gone");
+    await git(repo, "fetch", "-q", "--prune");
+    expect(await status()).toMatchObject({
+      branch: "feat/gone",
+      upstream: null,
+      ahead: 0,
+      behind: 0,
+    });
+    const pushed = await post("/api/git/push", {
+      cwd: repo,
+      setUpstream: true,
+      remote: "origin",
+      branch: "feat/gone",
+    });
+    expect(pushed.status).toBe(200);
+    expect((await status()).upstream).toBe("origin/feat/gone");
+  } finally {
+    await git(repo, "checkout", "-q", "main");
+    await git(repo, "branch", "-D", "feat/gone");
+    await git(repo, "push", "-q", "origin", "--delete", "feat/gone").catch(
+      () => {},
+    );
+  }
+});
+
 test("stash push/list/pop round-trip", async () => {
   await writeFile(join(repo, "a.txt"), "stash-me\n");
   expect(
@@ -1973,6 +2014,90 @@ test("stash push/list/pop round-trip", async () => {
     paths: ["a.txt"],
     confirm: true,
   });
+});
+
+test("a stash action names the list it was chosen from, and does nothing when that list changed", async () => {
+  const list = async () =>
+    (await (
+      await app.fetch(
+        new Request(
+          `http://deckterm.test/api/git/stash?cwd=${encodeURIComponent(repo)}`,
+        ),
+      )
+    ).json()) as any;
+  const stash = async (text: string) => {
+    await writeFile(join(repo, "a.txt"), text);
+    // Without a message of their own both stashes read the same.
+    expect(
+      (await post("/api/git/stash", { cwd: repo, action: "push" })).status,
+    ).toBe(200);
+  };
+  await stash("the person's\n");
+  const seen = await list();
+  expect(seen.stashes.length).toBe(1);
+  expect(seen.listId).toMatch(/^[0-9a-f]{64}$/);
+  expect((await list()).listId).toBe(seen.listId);
+
+  await stash("an agent's\n");
+  const now = await list();
+  expect(now.stashes.length).toBe(2);
+  expect(now.stashes[0].message).toBe(now.stashes[1].message);
+  for (const action of ["drop", "pop", "apply"]) {
+    const res = await post("/api/git/stash", {
+      cwd: repo,
+      action,
+      index: 0,
+      listId: seen.listId,
+    });
+    expect(res.status).toBe(409);
+    expect(((await res.json()) as any).reason).toBe("stash_list_changed");
+  }
+  expect((await list()).listId).toBe(now.listId);
+  expect(await readFile(join(repo, "a.txt"), "utf8")).toBe("three\n");
+
+  // One dropped and one made, with the same words: another list.
+  expect(
+    (
+      await post("/api/git/stash", {
+        cwd: repo,
+        action: "drop",
+        index: 0,
+        listId: now.listId,
+      })
+    ).status,
+  ).toBe(200);
+  await stash("another agent's\n");
+  const replaced = await list();
+  expect(replaced.stashes).toEqual(now.stashes);
+  expect(replaced.listId).not.toBe(now.listId);
+
+  // The list as it is: the action is done. Without a list it is as before.
+  expect(
+    (
+      await post("/api/git/stash", {
+        cwd: repo,
+        action: "drop",
+        index: 0,
+        listId: replaced.listId,
+      })
+    ).status,
+  ).toBe(200);
+  expect((await list()).listId).toBe(seen.listId);
+  expect(
+    (
+      await post("/api/git/stash", {
+        cwd: repo,
+        action: "drop",
+        index: 0,
+        listId: 7,
+      })
+    ).status,
+  ).toBe(400);
+  expect(
+    (await post("/api/git/stash", { cwd: repo, action: "drop", index: 0 }))
+      .status,
+  ).toBe(200);
+  expect((await list()).stashes).toEqual([]);
 });
 
 test("stash rejects unknown actions", async () => {
