@@ -22321,13 +22321,15 @@ export function createWebApp(
       const parsed = parseGitStatusPorcelainZ(output);
       const headerLine = parsed.header;
       // "main...origin/main [ahead 1, behind 2]" | "main" | "No commits yet on main"
+      // "feat...origin/feat [gone]": the remote branch was deleted. Such a
+      // branch has no upstream to pull from, and a push publishes it again.
       const trackMatch = headerLine.match(
-        /^(.+?)(?:\.\.\.(\S+))?(?:\s+\[(?:ahead (\d+))?(?:, )?(?:behind (\d+))?\])?$/,
+        /^(.+?)(?:\.\.\.(\S+))?(?:\s+\[(?:(gone)|(?:ahead (\d+))?(?:, )?(?:behind (\d+))?)\])?$/,
       );
       const branch = trackMatch?.[1] || "unknown";
-      const upstream = trackMatch?.[2] || null;
-      const ahead = Number(trackMatch?.[3] || 0);
-      const behind = Number(trackMatch?.[4] || 0);
+      const upstream = trackMatch?.[3] ? null : trackMatch?.[2] || null;
+      const ahead = Number(trackMatch?.[4] || 0);
+      const behind = Number(trackMatch?.[5] || 0);
       const files = parsed.entries.map(
         ({ rawStatus, path, oldPath }) => {
           const stagedStatus = rawStatus[0] === " " ? "" : rawStatus[0];
@@ -23110,6 +23112,37 @@ export function createWebApp(
     return c.json({ ok: true, name, action });
   });
 
+  // The stashes as git lists them now. `listId` names this very list: a stash
+  // that is added, removed or replaced gives another one. The root helper
+  // allows one fixed form without the commits' ids; there a stash that was
+  // replaced by one with the same words is not noticed.
+  const readStashes = async (git: GitCwd) => {
+    const brokered = git.ctx.kind === "brokered";
+    const result = await runGit(git, [
+      "stash",
+      "list",
+      brokered ? "--format=%gd%x09%s" : "--format=%gd%x09%H%x09%s",
+    ]);
+    if (!result.ok) return { ok: false as const, stderr: result.stderr };
+    const rows = result.output
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => line.split("\t"));
+    return {
+      ok: true as const,
+      // Without the first field: with log.date set it holds the stash's age.
+      listId: new Bun.CryptoHasher("sha256")
+        .update(JSON.stringify(rows.map((row) => row.slice(1))))
+        .digest("hex"),
+      stashes: rows.map((row, index) => ({
+        index,
+        ref: row[0],
+        message: row.slice(brokered ? 1 : 2).join("\t"),
+      })),
+    };
+  };
+
   // GET /api/git/stash?cwd= — list stashes
   app.get("/api/git/stash", async (c) => {
     const cwd = c.req.query("cwd") || process.env.HOME;
@@ -23119,28 +23152,23 @@ export function createWebApp(
     }
     // Its git calls may outlast Bun's 10 s idle rule (services/slow-answers.ts).
     allowSlowAnswer(c, "GET /api/git/stash");
-    const result = await runGit(g.git, ["stash", "list", "--format=%gd%x09%s"]);
-    if (!result.ok) {
+    const listed = await readStashes(g.git);
+    if (!listed.ok) {
       return c.json(
-        { error: "Git stash failed", message: result.stderr.trim() },
+        { error: "Git stash failed", message: listed.stderr.trim() },
         400,
       );
     }
-    const stashes = result.output
-      .trim()
-      .split("\n")
-      .filter(Boolean)
-      .map((line, i) => {
-        const [ref, ...rest] = line.split("\t");
-        return { index: i, ref, message: rest.join("\t") };
-      });
-    return c.json({ stashes, cwd });
+    return c.json({ stashes: listed.stashes, listId: listed.listId, cwd });
   });
 
-  // POST /api/git/stash { cwd, action: "push"|"pop"|"apply"|"drop", message?, index? }
+  // POST /api/git/stash { cwd, action: "push"|"pop"|"apply"|"drop", message?, index?, listId? }
+  // listId: the list in which `index` was chosen (GET /api/git/stash). When
+  // the stashes changed since, the position names another one: 409, and nothing
+  // is done.
   app.post("/api/git/stash", async (c) => {
     const body = await readJsonObjectBody(c.req);
-    const { cwd, action, message, index } = body;
+    const { cwd, action, message, index, listId } = body;
     const g = await resolveGitCwd(c, cwd);
     if (!g.ok) {
       return c.json(g.body, { status: g.status as any });
@@ -23155,6 +23183,28 @@ export function createWebApp(
     }
     if (index !== undefined && (!Number.isInteger(index) || index < 0)) {
       return c.json({ error: "Invalid stash index" }, 400);
+    }
+    if (listId !== undefined && typeof listId !== "string") {
+      return c.json({ error: "Invalid stash list" }, 400);
+    }
+    if (listId !== undefined && stashOp !== "push") {
+      const listed = await readStashes(g.git);
+      if (!listed.ok) {
+        return c.json(
+          { error: "Git stash failed", message: listed.stderr.trim() },
+          400,
+        );
+      }
+      if (listed.listId !== listId) {
+        return c.json(
+          {
+            error: "Git stash failed",
+            reason: "stash_list_changed",
+            message: "the stashes changed in the meantime, so nothing was done",
+          },
+          409,
+        );
+      }
     }
     const args: string[] = ["stash", stashOp];
     if (stashOp === "push") {

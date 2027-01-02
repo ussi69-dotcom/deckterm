@@ -823,6 +823,9 @@ const NOT_EXPLAINED_HERE = {
   submodule: "server sentence",
   only_staged: "server sentence",
   nothing_to_discard: "server sentence",
+  // The Git panel and IDE Source Control say it in their own sentence and read
+  // the stashes again (web/app.js, stashAction; web/git-history-view.test.js).
+  stash_list_changed: "the Git panel",
   // Test runs only (the Playwright actor namespace).
   e2e_run_actor: "tests only",
   e2e_run_cookie_invalid: "tests only",

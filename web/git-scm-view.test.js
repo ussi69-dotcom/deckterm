@@ -1374,6 +1374,31 @@ test("the refresh that a changed repository asks for does not ask for the refuse
   }
 });
 
+test("a stash action names the list its row was drawn from, and a replaced list is drawn again", () => {
+  const { ctl, gm } = makeHistoryCtl({}, null);
+  const body = makeFakeEl();
+  const section = makeFakeEl();
+  ctl.q = (sel) =>
+    ({ ".ide-scm-stashes-body": body, ".ide-scm-stashes": section })[sel] || null;
+  ctl.root = makeFakeEl();
+  const pressed = [];
+  gm.stashAction = (...args) => void pressed.push(args);
+  const button = { dataset: { stashAction: "drop" }, closest: () => ({ dataset: { index: "0" } }) };
+  const press = () =>
+    ctl.onSectionsClick({ target: { closest: (sel) => (sel === ".ide-scm-stash-action" ? button : null) } });
+
+  gm.state.stashes = [{ index: 0, message: "WIP on main" }];
+  gm.state.stashListId = "list-1";
+  ctl.render();
+  // The panel read a newer list that is not drawn yet.
+  gm.state.stashListId = "list-2";
+  press();
+  // The same words, another stash: the rows are drawn from the new list.
+  ctl.render();
+  press();
+  expect(pressed).toEqual([["drop", 0, "list-1"], ["drop", 0, "list-2"]]);
+});
+
 test("the stashes section says when the stashes could not be read, not 'No stashes'", () => {
   const { ctl, gm } = makeHistoryCtl({}, null);
   const body = makeFakeEl();

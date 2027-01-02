@@ -504,6 +504,7 @@ class GitScmViewController {
         untracked: fileSig(groups.untracked),
         branchList: Array.isArray(branches.list) ? branches.list : null,
         stashes: stashes.map((s) => `${s.index}:${s.message}`),
+        stashListId: gm.state?.stashListId || "",
         stashesError: gm.state?.stashesError || "",
         collBranches: !!this.collapsed.branches,
         collStashes: !!this.collapsed.stashes,
@@ -932,6 +933,8 @@ class GitScmViewController {
       return;
     }
     const stashes = gm.state?.stashes || [];
+    // The list these rows are from: a press names it (GitManager.stashAction).
+    this._stashListId = gm.state?.stashListId || null;
     if (stashes.length === 0) {
       body.innerHTML = '<p class="ide-scm-empty">No stashes</p>';
       return;
@@ -1163,7 +1166,11 @@ class GitScmViewController {
       const item = stashBtn.closest(".ide-scm-stash-item");
       const index = parseInt(item?.dataset.index, 10);
       void this.runAction(
-        gm.stashAction?.(stashBtn.dataset.stashAction, index),
+        gm.stashAction?.(
+          stashBtn.dataset.stashAction,
+          index,
+          this._stashListId,
+        ),
       );
     }
   }
